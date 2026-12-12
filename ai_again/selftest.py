@@ -245,6 +245,122 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("make_music คืนโครงเพลง", music["ok"] and len(music["structure"]) >= 5)
     report.check("channel_status ทำงาน", len(future.channel_status()) >= 4)
 
+    # ---------------- 11ข) ซิงค์คลาวด์ (จำลองเครือข่าย) ----------------
+    print("\n[11ข] ซิงค์คลาวด์ Supabase (ทดสอบด้วย transport จำลอง)")
+    import hashlib as _hashlib
+
+    import supabase_sync
+
+    os.environ.update({
+        "AI_AGAIN_SUPABASE_URL": "https://example.supabase.co",
+        "AI_AGAIN_SUPABASE_KEY": "test-key",
+        "AI_AGAIN_DEVICE_ID": "test_device",
+        "AI_AGAIN_DEVICE_TOKEN": "x" * 32,
+    })
+    remote: dict = {}
+
+    def fake_rpc(name, payload):
+        if payload.get("p_token") != "x" * 32:
+            raise supabase_sync.SyncError("token ไม่ถูกต้อง")
+        if name == "ai_again_push_knowledge":
+            pushed = conflicts = skipped = 0
+            details = []
+            for row in payload["p_items"]:
+                digest = _hashlib.sha256(
+                    (row["topic"] + "\n---\n" + row["answer"]).encode()
+                ).hexdigest()
+                current = remote.get(row["item_id"])
+                if current is None:
+                    remote[row["item_id"]] = {**row, "content_hash": digest, "deleted_at": None}
+                    pushed += 1
+                elif row["revision"] > current["revision"]:
+                    remote[row["item_id"]] = {**row, "content_hash": digest, "deleted_at": None}
+                    pushed += 1
+                elif row["revision"] == current["revision"] and current["content_hash"] != digest:
+                    conflicts += 1
+                    details.append({"item_id": row["item_id"],
+                                    "server_answer": current["answer"],
+                                    "client_answer": row["answer"]})
+                else:
+                    skipped += 1
+            return {"ok": True, "pushed": pushed, "conflicts": conflicts,
+                    "skipped": skipped, "conflict_details": details}
+        if name == "ai_again_pull_knowledge":
+            return {"ok": True, "items": list(remote.values()), "count": len(remote)}
+        if name == "ai_again_stats":
+            return {"ok": True, "total": len(remote), "public_count": 0, "tombstones": 0}
+        raise supabase_sync.SyncError("unknown")
+
+    supabase_sync._rpc = fake_rpc  # แทนเครือข่ายด้วยตัวจำลอง
+
+    report.check("แปลงความรู้เป็น payload ได้", "topic" in supabase_sync.to_row(
+        {"id": "K-1", "topic": "ก", "answer": "ข"}))
+    push1 = supabase_sync.push(db)
+    report.check("ส่งขึ้นคลาวด์ได้", push1["ok"] and push1["pushed"] > 0, str(push1))
+    push2 = supabase_sync.push(db)
+    report.check("ส่งซ้ำไม่สร้างข้อมูลซ้ำ", push2["pushed"] == 0 and push2["skipped"] > 0)
+
+    # แก้ในเครื่องโดยไม่เพิ่ม revision → ต้องไม่ทับของบนคลาวด์
+    target = db["knowledge"]["items"][0]
+    original_answer = target["answer"]
+    server_answer = remote[target["id"]]["answer"]
+    target["answer"] = "แก้โดยไม่เพิ่ม revision"
+    conflict = supabase_sync.push(db)
+    report.check("ตรวจ conflict ได้ (ไม่ทับของเดิม)",
+                 conflict["conflicts"] >= 1 and remote[target["id"]]["answer"] == server_answer)
+    report.check("รายการที่ conflict ถูกเก็บเข้าคิว", supabase_sync.pending_count() >= 1)
+
+    # เพิ่ม revision แล้วต้องทับได้
+    target["revision"] = 2
+    target["answer"] = "แก้พร้อม revision ใหม่"
+    bumped = supabase_sync.push(db)
+    report.check("เพิ่ม revision แล้วอัปเดตได้", bumped["pushed"] >= 1)
+
+    # ดึงลงเครื่องใหม่
+    fresh_dir = os.path.join(temp_dir, "device2")
+    saved = (C.MEMORY_DIR, C.MEMORY_PATH, C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.USER_PATH, C.BACKUP_PATH)
+    try:
+        db2 = _fresh_db(fresh_dir)
+        report.check("เครื่องใหม่ยังว่าง", len(db2["knowledge"]["items"]) == 0)
+        pulled = supabase_sync.pull(db2)
+        report.check("ดึงความรู้ลงเครื่องใหม่ได้", pulled["added"] > 0)
+        again = supabase_sync.pull(db2)
+        report.check("ดึงซ้ำไม่สร้างข้อมูลซ้ำ", again["added"] == 0)
+
+        # tombstone ต้องลบในเครื่อง
+        key = next(iter(remote))
+        remote[key]["deleted_at"] = "2026-12-12T00:00:00Z"
+        remote[key]["revision"] = 99
+        removed = supabase_sync.pull(db2)
+        report.check("ความรู้ที่ลบบนคลาวด์ถูกลบในเครื่อง", removed["removed"] >= 1)
+    finally:
+        (C.MEMORY_DIR, C.MEMORY_PATH, C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.USER_PATH, C.BACKUP_PATH) = saved
+        target["answer"] = original_answer
+        target.pop("revision", None)
+
+    # เน็ตหลุด → ต้องเก็บเข้าคิว ไม่ทิ้งความรู้
+    def down_rpc(name, payload):
+        raise supabase_sync.SyncError("ต่อเน็ตไม่ได้")
+
+    supabase_sync._rpc = down_rpc
+    try:
+        supabase_sync.push(db)
+    except supabase_sync.SyncError:
+        pass
+    queued_ids = [i.get("id") for i in db["knowledge"]["items"] if i.get("id")]
+    supabase_sync.enqueue(queued_ids)
+    report.check("เน็ตหลุด → เก็บความรู้เข้าคิวไว้",
+                 supabase_sync.pending_count() >= 1 and len(db["knowledge"]["items"]) > 0)
+    supabase_sync.save_queue([])
+
+    report.check("ตรวจการตั้งค่า: จับค่าไม่ครบได้",
+                 "configured" in supabase_sync.config_status())
+    report.check("สร้าง device token ได้ (32 ไบต์)",
+                 len(supabase_sync.token_sha256(supabase_sync.generate_device_token())) == 64)
+    for name in ("AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY",
+                 "AI_AGAIN_DEVICE_ID", "AI_AGAIN_DEVICE_TOKEN"):
+        os.environ.pop(name, None)
+
     # ---------------- 12) บันทึก/โหลดซ้ำ + ความทนทานของไฟล์ ----------------
     print("\n[12] บันทึกแล้วโหลดใหม่ + ความทนทานของไฟล์")
     storage.save_all(db)

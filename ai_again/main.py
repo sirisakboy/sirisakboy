@@ -236,6 +236,7 @@ class App:
                 ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูช่องทางการเรียนรู้ที่พร้อม/รอต่อ API"),
+                ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
                 ("/วาดรูป [คำอธิบาย]", "เตรียม prompt วาดรูป (รอต่อ API)"),
                 ("/แต่งเพลง [เรื่อง]", "ร่างโครงเพลง/ชื่อเพลง (รอต่อ API)"),
                 ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
@@ -743,6 +744,153 @@ class App:
         lines.extend(result["sample_lines"])
         return "\n".join(lines), False
 
+    # ---------------- คำสั่ง: /คลาวด์ (ซิงค์ Supabase) ----------------
+    def cmd_cloud(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /คลาวด์              สถานะการตั้งค่า + คิวค้าง
+        /คลาวด์ ตั้งค่า      วิธีตั้งค่าครั้งแรก
+        /คลาวด์ ตรวจ         ทดสอบเชื่อมต่อ + ดูสถิติบนคลาวด์
+        /คลาวด์ ส่ง           อัปความรู้ขึ้นคลาวด์
+        /คลาวด์ รับ           ดึงความรู้จากคลาวด์ลงเครื่อง
+        /คลาวด์ คิว           ดูรายการที่ยังซิงค์ไม่สำเร็จ
+        /คลาวด์ รีไทร์        ลองซิงค์คิวที่ค้างอีกครั้ง
+        """
+        import supabase_sync
+
+        sub = (arg or "").strip().lower()
+
+        # --- ตั้งค่า ---
+        if sub in ("ตั้งค่า", "setup", "config"):
+            status = supabase_sync.config_status()
+            lines = []
+            if status["configured"]:
+                lines.append("✅ ตั้งค่าครบแล้วครับพี่")
+                lines.append(f"   URL: {status['url']}")
+                lines.append(f"   อุปกรณ์: {status['device_id']} (token {status['token_hint']})")
+                lines.append("")
+            lines.append(supabase_sync.setup_instructions())
+            return "\n".join(lines), False
+
+        status = supabase_sync.config_status()
+
+        # --- ยังไม่ตั้งค่า: บอกให้ตั้งก่อน (ไม่ error) ---
+        if not status["configured"] and sub not in ("คิว", "queue"):
+            pending = supabase_sync.pending_count()
+            lines = [
+                "☁️ ยังไม่ได้ตั้งค่าคลาวด์ครับพี่ — ไม่เป็นไร AI ยังทำงานในเครื่องได้เต็มที่",
+                "   ที่ยังขาด: " + ", ".join(status["missing"]),
+                "",
+                "   ตั้งค่าครั้งแรก:  /คลาวด์ ตั้งค่า",
+            ]
+            if pending:
+                lines.append(f"   (มี {pending} รายการรอซิงค์ เก็บไว้ปลอดภัยแล้วครับ)")
+            return "\n".join(lines), False
+
+        # --- คิว ---
+        if sub in ("คิว", "queue"):
+            queue = supabase_sync.load_queue()
+            if not queue:
+                return "✅ ไม่มีรายการค้างซิงค์ครับพี่ ทุกอย่างขึ้นคลาวด์หมดแล้ว", False
+            lines = [f"📤 รายการรอซิงค์ {len(queue)} รายการ (เก็บไว้ในเครื่อง ปลอดภัยดี)"]
+            for entry in queue[:15]:
+                lines.append(f"   • {entry.get('item_id')}  (ค้างตั้งแต่ {C.age_text(entry.get('queued_at'))})")
+            if len(queue) > 15:
+                lines.append(f"   … และอีก {len(queue) - 15} รายการ")
+            lines.append("")
+            lines.append("   ลองซิงค์อีกครั้ง:  /คลาวด์ รีไทร์")
+            return "\n".join(lines), False
+
+        # --- ตรวจการเชื่อมต่อ ---
+        if sub in ("ตรวจ", "test", "status"):
+            try:
+                info = supabase_sync.stats()
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ เชื่อมต่อคลาวด์ไม่สำเร็จครับพี่: {exc}", False
+            pending = supabase_sync.pending_count()
+            lines = [
+                "☁️ เชื่อมต่อคลาวด์ได้ปกติครับพี่",
+                f"   อุปกรณ์: {info.get('device_label') or info.get('device_id')}",
+                f"   ความรู้บนคลาวด์: {info.get('total', 0)} เรื่อง"
+                f" (เปิดเผยได้ {info.get('public_count', 0)})",
+                f"   รายการที่ลบไว้ (tombstone): {info.get('tombstones', 0)}",
+                f"   อัปเดตล่าสุด: {C.thai_datetime(info.get('last_updated_at')) if info.get('last_updated_at') else '-'}",
+                f"   ในเครื่อง: {len(self.db['knowledge']['items'])} เรื่อง",
+            ]
+            if pending:
+                lines.append(f"   ⏳ รอซิงค์: {pending} รายการ (/คลาวด์ รีไทร์)")
+            return "\n".join(lines), False
+
+        # --- ส่งขึ้นคลาวด์ ---
+        if sub in ("ส่ง", "push", "sync"):
+            try:
+                result = supabase_sync.push(self.db)
+            except supabase_sync.SyncError as exc:
+                # เน็ตหลุด → เก็บเข้าคิว ห้ามทิ้งความรู้
+                ids = [i.get("id") for i in self.db["knowledge"]["items"] if i.get("id")]
+                supabase_sync.enqueue(ids)
+                return (
+                    f"⚠️ ซิงค์ไม่สำเร็จครับพี่: {exc}\n"
+                    f"   ผมเก็บ {len(ids)} รายการไว้ในคิวแล้ว — ข้อมูลในเครื่องยังครบ\n"
+                    "   ลองใหม่ทีหลังด้วย /คลาวด์ รีไทร์",
+                    False,
+                )
+            lines = [
+                "☁️ ซิงค์ขึ้นคลาวด์เรียบร้อยครับพี่",
+                f"   ส่งขึ้นใหม่/อัปเดต: {result['pushed']} เรื่อง",
+                f"   ไม่เปลี่ยน: {result['skipped']} เรื่อง",
+            ]
+            if result["conflicts"]:
+                lines.append("")
+                lines.append(f"   ⚠️ พบ {result['conflicts']} เรื่องที่ถูกแก้ทั้งสองทาง — ผมไม่ทับให้")
+                for conflict in result["conflict_details"][:3]:
+                    lines.append(f"      • {conflict.get('item_id')}: {C.one_line(conflict.get('server_topic', ''), 40)}")
+                    lines.append(f"        บนคลาวด์: {C.one_line(conflict.get('server_answer', ''), 60)}")
+                    lines.append(f"        ในเครื่อง: {C.one_line(conflict.get('client_answer', ''), 60)}")
+                lines.append("   👉 ตรวจแล้วแก้ในเครื่องให้ถูก แล้ว /คลาวด์ ส่ง อีกครั้ง")
+            if result["queued_left"]:
+                lines.append(f"   ⏳ ยังมีในคิวอีก {result['queued_left']} รายการ")
+            return "\n".join(lines), False
+
+        # --- ดึงลงเครื่อง ---
+        if sub in ("รับ", "pull", "download"):
+            try:
+                result = supabase_sync.pull(self.db)
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ ดึงข้อมูลไม่สำเร็จครับพี่: {exc}", False
+            lines = [
+                "☁️ ดึงจากคลาวด์เรียบร้อยครับพี่",
+                f"   ใหม่: {result['added']} เรื่อง | อัปเดต: {result['updated']} เรื่อง",
+                f"   ลบตามคลาวด์: {result['removed']} เรื่อง | ไม่เปลี่ยน: {result['skipped']} เรื่อง",
+            ]
+            if result["added"] or result["updated"] or result["removed"]:
+                lines.append(f"   ตอนนี้ในเครื่องมี {len(self.db['knowledge']['items'])} เรื่อง")
+            return "\n".join(lines), False
+
+        # --- รีไทร์คิว ---
+        if sub in ("รีไทร์", "retry", "ลองใหม่"):
+            if not supabase_sync.pending_count():
+                return "✅ ไม่มีอะไรค้างในคิวครับพี่", False
+            try:
+                result = supabase_sync.push(self.db, only_queued=True)
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ ยังซิงค์ไม่ได้ครับพี่: {exc}\n   คิวยังอยู่ครบ ลองใหม่ทีหลังได้เลย", False
+            return (
+                "☁️ ซิงค์คิวที่ค้างเรียบร้อยครับพี่\n"
+                f"   สำเร็จ: {result['pushed']} เรื่อง | เหลือในคิว: {result['queued_left']}",
+                False,
+            )
+
+        return (
+            "คำสั่งคลาวด์ที่ใช้ได้ครับพี่:\n"
+            "   /คลาวด์ ตรวจ     — ทดสอบเชื่อมต่อ + ดูสถิติบนคลาวด์\n"
+            "   /คลาวด์ ส่ง       — อัปความรู้ขึ้นคลาวด์\n"
+            "   /คลาวด์ รับ       — ดึงความรู้จากคลาวด์ลงเครื่อง\n"
+            "   /คลาวด์ คิว       — ดูรายการที่ยังซิงค์ไม่สำเร็จ\n"
+            "   /คลาวด์ รีไทร์    — ลองซิงค์คิวที่ค้างอีกครั้ง\n"
+            "   /คลาวด์ ตั้งค่า   — วิธีตั้งค่าครั้งแรก",
+            False,
+        )
+
     # ---------------- คำสั่ง: /ช่องทาง ----------------
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
@@ -955,6 +1103,10 @@ COMMANDS = {
     "music": App.cmd_music,
     "ช่องทาง": App.cmd_channels,
     "channels": App.cmd_channels,
+    # คลาวด์
+    "คลาวด์": App.cmd_cloud,
+    "cloud": App.cmd_cloud,
+    "sync": App.cmd_cloud,
     "ออก": App.cmd_exit,
     "exit": App.cmd_exit,
     "quit": App.cmd_exit,
