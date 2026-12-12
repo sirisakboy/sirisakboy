@@ -30,8 +30,27 @@ import re
 
 import config as C
 import learner
+import storage
 
-SUPPORTED_EXTENSIONS = (".txt", ".md", ".markdown", ".text", ".log", ".csv", ".tsv")
+# เอกสาร + ตาราง
+DOC_EXTENSIONS = (".txt", ".md", ".markdown", ".text", ".log", ".csv", ".tsv")
+
+
+def supported_extensions() -> tuple[str, ...]:
+    """
+    ชนิดไฟล์ที่อ่านได้ = เอกสาร + โค้ดทุกชนิด
+    (นำเข้า codescan แบบ lazy เพื่อไม่ให้เกิด import วนกัน)
+    """
+    try:
+        import codescan
+
+        return DOC_EXTENSIONS + codescan.CODE_EXT
+    except Exception:  # noqa: BLE001 — ถ้านำเข้าไม่ได้ อย่างน้อยเอกสารต้องอ่านได้
+        return DOC_EXTENSIONS
+
+
+# คงชื่อเดิมไว้ให้โค้ดเก่าเรียกได้
+SUPPORTED_EXTENSIONS = DOC_EXTENSIONS
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB พอสำหรับโน้ตในมือถือ
 
 
@@ -119,9 +138,10 @@ def learn_from_file(db: dict, filepath: str, source: str = "file", autosave: boo
         return {"ok": False, "status": "not_found", "error": f"ไม่พบไฟล์: {path}"}
     if not os.path.isfile(path):
         return {"ok": False, "status": "not_file", "error": "ที่อยู่นี้ไม่ใช่ไฟล์ครับ"}
-    if not path.lower().endswith(SUPPORTED_EXTENSIONS):
-        allowed = ", ".join(SUPPORTED_EXTENSIONS)
-        return {"ok": False, "status": "bad_type", "error": f"อ่านได้เฉพาะไฟล์: {allowed}"}
+    allowed_ext = supported_extensions()
+    if not path.lower().endswith(allowed_ext):
+        allowed = ", ".join(allowed_ext[:12])
+        return {"ok": False, "status": "bad_type", "error": f"อ่านได้เฉพาะไฟล์ข้อความ/โค้ด เช่น {allowed} …"}
 
     try:
         size = os.path.getsize(path)
@@ -135,10 +155,52 @@ def learn_from_file(db: dict, filepath: str, source: str = "file", autosave: boo
     except OSError as exc:
         return {"ok": False, "status": "read_error", "error": f"อ่านไฟล์ไม่สำเร็จ: {exc}"}
 
-    result = learn_from_text(db, text, source=source, autosave=autosave)
-    result["file"] = os.path.basename(path)
-    result["bytes"] = size
-    return result
+    chunks = _chunks_for_file(text, os.path.basename(path))
+    saved = []
+    for chunk in chunks:
+        outcome = learner.teach(
+            db,
+            topic=chunk["topic"],
+            answer=chunk["answer"],
+            source=source,
+            confidence=C.CONFIDENCE_BY_SOURCE.get(source, 70),
+            autosave=False,
+        )
+        if outcome.get("ok"):
+            saved.append(outcome["item"])
+    if autosave and saved:
+        storage.save_knowledge(db["knowledge"])
+
+    return {
+        "ok": bool(saved),
+        "status": "learned",
+        "saved": saved,
+        "skipped": 0,
+        "chunks": len(chunks),
+        "file": os.path.basename(path),
+        "bytes": size,
+    }
+
+
+def _chunks_for_file(text: str, filename: str) -> list[dict]:
+    """
+    ไฟล์โค้ด (.ts/.py/.js/...) → แตกตามฟังก์ชัน/คลาส (ไม่ใช่ทีละบรรทัด)
+    ไฟล์เอกสาร (.md/.txt/.csv/...) → ใช้ split_text ตามปกติ
+    """
+    import os as _os
+
+    ext = _os.path.splitext(filename)[1].lower()
+    try:
+        import codescan
+
+        if ext in codescan.CODE_EXT and ext not in (".md", ".markdown", ".txt", ".text",
+                                                    ".log", ".csv", ".tsv", ".rst"):
+            code_chunks = codescan.split_code(text, filename)
+            if code_chunks:
+                return code_chunks
+    except Exception:  # noqa: BLE001 — ถ้าตัวแยกโค้ดพัง ให้ fallback เอกสาร
+        pass
+    return split_text(text)
 
 
 def _read_text(path: str) -> str:
@@ -346,12 +408,13 @@ def _parse_table(text: str) -> list[dict]:
         if not topic:
             continue
         pairs = []
-        for index in range(1, min(len(row), len(header) + 1)):
+        for index in range(1, len(row)):
             value = row[index].strip()
             if not value:
                 continue
             if has_header:
-                label = header[index] if header[index] else f"คอลัมน์{index + 1}"
+                # header อาจสั้นกว่า row (แถวข้อมูลยาวกว่า) → ใช้ชื่อสำรอง
+                label = header[index] if index < len(header) and header[index] else f"คอลัมน์{index + 1}"
                 pairs.append(f"{label}: {value}")
             else:
                 pairs.append(value)

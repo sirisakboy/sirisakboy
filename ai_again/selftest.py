@@ -436,6 +436,90 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("อ่านโฟลเดอร์ที่ไม่มีอยู่ → ไม่พัง",
                  corpus.ingest_batch(db, "/no/such/dir")["ok"] is False)
 
+    # ---------------- 11ง) อ่านโค้ด + บันทึกเคสซ่อม (งานเว็บ/แอพ) ----------------
+    print("\n[11ง] แก้ปัญหาเว็บ/แอพ: อ่านโค้ด + เคสซ่อม")
+    import codescan
+
+    # --- อ่านไฟล์โค้ดได้ ---
+    report.check("รู้จักไฟล์ .ts", codescan.is_readable("server.ts"))
+    report.check("รู้จักไฟล์ .json", codescan.is_readable("package.json"))
+    report.check("รู้จักไฟล์ .toml", codescan.is_readable("wrangler.toml"))
+    report.check("ไม่แตะ lockfile", not codescan.is_readable("package-lock.json"))
+    report.check("ไม่แตะโฟลเดอร์ node_modules",
+                 "node_modules" in codescan.SKIP_DIRS)
+
+    # --- แตกไฟล์โค้ดตามโครงสร้าง (ไม่ใช่ทีละบรรทัด) ---
+    sample_code = (
+        "import { x } from './x'\n"
+        "\n"
+        "export interface Order { id: string }\n"
+        "\n"
+        "export function calcTotal(items) {\n"
+        "  return items.reduce((a, b) => a + b, 0)\n"
+        "}\n"
+        "\n"
+        "export class Cart {\n"
+        "  add(item) { this.items.push(item) }\n"
+        "}\n"
+    )
+    chunks = codescan.split_code(sample_code, "shop.ts")
+    report.check("แตกโค้ดตามฟังก์ชัน/คลาส", len(chunks) >= 2,
+                 str([c["topic"] for c in chunks]))
+    report.check("หัวข้อบอกชนิดและชื่อ", any("calcTotal" in c["topic"] for c in chunks))
+    report.check("ไม่แตก import เป็นทีละชิ้น",
+                 all("import {" not in c["topic"] for c in chunks))
+
+    # --- อ่านโปรเจกต์จริง (สร้างจำลอง) ---
+    proj = os.path.join(temp_dir, "proj")
+    os.makedirs(os.path.join(proj, "src"), exist_ok=True)
+    with open(os.path.join(proj, "server.ts"), "w", encoding="utf-8") as fh:
+        fh.write("// // TODO: แก้ภายหลัง\n"
+                 "export function startServer(port) {\n  console.log('start', port)\n}\n")
+    with open(os.path.join(proj, "package.json"), "w", encoding="utf-8") as fh:
+        fh.write('{"name":"shop","version":"1.0.0"}')
+    with open(os.path.join(proj, "src", "app.ts"), "w", encoding="utf-8") as fh:
+        fh.write("export const appName = 'shop'\n// FIXME: ตั้งชื่อจริง\n")
+    os.makedirs(os.path.join(proj, "node_modules", "x"), exist_ok=True)
+    with open(os.path.join(proj, "node_modules", "x", "index.js"), "w", encoding="utf-8") as fh:
+        fh.write("console.log('should be skipped')")
+
+    info = codescan.scan_project(proj)
+    report.check("สำรวจโปรเจกต์ได้", info["ok"] and info["readable_count"] >= 3)
+    report.check("ข้าม node_modules", all("node_modules" not in f for f in info["readable_files"]))
+
+    # --- ค้นในโค้ด ---
+    found = codescan.search_code(proj, "startServer")
+    report.check("ค้นในโค้ดเจอพร้อมเลขบรรทัด",
+                 found["ok"] and found["hits"] and
+                 found["hits"][0]["file"] == "server.ts" and
+                 found["hits"][0]["line"] == 2)
+    report.check("ค้นคำที่ไม่มี → ไม่เจอ", codescan.search_code(proj, "zzzNotHere")["hits"] == [])
+
+    # --- หาปัญหา (ไม่เตือนหลอก) ---
+    lint = codescan.lint_project(proj)
+    report.check("เจอ TODO ในคอมเมนต์", any("TODO" in t["text"] for t in lint["todos"]))
+    report.check("เจอ FIXME", any("FIXME" in t["text"] for t in lint["todos"]))
+    fake_input = os.path.join(temp_dir, "form.tsx")
+    with open(fake_input, "w", encoding="utf-8") as fh:
+        fh.write('<input placeholder="xxx: -xxxx" />\n')
+    lint2 = codescan.lint_project(temp_dir)
+    report.check("placeholder ในฟอร์มไม่ถูกนับเป็นงานค้าง",
+                 all("placeholder" not in t["text"] for t in lint2["todos"]))
+
+    # --- บันทึกเคสซ่อม ---
+    case1 = codescan.add_case("shop: build fail -> ลืม commit lock file")
+    report.check("จดเคสได้ + แยกโปรเจกต์/อาการ/ที่แก้",
+                 case1["ok"] and case1["case"]["project"] == "shop"
+                 and "build fail" in case1["case"]["symptom"]
+                 and "lock file" in case1["case"]["fix"])
+    case2 = codescan.add_case("เว็บร้าน กดบันทึกบิลแล้วค้าง -> localStorage เต็ม")
+    report.check("จดเคสที่ไม่มีโปรเจกต์ได้", case2["ok"] and case2["case"]["project"] == "")
+    hits = codescan.search_cases("build fail")
+    report.check("ค้นเคสที่เคยซ่อมเจอ", len(hits) >= 1)
+    report.check("ค้นเคสที่ไม่มี → ไม่เจอ", codescan.search_cases("ไดนาโมเครื่องบิน") == [])
+    report.check("จดเคสว่างเปล่าไม่ได้", codescan.add_case("   ")["ok"] is False)
+    report.check("เคสถูกเก็บลงไฟล์", os.path.exists(codescan._cases_path()))
+
     # ---------------- 12) บันทึก/โหลดซ้ำ + ความทนทานของไฟล์ ----------------
     print("\n[12] บันทึกแล้วโหลดใหม่ + ความทนทานของไฟล์")
     storage.save_all(db)

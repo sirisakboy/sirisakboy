@@ -31,8 +31,14 @@ import storage
 
 MANIFEST_NAME = "corpus_manifest.json"
 
-# ชนิดที่อ่านได้ด้วย stdlib ตอนนี้
-READABLE_EXT = (".txt", ".md", ".markdown", ".text", ".log", ".csv")
+import codescan
+
+# ชนิดที่อ่านได้ = เอกสาร + โค้ดทุกชนิด (เว็บ/แอพ/มือถือ)
+READABLE_EXT = (
+    ".txt", ".md", ".markdown", ".text", ".log", ".csv", ".tsv",
+) + codescan.CODE_EXT
+SKIP_DIRS = codescan.SKIP_DIRS
+SKIP_FILES = codescan.SKIP_FILES
 
 # ชนิดที่พบบ่อยแต่ยังอ่านตรงไม่ได้ (บอกวิธีแปลงให้)
 NEEDS_CONVERSION = {
@@ -103,6 +109,12 @@ def find_in_manifest(manifest: dict, path: str) -> dict | None:
 # ==============================================================
 # 2) สำรวจโฟลเดอร์ (ยังไม่อ่าน)
 # ==============================================================
+def is_dot_config(name: str) -> bool:
+    """ไฟล์ตั้งค่าที่ขึ้นต้นด้วยจุด (.env.example, .gitignore) — ควรอ่าน"""
+    return name.lower() in (".env.example", ".dev.vars.example", ".gitignore",
+                            ".gitattributes", ".nvmrc", ".editorconfig")
+
+
 def scan_directory(directory: str, recursive: bool = True) -> dict:
     """
     สำรวจโฟลเดอร์ว่ามีอะไร
@@ -122,9 +134,11 @@ def scan_directory(directory: str, recursive: bool = True) -> dict:
     walker = os.walk(directory) if recursive else [(directory, [], os.listdir(directory))]
     for root, dirs, files in walker:
         # ข้ามโฟลเดอร์ซ่อน/ขยะ
-        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in ("node_modules", "__pycache__"))
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d not in SKIP_DIRS)
         for name in sorted(files):
-            if name.startswith("."):
+            if name.startswith(".") and not is_dot_config(name):
+                continue
+            if name in SKIP_FILES:
                 continue
             path = os.path.join(root, name)
             if not os.path.isfile(path):

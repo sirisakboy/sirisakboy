@@ -214,6 +214,11 @@ class App:
                 ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
                 ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
+                ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
+                ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
+                ("/โค้ด ตรวจ [โฟลเดอร์]", "หาปัญหาที่เจอบ่อย (TODO/คีย์หลุด/log ค้าง)"),
+                ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
+                ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
             ]),
             ("🔎 การค้นความจำ", [
                 ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
@@ -1046,6 +1051,196 @@ class App:
             False,
         )
 
+    # ---------------- คำสั่ง: /โค้ด (แก้ปัญหาเว็บ/แอพ) ----------------
+    def cmd_code(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /โค้ด [โฟลเดอร์]              ดูภาพรวมโปรเจกต์
+        /โค้ด หา [คำ] ใน [โฟลเดอร์]   ค้นในโค้ด (ฟังก์ชันนี้อยู่ไฟล์ไหน)
+        /โค้ด ตรวจ [โฟลเดอร์]         หาปัญหาที่เจอบ่อย
+        /โค้ด ไฟล์ [path]             อ่านไฟล์เดียว
+        """
+        import codescan
+
+        sub, _, rest = (arg or "").strip().partition(" ")
+        sub = sub.strip().lower()
+        rest = rest.strip()
+
+        # --- ค้นหาในโค้ด ---
+        if sub in ("หา", "search", "grep", "ค้น"):
+            keyword, _, directory = rest.partition(" ใน ")
+            if not directory:
+                keyword, _, directory = rest.partition(" in ")
+            keyword = keyword.strip()
+            directory = (directory or rest if not keyword else directory).strip()
+
+            # ถ้าไม่ได้ระบุโฟลเดอร์ ให้ใช้โฟลเดอร์ปัจจุบัน
+            if not directory or directory == keyword:
+                directory = os.getcwd()
+                keyword = rest.strip()
+            if not keyword:
+                return "พิมพ์: /โค้ด หา [คำ] ใน [โฟลเดอร์]", False
+
+            result = codescan.search_code(directory, keyword)
+            if not result.get("ok"):
+                return f"ค้นไม่ได้ครับ: {result.get('error')}", False
+            if not result["hits"]:
+                return (
+                    f"ไม่เจอคำ “{keyword}” ใน {result['files_searched']} ไฟล์ครับพี่\n"
+                    "   ลองคำที่สั้นลง หรือเช็คว่าโฟลเดอร์ถูกไหม",
+                    False,
+                )
+            lines = [f"🔍 เจอ “{keyword}” {len(result['hits'])} จุด"
+                     f" (ค้น {result['files_searched']} ไฟล์)", ""]
+            for hit in result["hits"][:20]:
+                lines.append(f"   {hit['file']}:{hit['line']}")
+                lines.append(f"      {C.one_line(hit['text'], 90)}")
+            if len(result["hits"]) > 20:
+                lines.append(f"   … และอีก {len(result['hits']) - 20} จุด")
+            return "\n".join(lines), False
+
+        # --- ตรวจปัญหาที่เจอบ่อย ---
+        if sub in ("ตรวจ", "lint", "เช็ค"):
+            directory = rest or os.getcwd()
+            result = codescan.lint_project(directory)
+            if not result.get("ok"):
+                return f"ตรวจไม่ได้ครับ: {result.get('error')}", False
+
+            lines = [f"🔎 ตรวจโปรเจกต์: {C.one_line(directory, 50)}", ""]
+            if result["possible_secrets"]:
+                lines.append(f"   🔴 อาจมีคีย์ฝังในโค้ด {len(result['possible_secrets'])} จุด (ควรดู!)")
+                for item in result["possible_secrets"][:5]:
+                    lines.append(f"      {item['file']}:{item['line']} — {item['text']}")
+                lines.append("")
+            if result["todos"]:
+                lines.append(f"   📝 งานค้าง (TODO/FIXME) {len(result['todos'])} จุด")
+                for item in result["todos"][:6]:
+                    lines.append(f"      {item['file']}:{item['line']} — {C.one_line(item['text'], 60)}")
+                lines.append("")
+            if result["logs"]:
+                lines.append(f"   🧹 log ที่อาจลืมลบ {len(result['logs'])} จุด")
+                for item in result["logs"][:5]:
+                    lines.append(f"      {item['file']}:{item['line']}")
+                lines.append("")
+            if result["big_files"]:
+                lines.append("   📦 ไฟล์ใหญ่ผิดปกติ:")
+                for item in result["big_files"][:5]:
+                    lines.append(f"      {item['file']} ({item['kb']} KB)")
+                lines.append("")
+
+            if not any((result["possible_secrets"], result["todos"],
+                        result["logs"], result["big_files"])):
+                lines.append("   ✅ ไม่เจอปัญหาที่รู้จักครับ")
+            return "\n".join(lines), False
+
+        # --- อ่านไฟล์เดียว ---
+        if sub in ("ไฟล์", "file", "เปิด"):
+            if not rest:
+                return "พิมพ์: /โค้ด ไฟล์ [path]", False
+            path = os.path.expanduser(rest.strip("'\""))
+            if not os.path.isfile(path):
+                return f"ไม่พบไฟล์: {path}", False
+            try:
+                text = codescan.read_text(path, limit=200_000)
+            except OSError as exc:
+                return f"อ่านไม่ได้ครับ: {exc}", False
+            head = text.split("\n")[:60]
+            lines = [f"📄 {os.path.basename(path)} ({len(text.split(chr(10)))} บรรทัด)", ""]
+            lines.extend(f"   {i:>4}  {C.one_line(line, 88)}" for i, line in enumerate(head, 1))
+            if len(text.split("\n")) > 60:
+                lines.append("   …")
+            return "\n".join(lines), False
+
+        # --- ภาพรวมโปรเจกต์ ---
+        directory = rest or os.getcwd()
+        info = codescan.scan_project(directory)
+        if not info.get("ok"):
+            return f"สำรวจไม่ได้ครับ: {info.get('error')}", False
+
+        lines = [
+            f"🗂️ โปรเจกต์: {C.one_line(info['directory'], 55)}",
+            "",
+            f"   ไฟล์ที่อ่านได้ : {info['readable_count']} ไฟล์"
+            f" ({info['total_bytes'] // 1024} KB)",
+            f"   ไฟล์ที่ข้าม     : {info['unreadable_count']} ไฟล์",
+        ]
+        if info["by_ext"]:
+            top = ", ".join(f"{ext} {n}" for ext, n in list(info["by_ext"].items())[:6])
+            lines.append(f"   ชนิดไฟล์       : {top}")
+        if info["entries"]:
+            lines.append("   จุดเริ่มทำงาน   : " + ", ".join(os.path.basename(e) for e in info["entries"][:4]))
+        if info["configs"]:
+            lines.append("   ไฟล์ตั้งค่า      : " + ", ".join(os.path.basename(c) for c in info["configs"][:6]))
+        lines.append("")
+        lines.append("   ค้นในโค้ด : /โค้ด หา [คำ] ใน " + C.one_line(directory, 30))
+        lines.append("   หาปัญหา   : /โค้ด ตรวจ " + C.one_line(directory, 30))
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /จด (บันทึกเคสที่ซ่อมแล้ว) ----------------
+    def cmd_log(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /จด [อาการ] -> [สาเหตุ/ที่แก้]
+        /จด เคย [คำ]   ค้นเคสที่เคยซ่อม
+        /จด ทั้งหมด     ดูเคสทั้งหมด
+        """
+        import codescan
+
+        text = (arg or "").strip()
+        if not text:
+            return (
+                "จดเคสที่ซ่อมแล้ว 1 บรรทัดครับพี่:\n"
+                "   /จด เว็บร้าน กดบันทึกบิลแล้วค้าง -> localStorage เต็ม ล้างแล้วหาย\n"
+                "   /จด shop build fail -> ลืม commit lock file\n"
+                "\n"
+                "ค้นที่เคยซ่อม: /จด เคย localStorage",
+                False,
+            )
+
+        sub, _, rest = text.partition(" ")
+        if sub.lower() in ("เคย", "search", "หา"):
+            keyword = rest.strip()
+            if not keyword:
+                return "พิมพ์: /จด เคย [คำ]", False
+            hits = codescan.search_cases(keyword)
+            if not hits:
+                return (
+                    f"ยังไม่เคยจดเคสที่เกี่ยวกับ “{keyword}” ครับพี่\n"
+                    f"   ถ้าเจอแล้วจดได้เลย: /จด ... -> ...",
+                    False,
+                )
+            lines = [f"🔧 เคสที่เคยซ่อมใกล้เคียง “{keyword}” ({len(hits)} รายการ)", ""]
+            for case in hits:
+                label = f"[{case['project']}] " if case.get("project") else ""
+                lines.append(f"   {label}{case['symptom']}")
+                if case.get("fix"):
+                    lines.append(f"      → {case['fix']}")
+                lines.append(f"      ({C.age_text(case.get('time'))})")
+                lines.append("")
+            return "\n".join(lines), False
+
+        if sub.lower() in ("ทั้งหมด", "all", "list"):
+            data = codescan.load_cases()
+            if not data["cases"]:
+                return "ยังไม่มีเคสที่จดไว้ครับพี่ — เริ่มด้วย /จด [อาการ] -> [วิธีแก้]", False
+            lines = [f"📓 เคสที่จดไว้ {len(data['cases'])} รายการ", ""]
+            for case in data["cases"][-15:]:
+                label = f"[{case['project']}] " if case.get("project") else ""
+                lines.append(f"   • {label}{C.one_line(case['symptom'], 55)}")
+            if len(data["cases"]) > 15:
+                lines.append(f"   … และอีก {len(data['cases']) - 15} รายการ")
+            return "\n".join(lines), False
+
+        result = codescan.add_case(text)
+        if not result.get("ok"):
+            return f"จดไม่ได้ครับ: {result.get('error')}", False
+        case = result["case"]
+        lines = [f"📓 จดแล้วครับพี่ ({result['total']} เคส)"]
+        if case["project"]:
+            lines.append(f"   โปรเจกต์: {case['project']}")
+        lines.append(f"   อาการ: {C.one_line(case['symptom'], 70)}")
+        if case["fix"]:
+            lines.append(f"   ที่แก้: {C.one_line(case['fix'], 70)}")
+        return "\n".join(lines), False
+
     # ---------------- คำสั่ง: /ช่องทาง ----------------
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
@@ -1266,6 +1461,12 @@ COMMANDS = {
     "คลัง": App.cmd_vault,
     "vault": App.cmd_vault,
     "corpus": App.cmd_vault,
+    # แก้ปัญหาเว็บ/แอพ
+    "โค้ด": App.cmd_code,
+    "code": App.cmd_code,
+    "จด": App.cmd_log,
+    "log": App.cmd_log,
+    "เคส": App.cmd_log,
     "ออก": App.cmd_exit,
     "exit": App.cmd_exit,
     "quit": App.cmd_exit,
