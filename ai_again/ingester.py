@@ -31,7 +31,7 @@ import re
 import config as C
 import learner
 
-SUPPORTED_EXTENSIONS = (".txt", ".md", ".markdown", ".text", ".log")
+SUPPORTED_EXTENSIONS = (".txt", ".md", ".markdown", ".text", ".log", ".csv", ".tsv")
 MAX_FILE_BYTES = 2 * 1024 * 1024  # 2 MB พอสำหรับโน้ตในมือถือ
 
 
@@ -182,6 +182,13 @@ def split_text(text: str) -> list[dict]:
         if chunks:
             return _dedupe(chunks)
 
+    # ตาราง CSV/TSV (เช่น ไฟล์ราคา) — ต้องตรวจก่อน equals
+    # เพราะ CSV คือ "รายการ,ราคา" ไม่ใช่ "รายการ = ราคา"
+    if _looks_like_table(text):
+        chunks = _parse_table(text)
+        if chunks:
+            return _dedupe(chunks)
+
     if _count_equals_lines(text) >= 2:
         chunks = _parse_equals(text)
         if chunks:
@@ -267,11 +274,108 @@ def _parse_qa(text: str) -> list[dict]:
     return chunks
 
 
+def _looks_like_table(text: str) -> bool:
+    """ตรวจว่าข้อความหน้าตาเป็นตาราง CSV/TSV ไหม (หัวคั่นด้วย , ; หรือ tab)"""
+    lines = [ln for ln in text.split("\n") if ln.strip()]
+    if len(lines) < 2:
+        return False
+    for delimiter in (",", "\t", ";"):
+        counts = [ln.count(delimiter) for ln in lines[:5]]
+        if counts and all(c >= 1 for c in counts) and len(set(counts)) == 1:
+            return True
+    return False
+
+
+def _parse_table(text: str) -> list[dict]:
+    """
+    แปลงตารางเป็นความรู้ทีละแถว
+    ตัวอย่าง  "รายการ,ราคา\nเปลี่ยนยาง,350"  →  หัวข้อ "เปลี่ยนยาง" คำตอบ "ราคา: 350"
+    รองรับหัวตารางภาษาไทย/อังกฤษ, ค่าที่มีเครื่องหมายคำพูด, และไฟล์ที่ไม่มีหัวตาราง
+    """
+    import csv as _csv
+    import io as _io
+
+    lines = text.split("\n")
+    sample = next((ln for ln in lines if ln.strip()), "")
+    delimiter = max((",", "\t", ";"), key=sample.count)
+    if sample.count(delimiter) < 1:
+        return []
+
+    try:
+        rows = list(_csv.reader(_io.StringIO(text), delimiter=delimiter))
+    except _csv.Error:
+        return []
+
+    rows = [[(cell or "").strip() for cell in row] for row in rows]
+    rows = [row for row in rows if any(row)]
+    if len(rows) < 2:
+        return []
+
+    # ตัดสินว่ามีหัวตารางหรือไม่ — ต้องเทียบ "แถวแรก" กับ "แถวข้อมูล"
+    #
+    #   รายการ,ราคา      ← แถวแรกเป็นข้อความ
+    #   เปลี่ยนยาง,350    ← แถวข้อมูลเป็นตัวเลข  → มีหัวตาราง
+    #
+    #   ยางใน,150         ← แถวแรกก็เป็นตัวเลข
+    #   โซ่,400           ← แถวข้อมูลเป็นตัวเลข  → ไม่มีหัวตาราง (เป็นข้อมูลหมด)
+    #
+    data_numeric = any(
+        _is_number(row[1])
+        for row in rows[1:]
+        if len(row) > 1 and row[1]
+    )
+    first_row_numeric = bool(len(rows[0]) > 1 and _is_number(rows[0][1]))
+
+    if data_numeric:
+        has_header = not first_row_numeric
+    else:
+        # ตารางที่เป็นข้อความล้วน (เช่น รุ่น,สี) → ถือว่าแถวแรกเป็นหัวตาราง
+        has_header = True
+    if has_header:
+        header = rows[0]
+        body = rows[1:]
+    else:
+        header = [f"คอลัมน์{i + 1}" for i in range(len(rows[0]))]
+        body = rows
+
+    chunks: list[dict] = []
+    for row in body:
+        if not any(row):
+            continue
+        topic = row[0].strip()
+        if not topic:
+            continue
+        pairs = []
+        for index in range(1, min(len(row), len(header) + 1)):
+            value = row[index].strip()
+            if not value:
+                continue
+            if has_header:
+                label = header[index] if header[index] else f"คอลัมน์{index + 1}"
+                pairs.append(f"{label}: {value}")
+            else:
+                pairs.append(value)
+        answer = " | ".join(pairs) if pairs else topic
+        if answer.strip():
+            chunks.append({"topic": C.one_line(topic, 70), "answer": answer})
+    return chunks
+
+
+def _is_number(value: str) -> bool:
+    """ตรวจว่าข้อความหน้าตาเป็นตัวเลข/ราคาไหม"""
+    cleaned = re.sub(r"[,\s฿$]", "", str(value or ""))
+    try:
+        float(cleaned)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _parse_equals(text: str) -> list[dict]:
     """แยกบรรทัดรูปแบบ 'หัวข้อ = คำอธิบาย' (ต้องมีอย่างน้อย 1 บรรทัด)"""
     chunks = []
     for line in text.split("\n"):
-        match = re.match(r"^\s*([^=:\n]{2,60}?)\s*(?:=|=>)\s*(.{4,})$", line)
+        match = re.match(r"^\s*([^=:,\t\n]{2,60}?)\s*(?:=|=>)\s*(.{4,})$", line)
         if match:
             topic = match.group(1).strip(" -•*\t")
             answer = match.group(2).strip()

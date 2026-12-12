@@ -213,6 +213,7 @@ class App:
                 ("/จำไว้ว่า [ข้อความ]", "จำเร็ว ๆ (ถ้ามี = จะแยกหัวข้อ/คำตอบ)"),
                 ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
                 ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
+                ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
             ]),
             ("🔎 การค้นความจำ", [
                 ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
@@ -891,6 +892,160 @@ class App:
             False,
         )
 
+    # ---------------- คำสั่ง: /คลัง (สร้างฐานข้อมูล) ----------------
+    def cmd_vault(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /คลัง                  สรุปว่าฐานข้อมูลโตแค่ไหน
+        /คลัง สำรวจ [โฟลเดอร์]  ดูว่ามีไฟล์อะไร อะไรอ่านได้ (ยังไม่อ่าน)
+        /คลัง อ่าน [โฟลเดอร์]    อ่านทั้งโฟลเดอร์เข้าเป็นความรู้
+        /คลัง อ่าน [โฟลเดอร์] ทับ  อ่านซ้ำทั้งหมด (แม้ไฟล์ไม่เปลี่ยน)
+        /คลัง ไฟล์              รายชื่อไฟล์ที่อ่านแล้ว
+        /คลัง ตรวจ              รายการที่ควรตรวจ (ความมั่นใจต่ำ)
+        """
+        import corpus
+
+        sub, _, rest = (arg or "").strip().partition(" ")
+        sub = sub.strip().lower()
+        rest = rest.strip()
+
+        # --- สรุป ---
+        if not sub or sub in ("สรุป", "status"):
+            info = corpus.status(self.db)
+            lines = [
+                "🏛️ สถานะการสร้างฐานข้อมูล",
+                "",
+                f"   📚 ไฟล์ที่อ่านเข้าแล้ว : {info['files_ingested']} ไฟล์",
+                f"   🧠 ความรู้ทั้งหมด      : {info['items']} เรื่อง",
+                f"   🛠️ สกิล                : {info['skills']} อย่าง",
+            ]
+            if info["by_source"]:
+                parts = [
+                    f"{C.SOURCE_LABEL_TH.get(k, k)} {v}"
+                    for k, v in sorted(info["by_source"].items(), key=lambda kv: -kv[1])
+                ]
+                lines.append(f"   📥 ที่มา               : {', '.join(parts)}")
+            if info["low_confidence"]:
+                lines.append(f"   ⚠️ ความมั่นใจต่ำกว่า 80% : {info['low_confidence']} เรื่อง (/คลัง ตรวจ)")
+            if info["last_file_read"]:
+                lines.append(f"   🕐 อ่านไฟล์ล่าสุด       : {C.thai_datetime(info['last_file_read'])}")
+            lines.append("")
+            lines.append("   เริ่มสะสมข้อมูล:  /คลัง สำรวจ [โฟลเดอร์]")
+            return "\n".join(lines), False
+
+        # --- สำรวจ ---
+        if sub in ("สำรวจ", "scan", "ดู"):
+            if not rest:
+                return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /คลัง สำรวจ ~/notes", False
+            scan = corpus.scan_directory(rest)
+            if not scan.get("ok"):
+                return f"สำรวจไม่ได้ครับ: {scan.get('error')}", False
+
+            lines = [f"🔍 สำรวจโฟลเดอร์: {scan['directory']}", ""]
+            lines.append(f"   ✅ อ่านได้ทันที : {len(scan['readable'])} ไฟล์"
+                         f" ({scan['total_bytes'] // 1024} KB)")
+            for entry in scan["readable"][:10]:
+                lines.append(f"      • {C.one_line(entry['name'], 46)} ({entry['size'] // 1024} KB)")
+            if len(scan["readable"]) > 10:
+                lines.append(f"      … และอีก {len(scan['readable']) - 10} ไฟล์")
+
+            if scan["needs_conversion"]:
+                lines.append("")
+                lines.append(f"   🔄 ต้องแปลงก่อน : {len(scan['needs_conversion'])} ไฟล์")
+                seen_ext = set()
+                for entry in scan["needs_conversion"]:
+                    if entry["ext"] in seen_ext:
+                        continue
+                    seen_ext.add(entry["ext"])
+                    lines.append(f"      • {entry['name']} → {entry['reason']}")
+
+            if scan["skipped"]:
+                lines.append("")
+                lines.append(f"   ⏭️ ข้ามไว้ : {len(scan['skipped'])} ไฟล์")
+
+            if scan["readable"]:
+                lines.append("")
+                lines.append(f"   อ่านทั้งหมด:  /คลัง อ่าน {rest}")
+            return "\n".join(lines), False
+
+        # --- อ่านทั้งโฟลเดอร์ ---
+        if sub in ("อ่าน", "ingest", "โหลด"):
+            force = "ทับ" in rest or "force" in rest.lower()
+            directory = rest.replace("ทับ", "").replace("force", "").strip()
+            if not directory:
+                return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /คลัง อ่าน ~/notes", False
+
+            result = corpus.ingest_batch(self.db, directory, force=force)
+            if not result.get("ok"):
+                return f"อ่านไม่สำเร็จครับ: {result.get('error')}", False
+
+            lines = [f"📥 อ่านโฟลเดอร์แล้วครับพี่: {C.one_line(result['directory'], 50)}", ""]
+            lines.append(f"   ไฟล์ที่อ่าน : {result['files_read']} ไฟล์")
+            lines.append(f"   ความรู้ที่ได้: {result['items_learned']} เรื่อง")
+            if result["unchanged"]:
+                lines.append(f"   ข้าม (ไม่เปลี่ยน): {result['unchanged']} ไฟล์")
+            for entry in result["learned"][:6]:
+                lines.append(f"      • {C.one_line(entry['name'], 40)} → {entry['items']} เรื่อง")
+            if len(result["learned"]) > 6:
+                lines.append(f"      … และอีก {len(result['learned']) - 6} ไฟล์")
+
+            if result["failed"]:
+                lines.append("")
+                lines.append(f"   ⚠️ อ่านไม่ได้ {len(result['failed'])} ไฟล์:")
+                for entry in result["failed"][:3]:
+                    lines.append(f"      • {entry['name']}: {entry['error']}")
+
+            if result["needs_conversion"]:
+                lines.append("")
+                lines.append(f"   🔄 ยังต้องแปลงก่อน {len(result['needs_conversion'])} ไฟล์"
+                             " (/คลัง สำรวจ เพื่อดูวิธีแปลง)")
+
+            lines.append("")
+            lines.append(f"   ไฟล์ในทะเบียนทั้งหมด: {result['manifest_count']} | "
+                         f"ความรู้ในสมอง: {len(self.db['knowledge']['items'])} เรื่อง")
+            self._autosave_quiet()
+            return "\n".join(lines), False
+
+        # --- รายชื่อไฟล์ที่อ่านแล้ว ---
+        if sub in ("ไฟล์", "files", "ทะเบียน"):
+            manifest = corpus.load_manifest()
+            if not manifest["files"]:
+                return "ยังไม่เคยอ่านไฟล์ไหนเลยครับพี่ — เริ่มที่ /คลัง สำรวจ [โฟลเดอร์]", False
+            lines = [f"📄 ไฟล์ที่อ่านเข้าแล้ว {len(manifest['files'])} ไฟล์"]
+            for entry in manifest["files"][-15:]:
+                lines.append(
+                    f"   • {C.one_line(entry.get('name', ''), 40)}"
+                    f" — {entry.get('items', 0)} เรื่อง ({C.age_text(entry.get('read_at'))})"
+                )
+            if len(manifest["files"]) > 15:
+                lines.append(f"   … และอีก {len(manifest['files']) - 15} ไฟล์")
+            return "\n".join(lines), False
+
+        # --- ตรวจคุณภาพ ---
+        if sub in ("ตรวจ", "review", "คุณภาพ"):
+            queue = corpus.review_queue(self.db)
+            if not queue:
+                return "✅ ไม่มีรายการที่น่ากังวลครับพี่ ความรู้ทุกเรื่องความมั่นใจ 80% ขึ้นไป", False
+            lines = [f"🔎 รายการที่ควรตรวจ {len(queue)} เรื่อง", ""]
+            for index, item in enumerate(queue, 1):
+                lines.append(
+                    f"{index:>2}. {C.one_line(item['topic'], 40)}"
+                    f"  (มั่นใจ {item.get('confidence', 0)}%, {C.age_text(item.get('time'))})"
+                )
+                lines.append(f"     {C.one_line(item.get('answer', ''), 70)}")
+            lines.append("")
+            lines.append("   แก้ด้วย: /แก้ [หัวข้อ] = [คำตอบใหม่]  แล้ว /ยืนยัน")
+            return "\n".join(lines), False
+
+        return (
+            "คำสั่งคลังข้อมูลครับพี่:\n"
+            "   /คลัง                 — สรุปว่าฐานข้อมูลโตแค่ไหน\n"
+            "   /คลัง สำรวจ [โฟลเดอร์] — ดูว่ามีไฟล์อะไร อะไรอ่านได้\n"
+            "   /คลัง อ่าน [โฟลเดอร์]  — อ่านทั้งโฟลเดอร์เข้าเป็นความรู้\n"
+            "   /คลัง ไฟล์            — รายชื่อไฟล์ที่อ่านแล้ว\n"
+            "   /คลัง ตรวจ            — รายการที่ควรตรวจ (ความมั่นใจต่ำ)",
+            False,
+        )
+
     # ---------------- คำสั่ง: /ช่องทาง ----------------
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
@@ -1107,6 +1262,10 @@ COMMANDS = {
     "คลาวด์": App.cmd_cloud,
     "cloud": App.cmd_cloud,
     "sync": App.cmd_cloud,
+    # คลังข้อมูล (ช่วงสร้างฐานข้อมูล)
+    "คลัง": App.cmd_vault,
+    "vault": App.cmd_vault,
+    "corpus": App.cmd_vault,
     "ออก": App.cmd_exit,
     "exit": App.cmd_exit,
     "quit": App.cmd_exit,

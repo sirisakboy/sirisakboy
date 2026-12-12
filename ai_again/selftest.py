@@ -361,6 +361,81 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
                  "AI_AGAIN_DEVICE_ID", "AI_AGAIN_DEVICE_TOKEN"):
         os.environ.pop(name, None)
 
+    # ---------------- 11ค) คลังข้อมูล (Corpus) + ตาราง CSV ----------------
+    print("\n[11ค] คลังข้อมูล และไฟล์ตาราง (ช่วงสร้างฐานข้อมูล)")
+    import corpus
+
+    # --- ตัวแยกตาราง ---
+    cases = [
+        ("ยางใน,150\nโซ่,400\n", 2, "ไม่มีหัวตาราง"),
+        ("รายการ,ราคา\nเปลี่ยนยาง,350\nปะยาง,80\n", 2, "มีหัวตาราง"),
+        ("อะไหล่,ราคา,สต็อก\nหัวเทียน NGK,120,15\nกรองอากาศ,250,3\n", 2, "3 คอลัมน์"),
+        ("รายการ\tราคา\nน้ำมันเครื่อง\t180\n", 1, "TSV"),
+    ]
+    for text, expected, label in cases:
+        parsed = ingester.split_text(text)
+        report.check(f"อ่านตารางได้ถูกต้อง: {label}", len(parsed) == expected,
+                     str([c["topic"] for c in parsed]))
+    headerless = ingester.split_text("ยางใน,150\nโซ่,400\n")
+    report.check("ตารางไม่มีหัวตาราง → คำตอบเป็นค่า ไม่ใช่ 'คอลัมน์2'",
+                 all("คอลัมน์" not in c["answer"] for c in headerless),
+                 str(headerless))
+    report.check("ข้อความธรรมดาไม่ถูกเข้าใจผิดเป็นตาราง",
+                 len(ingester.split_text("วันนี้อากาศดี\nไปซ่อมรถมา\nลูกค้าพอใจ")) >= 1)
+
+    # --- สแกนโฟลเดอร์จริง ---
+    corpus_dir = os.path.join(temp_dir, "notes")
+    os.makedirs(os.path.join(corpus_dir, "เก่า"), exist_ok=True)
+    with open(os.path.join(corpus_dir, "งานซ่อม.md"), "w", encoding="utf-8") as fh:
+        fh.write("# ตั้งโซ่\nกดโซ่ตรงกลางหย่อน 2 ซม.\n\n# ตั้งไฟหน้า\nปรับสกรูใต้ไฟหน้า\n")
+    with open(os.path.join(corpus_dir, "ราคา.csv"), "w", encoding="utf-8") as fh:
+        fh.write("รายการ,ราคา\nเปลี่ยนยาง,350\nปะยาง,80\n")
+    with open(os.path.join(corpus_dir, "เก่า", "faq.txt"), "w", encoding="utf-8") as fh:
+        fh.write("ถาม: รับประกันกี่วัน\nตอบ: 30 วัน\n")
+    with open(os.path.join(corpus_dir, "คู่มือ.pdf"), "w", encoding="utf-8") as fh:
+        fh.write("fake")
+    with open(os.path.join(corpus_dir, ".hidden"), "w", encoding="utf-8") as fh:
+        fh.write("ซ่อน")
+
+    scan = corpus.scan_directory(corpus_dir)
+    report.check("สแกนเจอไฟล์ที่อ่านได้ (รวมโฟลเดอร์ย่อย)",
+                 scan["ok"] and len(scan["readable"]) == 3,
+                 str([e["name"] for e in scan["readable"]]))
+    report.check("สแกนแยกไฟล์ที่ต้องแปลงก่อนได้", len(scan["needs_conversion"]) == 1)
+    report.check("สแกนข้ามไฟล์ซ่อน", all(not e["name"].startswith(".") for e in scan["readable"]))
+
+    # --- อ่านทั้งโฟลเดอร์ ---
+    before_items = len(db["knowledge"]["items"])
+    batch = corpus.ingest_batch(db, corpus_dir)
+    report.check("อ่านทั้งโฟลเดอร์สำเร็จ", batch["ok"] and batch["files_read"] == 3,
+                 str(batch.get("failed")))
+    report.check("ได้ความรู้เพิ่มขึ้น", len(db["knowledge"]["items"]) > before_items)
+    report.check("บันทึกทะเบียนไฟล์ (manifest)", batch["manifest_count"] == 3)
+    report.check("มี manifest ในโฟลเดอร์ข้อมูล", os.path.exists(corpus._manifest_path()))
+
+    # --- รันซ้ำต้องไม่ทำซ้ำ ---
+    count_after_first = len(db["knowledge"]["items"])
+    batch2 = corpus.ingest_batch(db, corpus_dir)
+    report.check("อ่านซ้ำ → ข้ามไฟล์ที่ไม่เปลี่ยน", batch2["files_read"] == 0 and batch2["unchanged"] == 3)
+    report.check("อ่านซ้ำ → ความรู้ไม่เพิ่ม", len(db["knowledge"]["items"]) == count_after_first)
+
+    # --- ไฟล์เปลี่ยนต้องถูกอ่านใหม่ ---
+    with open(os.path.join(corpus_dir, "ราคา.csv"), "w", encoding="utf-8") as fh:
+        fh.write("รายการ,ราคา\nเปลี่ยนยาง,380\nปะยาง,90\n")
+    batch3 = corpus.ingest_batch(db, corpus_dir)
+    report.check("ไฟล์เปลี่ยน → อ่านใหม่เฉพาะไฟล์นั้น", batch3["files_read"] == 1)
+
+    # --- force ต้องอ่านทั้งหมด ---
+    batch4 = corpus.ingest_batch(db, corpus_dir, force=True)
+    report.check("force=True → อ่านซ้ำทั้งหมด", batch4["files_read"] == 3)
+
+    # --- สถานะ/คุณภาพ ---
+    info = corpus.status(db)
+    report.check("สรุปสถานะคลังได้", info["files_ingested"] == 3 and info["items"] > 0)
+    report.check("ตรวจคุณภาพคืนรายการได้", isinstance(corpus.review_queue(db), list))
+    report.check("อ่านโฟลเดอร์ที่ไม่มีอยู่ → ไม่พัง",
+                 corpus.ingest_batch(db, "/no/such/dir")["ok"] is False)
+
     # ---------------- 12) บันทึก/โหลดซ้ำ + ความทนทานของไฟล์ ----------------
     print("\n[12] บันทึกแล้วโหลดใหม่ + ความทนทานของไฟล์")
     storage.save_all(db)
