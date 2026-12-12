@@ -217,6 +217,10 @@ class App:
                 ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
                 ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
                 ("/โค้ด ตรวจ [โฟลเดอร์]", "หาปัญหาที่เจอบ่อย (TODO/คีย์หลุด/log ค้าง)"),
+                ("/อีซียู [ไฟล์]", "ดูไฟล์ ECU: รุ่น/ECU-ID/ขนาด"),
+                ("/อีซียู หา [ไฟล์]", "หาแผนที่น้ำมัน/ไฟจุด ใน firmware"),
+                ("/อีซียู เทียบ [เก่า] [ใหม่]", "เปลี่ยนอะไรไปบ้าง ทีละไบต์"),
+                ("/อีซียู ตรวจ [เดิม] [จูน]", "ตรวจก่อนแฟลช (กัน ECU ตาย)"),
                 ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
                 ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
             ]),
@@ -1242,6 +1246,254 @@ class App:
         return "\n".join(lines), False
 
     # ---------------- คำสั่ง: /ช่องทาง ----------------
+
+    # ---------------- คำสั่ง: /อีซียู (จูน ECU) ----------------
+    def cmd_ecu(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /อีซียู                        วิธีใช้
+        /อีซียู [ไฟล์]                 ดูว่า ECU อะไร + มีอะไรในไฟล์
+        /อีซียู หา [ไฟล์]              หาแผนที่เชื้อเพลิง/ไฟจุด
+        /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตารางเป็นตัวเลข
+        /อีซียู เทียบ [เก่า] [ใหม่]    เปลี่ยนอะไรไปบ้าง
+        /อีซียู ตรวจ [เดิม] [จูน]      ตรวจก่อนแฟลช
+        /อีซียู จด [งาน] [เก่า] [ใหม่] บันทึกงานจูน
+        /อีซียู ประวัติ                 งานจูนที่เคยทำ
+        """
+        import ecutune
+
+        text = (arg or "").strip()
+        if not text:
+            return (
+                "ผู้ช่วยจูน ECU ครับพี่ — ทำงานกับไฟล์ .bin/.hex โดยตรง\n"
+                "\n"
+                "   /อีซียู [ไฟล์]                  ดูว่าเป็น ECU อะไร\n"
+                "   /อีซียู หา [ไฟล์]               หาแผนที่น้ำมัน/ไฟจุด\n"
+                "   /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตาราง\n"
+                "   /อีซียู เทียบ [เก่า] [ใหม่]     เปลี่ยนอะไรไปบ้าง\n"
+                "   /อีซียู ตรวจ [เดิม] [จูน]       ตรวจก่อนแฟลช\n"
+                "   /อีซียู จด [งาน] [เก่า] [ใหม่]  บันทึกงานจูน\n"
+                "   /อีซียู ประวัติ                  งานที่เคยทำ\n"
+                "\n"
+                "อ่านอย่างเดียว — ไม่เขียนทับไฟล์ ECU ของพี่เด็ดขาด",
+                False,
+            )
+
+        sub, _, rest = text.partition(" ")
+        sub_l = sub.lower()
+
+        # --- ประวัติงานจูน ---
+        if sub_l in ("ประวัติ", "history", "log"):
+            sessions = ecutune.load_sessions(C.MEMORY_DIR)
+            if not sessions:
+                return "ยังไม่มีงานจูนที่บันทึกไว้ครับพี่ — ใช้ /อีซียู จด ...", False
+            lines = [f"🔧 งานจูนที่เคยทำ {len(sessions)} ครั้ง", ""]
+            for s_ in sessions[-10:]:
+                sm = s_.get("summary", {})
+                lines.append(f"   • {s_.get('job', '-')} — {s_.get('when', '-')}")
+                if sm.get("identical"):
+                    lines.append("      (ไฟล์เหมือนเดิม ไม่ได้แก้อะไร)")
+                else:
+                    lines.append(
+                        f"      แก้ {sm.get('diff_bytes', 0):,} ไบต์ / "
+                        f"{sm.get('regions', 0)} ช่วง"
+                        + (f" · ขึ้น {sm['up']}" if sm.get("up") else "")
+                        + (f" · ลง {sm['down']}" if sm.get("down") else "")
+                    )
+            return "\n".join(lines), False
+
+        # --- เทียบสองไฟล์ ---
+        if sub_l in ("เทียบ", "diff", "compare"):
+            parts = _split_paths(rest)
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู เทียบ [ไฟล์เดิม] [ไฟล์ใหม่]", False
+            try:
+                d = ecutune.diff_files(parts[0], parts[1])
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            if d["identical"]:
+                return "✅ สองไฟล์เหมือนกันทุกไบต์ — ไม่มีการแก้ไข", False
+
+            lines = [
+                f"🔍 ต่างกัน {d['diff_bytes']:,} ไบต์ / {len(d['regions'])} ช่วง",
+                "",
+            ]
+            for g in d["regions"][:12]:
+                lines.append(
+                    f"   {g['offset_hex']:<10} {g['length']:>4} ไบต์  "
+                    f"{g['old_hex'][:14]} → {g['new_hex'][:14]}  ({g['direction']})"
+                )
+            if len(d["regions"]) > 12:
+                lines.append(f"   … และอีก {len(d['regions']) - 12} ช่วง")
+            if not d["same_size"]:
+                tail = d.get("tail", {})
+                lines.append("")
+                lines.append(
+                    f"   ⚠️ ขนาดไม่เท่ากัน ({d['old_size']:,} vs {d['new_size']:,}) "
+                    + ("— ส่วนเกินเป็น flash ว่าง" if tail.get("fill_only") else "— ตรวจให้ดี")
+                )
+            up = sum(1 for g in d["regions"] if g["direction"] == "ขึ้น")
+            down = sum(1 for g in d["regions"] if g["direction"] == "ลง")
+            if up or down:
+                lines.append("")
+                lines.append(
+                    f"   ทิศทาง: ขึ้น {up} ช่วง · ลง {down} ช่วง"
+                    " (ขึ้น = ค่าเพิ่ม/เติมน้ำมันมากขึ้น)"
+                )
+            return "\n".join(lines), False
+
+        # --- ตรวจก่อนแฟลช ---
+        if sub_l in ("ตรวจ", "check"):
+            parts = _split_paths(rest)
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู ตรวจ [ไฟล์เดิม] [ไฟล์จูน]", False
+            try:
+                r = ecutune.pre_flash_check(parts[0], parts[1])
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            lines = []
+            if r["ok"]:
+                lines.append("✅ ผ่านการตรวจเบื้องต้น — ยังต้องยืนยัน checksum ก่อนแฟลช")
+            else:
+                lines.append("🛑 ห้ามแฟลชตอนนี้ครับพี่:")
+            for b in r["blockers"]:
+                lines.append(f"   - {b}")
+            if r["warnings"]:
+                lines.append("")
+                for w in r["warnings"]:
+                    lines.append(f"   ⚠️ {w}")
+            return "\n".join(lines), False
+
+        # --- บันทึกงานจูน ---
+        if sub_l in ("จด", "save", "record"):
+            parts = _split_paths(rest)
+            split_at = _find_path_pair(parts)
+            if split_at is None:
+                return (
+                    "พิมพ์: /อีซียู จด [ชื่องาน] [ไฟล์เดิม] [ไฟล์จูน] [หมายเหตุ]\n"
+                    "   เช่น /อีซียู จด PCX150 ลูกค้าA old.bin tuned.bin เพิ่มน้ำมันช่วงกลาง",
+                    False,
+                )
+            job = " ".join(parts[:split_at]).strip() or "งานจูน"
+            old_p, new_p = parts[split_at], parts[split_at + 1]
+            note = " ".join(parts[split_at + 2:])
+            try:
+                rec = ecutune.session_record(job, old_p, new_p, note)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+            path = ecutune.save_session(rec, C.MEMORY_DIR)
+            sm = rec["summary"]
+            lines = [f"💾 บันทึกงานจูน “{job}” แล้วครับพี่"]
+            if sm["identical"]:
+                lines.append("   (ไฟล์เหมือนเดิม — ไม่ได้แก้อะไร)")
+            else:
+                lines.append(
+                    f"   แก้ {sm['diff_bytes']:,} ไบต์ / {sm['regions']} ช่วง"
+                )
+            lines.append(f"   เก็บที่: {os.path.basename(path)}")
+            return "\n".join(lines), False
+
+        # --- อ่านตาราง ---
+        if sub_l in ("ตาราง", "table"):
+            parts = rest.split()
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู ตาราง [ไฟล์] [offset] [ขนาด เช่น 16x16]", False
+            path = parts[0]
+            try:
+                offset = int(parts[1], 0)
+            except ValueError:
+                return f"offset ไม่ถูกต้อง: {parts[1]} (ใส่แบบ 0x20000)", False
+            rows, cols = 16, 16
+            if len(parts) > 2 and "x" in parts[2].lower():
+                try:
+                    rows, cols = (int(x) for x in parts[2].lower().split("x", 1))
+                except ValueError:
+                    return f"ขนาดตารางไม่ถูกต้อง: {parts[2]} (ใส่แบบ 16x16)", False
+            try:
+                table = ecutune.read_table_from_file(path, offset, rows, cols)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านตารางไม่ได้ครับ: {exc}", False
+
+            st = ecutune.table_stats(table)
+            lines = [
+                f"📊 ตาราง {rows}×{cols} @ {hex(offset)}",
+                f"   ต่ำสุด {st['min']:g} · สูงสุด {st['max']:g} · เฉลี่ย {st['avg']:g}",
+                "",
+            ]
+            for row in table[:6]:
+                lines.append("   " + " ".join(f"{v:6.1f}" for v in row[:10]))
+            if rows > 6:
+                lines.append(f"   … อีก {rows - 6} แถว")
+            lines.append("")
+            lines.append(f"   ส่งออก CSV: python3 ecutune.py table {path} --offset {hex(offset)} --csv fuel.csv")
+            return "\n".join(lines), False
+
+        # --- หา map ---
+        if sub_l in ("หา", "maps", "map"):
+            path = rest.strip()
+            if not path:
+                return "พิมพ์: /อีซียู หา [ไฟล์]", False
+            try:
+                r = ecutune.find_maps(path)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            if not r["maps"]:
+                return (
+                    f"⚠️ {r['note']}\n"
+                    f"   ไฟล์: {os.path.basename(path)} ({r['size']:,} ไบต์)",
+                    False,
+                )
+
+            lines = [f"🗺️ เจอ {len(r['maps'])} ตารางที่น่าจะเป็นแผนที่", ""]
+            for m in r["maps"][:8]:
+                lines.append(
+                    f"   {m['offset_hex']:<10} {m['rows']}×{m['cols']:<3} "
+                    f"คะแนน {m['score']:<6} ค่า {m['value_min']}-{m['value_max']}"
+                )
+            b = r["best"]
+            lines.append("")
+            lines.append(f"   ใกล้น่าดูสุด: {b['offset_hex']} ({b['rows']}×{b['cols']})")
+            if r["note"]:
+                lines.append(f"   ⚠️ {r['note']}")
+            lines.append("")
+            lines.append(f"   อ่านค่าจริง: /อีซียู ตาราง {path} {b['offset_hex']} {b['rows']}x{b['cols']}")
+            return "\n".join(lines), False
+
+        # --- ค่าเริ่มต้น: ดูข้อมูลไฟล์ ---
+        path = text
+        try:
+            fp = ecutune.fingerprint(path)
+        except ecutune.EcuFileError as exc:
+            return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+        lines = [
+            f"🔧 {fp['name']} ({fp['kind']})",
+            f"   ขนาด: {fp['size']:,} ไบต์ — {fp['standard_class']}",
+            f"   md5 : {fp['md5']}",
+        ]
+        ids = [i for i in fp["ecu_ids"] if i["confidence"] >= 75]
+        if ids:
+            lines.append("   ECU-ID:")
+            for i in ids[:4]:
+                lines.append(f"      {i['value']} @ {i['offset_hex']}")
+            # ค้นในคลังความรู้
+            for i in ids[:4]:
+                known = ecutune.lookup_ecu(i["value"])
+                if known:
+                    lines.append(f"      → {known['model']} (รู้จักในคลัง)")
+        elif fp["ecu_ids"]:
+            lines.append("   ECU-ID ที่เดาได้ (ยังไม่ยืนยัน):")
+            for i in fp["ecu_ids"][:3]:
+                lines.append(f"      {i['value']} @ {i['offset_hex']} (เดา)")
+        else:
+            lines.append("   ⚠️ ไม่พบ ECU-ID — บอกไม่ได้ว่าเป็น ECU รุ่นไหน")
+
+        lines.append("")
+        lines.append(f"   หาแผนที่: /อีซียู หา {path}")
+        return "\n".join(lines), False
+
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
 
@@ -1467,10 +1719,50 @@ COMMANDS = {
     "จด": App.cmd_log,
     "log": App.cmd_log,
     "เคส": App.cmd_log,
+    # จูน ECU
+    "อีซียู": App.cmd_ecu,
+    "ecu": App.cmd_ecu,
     "ออก": App.cmd_exit,
     "exit": App.cmd_exit,
     "quit": App.cmd_exit,
 }
+
+
+
+
+def _find_path_pair(tokens: list[str]) -> int | None:
+    """
+    หาตำแหน่งที่ไฟล์สองไฟล์ติดกันใน tokens
+
+    จำเป็นเพราะชื่องานมีเว้นวรรคได้:
+        ["PCX150", "ลูกค้าA", "old.bin", "tuned.bin", "เพิ่มน้ำมัน"]
+        → 2  (job = "PCX150 ลูกค้าA")
+
+    ถ้าไม่มีไฟล์ที่มีจริง ให้ถอยไปใช้สองตัวสุดท้าย
+    """
+    if len(tokens) < 2:
+        return None
+    for i in range(len(tokens) - 1):
+        if os.path.isfile(tokens[i]) and os.path.isfile(tokens[i + 1]):
+            return i
+    if len(tokens) >= 2:
+        return len(tokens) - 2
+    return None
+
+
+def _split_paths(text: str) -> list[str]:
+    """
+    แยก argument ที่เป็น path ออกจากกัน
+
+    `/อีซียู เทียบ a.bin b.bin`        → ["a.bin", "b.bin"]
+    `/อีซียู เทียบ "my file.bin" b.bin` → ["my file.bin", "b.bin"]
+    """
+    import shlex
+
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
 
 
 # ===============================================================

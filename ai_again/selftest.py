@@ -559,6 +559,137 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         (C.MEMORY_DIR, C.MEMORY_PATH, C.KNOWLEDGE_PATH, C.SKILLS_PATH,
          C.USER_PATH, C.BACKUP_PATH) = saved_paths
 
+    # ---------------- 11จ) จูน ECU: อ่าน/หา/เทียบ/ตรวจ ----------------
+    print("\n[11จ] จูน ECU: อ่านไฟล์ · หาแผนที่ · เทียบ · ตรวจก่อนแฟลช")
+    import ecutune
+
+    ecu_dir = tempfile.mkdtemp(prefix="ecu_")
+    try:
+        # สร้าง firmware จำลอง: flash ว่าง + ตาราง 16x16 กลางไฟล์
+        fw = bytearray([0xFF]) * 4096
+        fw[0:5] = b"PARFW"
+        base = 1024
+        for r in range(16):
+            for c in range(16):
+                fw[base + r * 16 + c] = 0x80 + r * 4 + c // 2
+        stock = os.path.join(ecu_dir, "stock.bin")
+        with open(stock, "wb") as fh:
+            fh.write(fw)
+
+        # ไฟล์จูน: ดันค่าแถว 4-7 ขึ้น 6
+        tuned = bytearray(fw)
+        for r in range(4, 8):
+            for c in range(16):
+                idx = base + r * 16 + c
+                tuned[idx] = min(255, tuned[idx] + 6)
+        tuned_path = os.path.join(ecu_dir, "tuned.bin")
+        with open(tuned_path, "wb") as fh:
+            fh.write(tuned)
+
+        # --- อ่านไฟล์ ---
+        fp = ecutune.fingerprint(stock)
+        report.check("อ่าน fingerprint ได้", fp["size"] == 4096)
+        report.check("รู้ว่าเป็น bin", fp["kind"] == "bin")
+        report.check("เจอ marker PARFW", any(i["value"] == "PARFW" for i in fp["ecu_ids"]))
+        report.check("บอกขนาดมาตรฐานได้", "4 KB" in fp["standard_class"])
+
+        # --- hex dump (ไม่ใช่ Intel HEX) ---
+        hex_path = os.path.join(ecu_dir, "stock.hex")
+        with open(hex_path, "w", encoding="ascii") as fh:
+            fh.write(bytes(fw).hex())
+        fp_hex = ecutune.fingerprint(hex_path)
+        report.check("อ่าน .hex แบบ ASCII hex dump ได้", fp_hex["kind"] == "hex")
+        report.check(".hex ถอดออกมาได้ขนาดเท่า .bin", fp_hex["size"] == fp["size"])
+
+        # --- ไฟล์ว่าง/ไฟล์ไม่มี ---
+        empty = os.path.join(ecu_dir, "empty.bin")
+        open(empty, "wb").close()
+        try:
+            ecutune.read_firmware(empty)
+            report.check("ไฟล์ 0 ไบต์ ต้องไม่ผ่าน", False)
+        except ecutune.EcuFileError:
+            report.check("ไฟล์ 0 ไบต์ ถูกปฏิเสธพร้อมเหตุผล", True)
+        try:
+            ecutune.read_firmware(os.path.join(ecu_dir, "ไม่มีจริง.bin"))
+            report.check("ไฟล์ไม่มี ต้องไม่ผ่าน", False)
+        except ecutune.EcuFileError:
+            report.check("ไฟล์ที่ไม่มี ถูกปฏิเสธ", True)
+
+        # --- หาแผนที่: ต้องเจอตารางจริง และต้องไม่หลง flash ว่าง ---
+        found = ecutune.find_maps(stock)
+        offsets = [m["offset"] for m in found["maps"]]
+        report.check("เจอตารางที่ฝังไว้ (offset 1024)", 1024 in offsets)
+        report.check("เดาขนาดตาราง 16x16 ถูก", found["best"]["rows"] == 16
+                     and found["best"]["cols"] == 16)
+        report.check("ไม่นับ flash ว่าง (offset 0) เป็นแผนที่", 0 not in offsets)
+        report.check("ไม่ปล่อย map ปลอมหลายอันซ้ำ ๆ", len(found["maps"]) == 1)
+
+        # --- flash ว่างล้วน ต้องไม่เจออะไรเลย ---
+        blank = os.path.join(ecu_dir, "blank.bin")
+        with open(blank, "wb") as fh:
+            fh.write(bytes([0xFF]) * 4096)
+        report.check("flash ว่างล้วน → ไม่มีแผนที่", not ecutune.find_maps(blank)["maps"])
+
+        # --- อ่านตารางเป็นตัวเลข ---
+        table = ecutune.read_table_from_file(stock, base, 16, 16)
+        report.check("อ่านตารางได้ 16 แถว", len(table) == 16 and len(table[0]) == 16)
+        report.check("ค่าแรกของตารางถูก", table[0][0] == 0x80)
+        stats = ecutune.table_stats(table)
+        report.check("สรุปตาราง (min/max) ถูก", stats["min"] == 128 and stats["max"] == 195)
+        csv_path = os.path.join(ecu_dir, "fuel.csv")
+        ecutune.export_table_csv(table, csv_path)
+        report.check("ส่งออก CSV ได้", os.path.getsize(csv_path) > 100)
+
+        # --- เทียบสองไฟล์ ---
+        d = ecutune.diff_files(stock, tuned_path)
+        report.check("เทียบแล้วเจอว่าต่างกัน", not d["identical"])
+        report.check("นับไบต์ที่ต่างถูก (4 แถว × 16)", d["diff_bytes"] == 64)
+        report.check("บอกทิศทางว่าขึ้น", d["regions"][0]["direction"] == "ขึ้น")
+        same = ecutune.diff_files(stock, stock)
+        report.check("เทียบไฟล์เดียวกัน → เหมือนกันทุกไบต์", same["identical"])
+
+        # --- เช็คก่อนแฟลช ---
+        ok_check = ecutune.pre_flash_check(stock, tuned_path)
+        report.check("ไฟล์ถูกต้อง → ผ่านการตรวจ", ok_check["ok"])
+        report.check("เตือนเรื่อง checksum เสมอ", any("checksum" in w for w in ok_check["warnings"]))
+
+        wrong = os.path.join(ecu_dir, "wrong.bin")
+        with open(wrong, "wb") as fh:
+            fh.write(bytes(tuned)[:2048])
+        bad = ecutune.pre_flash_check(stock, wrong)
+        report.check("ขนาดไม่เท่า → ห้ามแฟลช", not bad["ok"])
+        report.check("บอกเหตุผลว่าขนาดไม่เท่า",
+                     any("ขนาด" in b for b in bad["blockers"]))
+        blank_check = ecutune.pre_flash_check(stock, blank)
+        report.check("ไฟล์จูนว่างเปล่า → ห้ามแฟลช", not blank_check["ok"])
+
+        # --- คลังความรู้ ECU ---
+        known = ecutune.lookup_ecu("38770-K1M-T01")
+        report.check("ค้น ECU ที่รู้จักได้", known and known["model"] == "PCX 150")
+        report.check("ECU ที่ไม่รู้จัก → คืน None (ไม่เดา)",
+                     ecutune.lookup_ecu("99999-XXX-XXX") is None)
+
+        # --- บันทึกงานจูน ---
+        rec = ecutune.session_record("PCX150 ลูกค้าA", stock, tuned_path, "เพิ่มน้ำมันกลาง")
+        report.check("สร้างบันทึกงานจูนได้", rec["summary"]["diff_bytes"] == 64)
+        saved = ecutune.save_session(rec, ecu_dir)
+        report.check("บันทึกงานจูนลงไฟล์ได้", os.path.getsize(saved) > 50)
+        sessions = ecutune.load_sessions(ecu_dir)
+        report.check("อ่านประวัติงานจูนกลับมาได้", len(sessions) == 1)
+        report.check("ประวัติเก็บชื่องาน/หมายเหตุครบ",
+                     sessions[0]["job"] == "PCX150 ลูกค้าA"
+                     and "กลาง" in sessions[0]["notes"])
+
+        # --- ช่วยแยก path ที่ชื่องานมีเว้นวรรค ---
+        import main as main_mod
+        parts = ["PCX150", "ลูกค้าA", stock, tuned_path, "เพิ่มน้ำมัน"]
+        report.check("หา path คู่แรกที่ไฟล์มีจริงได้", main_mod._find_path_pair(parts) == 2)
+    finally:
+        import shutil as _sh
+
+        _sh.rmtree(ecu_dir, ignore_errors=True)
+
+
 
 def run() -> int:
     """รันชุดทดสอบทั้งหมดในโฟลเดอร์ชั่วคราว คืน exit code"""

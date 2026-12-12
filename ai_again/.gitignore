@@ -28,3 +28,6 @@ corpus_manifest.json
 
 # เคสซ่อมส่วนตัว (เฉพาะเครื่อง)
 fix_cases.json
+
+# ประวัติงานจูน ECU (เฉพาะเครื่อง)
+ecu_sessions.json
