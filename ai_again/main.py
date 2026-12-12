@@ -1,0 +1,1090 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+main.py — จุดเริ่มต้นของ AI Again v2 (Entry + CLI + Command Router)
+==================================================================
+วิธีรันใน Termux:
+    cd ~/sirisakboy/ai_again
+    python main.py
+
+โหมดใช้งานอื่น (มีประโยชน์ตอนเทส/ใช้จากสคริปต์):
+    python main.py --once "วิธีเปลี่ยนน้ำมันเครื่อง"      ถามครั้งเดียวแล้วจบ
+    python main.py --teach "หัวข้อ=คำตอบ"                สอนแล้วจบ
+    python main.py --status                              ดูสถิติแล้วจบ
+    python main.py --selftest                            ทดสอบตัวเองทั้งระบบ
+    python main.py --memory ~/ai_data                    ใช้โฟลเดอร์ข้อมูลอื่น
+
+หลักการของ CLI นี้:
+- พิมพ์อะไรที่ไม่ขึ้นต้นด้วย / → เข้า "สมอง" (brain.think) คิด 4 ขั้นแล้วตอบ
+- พิมพ์ /คำสั่ง → เข้า command router (commands ทั้งหมดอยู่ใน handle_command)
+- ออกจากโปรแกรม → บันทึกทุกไฟล์อัตโนมัติ + ปลด lock
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import textwrap
+
+# ให้ import ได้ทั้งรันตรง ๆ (python main.py) และ import เป็นโมดูล
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import brain as brain_mod
+import commands
+import config as C
+import ingester
+import learner
+import storage
+
+# ---------------------------------------------------------------
+# สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
+# ---------------------------------------------------------------
+class Paint:
+    enabled = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+    @classmethod
+    def _wrap(cls, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if cls.enabled else text
+
+    @classmethod
+    def cyan(cls, t):  return cls._wrap("36", t)
+    @classmethod
+    def green(cls, t): return cls._wrap("32", t)
+    @classmethod
+    def yellow(cls, t): return cls._wrap("33", t)
+    @classmethod
+    def red(cls, t):   return cls._wrap("31", t)
+    @classmethod
+    def gray(cls, t):  return cls._wrap("90", t)
+    @classmethod
+    def bold(cls, t):  return cls._wrap("1", t)
+
+
+def say(text: str = "") -> None:
+    print(text)
+    sys.stdout.flush()
+
+
+def ai_say(text: str) -> None:
+    """พิมพ์ข้อความของ AI พร้อมชื่อนำหน้า (ตัดบรรทัดให้อ่านง่ายบนมือถือ)"""
+    lines = str(text).split("\n")
+    prefix = Paint.cyan("AI Again ▸ ")
+    say(prefix + lines[0])
+    for line in lines[1:]:
+        say("           " + line)
+
+
+def banner(db: dict) -> None:
+    """หน้าจอต้อนรับ + สถิติ (ตามสเปก: ต้องมีบรรทัด === AI AGAIN v2 ... ===)"""
+    stats = learner.stats(db)
+    width = 56
+    say("")
+    say(Paint.bold(C.APP_TITLE))
+    say(Paint.gray("─" * width))
+    say(f"  👤 เจ้าของ : {stats['owner']} — {stats['studio']}")
+    say(f"  🧠 ความรู้ : {Paint.green(str(stats['knowledge']))} เรื่อง"
+        f"   🛠️ สกิล: {Paint.green(str(stats['skills']))} อย่าง"
+        f"   💬 ความจำแชท: {stats['memory']}/{C.MAX_CHAT_MEMORY}")
+    say(f"  📅 วันนี้   : {C.thai_datetime(C.now())}")
+    say(f"  📈 วันนี้เรียนไปแล้ว {stats['learned_today']} เรื่อง"
+        f" | คำถามที่ยังตอบไม่ได้ {stats['unknown_today']} ข้อ")
+    if stats["knowledge"] == 0:
+        say(Paint.yellow("  💡 เริ่มต้น: พิมพ์ /สอน [หัวข้อ] = [ความรู้] เพื่อสอนผมเรื่องแรกครับ"))
+    else:
+        say(Paint.gray("  💡 พิมพ์ /help ดูคำสั่งทั้งหมด | /status ดูสถิติละเอียด"))
+    say(Paint.gray("─" * width))
+    say("")
+
+
+# ===============================================================
+# ตัวจัดการสถานะ (db + brain + dirty flag)
+# ===============================================================
+class App:
+    def __init__(self, db: dict):
+        self.db = db
+        self.brain = brain_mod.Brain(db)
+
+    # ---------- บันทึก ----------
+    def save_all(self) -> None:
+        storage.save_all(self.db)
+
+    # ---------- บันทึกบทสนทนาลงความจำ ----------
+    def remember_turn(self, user_text: str, ai_text: str) -> None:
+        learner.save_message(self.db, "owner", user_text)
+        learner.save_message(self.db, "ai", ai_text)
+        storage.save_memory(self.db["memory"])
+
+    # ===========================================================
+    # ตัว router หลัก: รับข้อความ 1 บรรทัด → คืนข้อความตอบ
+    # ===========================================================
+    def handle(self, raw: str) -> tuple[str, bool]:
+        """
+        คืน (ข้อความตอบ, ควรออกจากโปรแกรมไหม)
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return "", False
+
+        # ---------- 1) คำสั่งขึ้นต้นด้วย / ----------
+        if text.startswith("/"):
+            return self.handle_command(text)
+
+        # ---------- 2) งานที่ค้างรอคำตอบ (ยืนยัน/แก้/สอน) ----------
+        pending_reply = self._handle_pending_flow(text)
+        if pending_reply is not None:
+            return pending_reply, False
+
+        # ---------- 3) เลือกตัวเลือกที่ AI ถามไว้ (1-3) ----------
+        choice = brain_mod.parse_choice(text)
+        if choice is not None:
+            picked = self.brain.pick_choice(choice)
+            if picked:
+                reply = picked["answer"] + (
+                    f"\n\n   (จากที่พี่สอนผมเมื่อ {C.thai_date(picked.get('time'))} "
+                    f"— {C.age_text(picked.get('time'))})"
+                )
+                self.remember_turn(text, reply)
+                return reply, False
+
+        # ---------- 4) "จำไว้ว่า ..." แบบไม่ต้องมี / ----------
+        chat_saved = self._maybe_learn_from_chat(text)
+        if chat_saved is not None:
+            self.remember_turn(text, chat_saved)
+            return chat_saved, False
+
+        # ---------- 5) เข้าสมอง (ULTRATHINK) ----------
+        thought = self.brain.think(text)
+        reply = thought["reply"]
+
+        # ถ้า AI ถามให้สอน → ตั้ง pending ไว้รอคำตอบของพี่บอย
+        if thought["needs_teaching"]:
+            # จดเป็น "คำถามรอสอน" แต่ไม่ดักข้อความถัดไปของพี่บอย
+            # (พี่อาจเปลี่ยนเรื่องคุย ถ้าไปดักจะตอบผิดวัตถุประสงค์)
+            self.db["memory"]["pending"] = {
+                "kind": "teach",
+                "question": text,
+                "topic": "",
+                "new_answer": "",
+                "awaiting_answer": False,
+                "source": "chat",
+                "created": C.stamp(),
+            }
+            storage.save_memory(self.db["memory"])
+
+        self.remember_turn(text, reply)
+        return reply, False
+
+    # ===========================================================
+    # คำสั่งทั้งหมด (/...)
+    # ===========================================================
+    def handle_command(self, text: str) -> tuple[str, bool]:
+        body = text[1:].strip()
+        if not body:
+            return "พิมพ์ /help เพื่อดูคำสั่งทั้งหมดครับพี่", False
+
+        # แยกชื่อคำสั่งกับ argument (รองรับทั้งไทย/อังกฤษ)
+        name, _, arg = body.partition(" ")
+        name = name.strip().lower()
+        arg = arg.strip()
+
+        # เผื่อพิมพ์ติดกัน เช่น /สอนวิธี... → ใช้ชื่อคำสั่งเต็มแทน
+        if not arg and name not in COMMANDS:
+            for candidate in sorted(COMMANDS, key=len, reverse=True):
+                if name.startswith(candidate) and len(name) > len(candidate):
+                    arg = body[len(candidate):].strip()
+                    name = candidate
+                    break
+
+        handler = COMMANDS.get(name)
+        if handler is None:
+            guess = _closest_command(name)
+            hint = f" หรือหมายถึง /{guess}?" if guess else ""
+            return f"ไม่รู้จักคำสั่ง /{name} ครับพี่{hint} พิมพ์ /help ดูรายการทั้งหมดครับ", False
+        return handler(self, arg)
+
+    # ---------------- คำสั่ง: /help ----------------
+    def cmd_help(self, arg: str = "") -> tuple[str, bool]:
+        # จัดเป็นบล็อกคำสั่ง + คำอธิบาย (ไม่พยายามจัดคอลัมน์ เพราะฟอนต์ไทยกว้างไม่เท่ากัน)
+        groups = [
+            ("🧠 การเรียนรู้", [
+                ("/สอน [หัวข้อ] = [ความรู้]", "สอนความรู้ใหม่ (หัวข้อซ้ำ = อัปเดตของเดิม)"),
+                ("/สอน สกิล [ชื่อ] : [ขั้นตอน]", "สอนสกิลเป็นขั้น ๆ เช่น 1. 2. 3."),
+                ("/จำไว้ว่า [ข้อความ]", "จำเร็ว ๆ (ถ้ามี = จะแยกหัวข้อ/คำตอบ)"),
+                ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
+                ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
+            ]),
+            ("🔎 การค้นความจำ", [
+                ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
+                ("/จำอะไรได้บ้าง", "ดูรายการหัวข้อทั้งหมด"),
+                ("/โปรไฟล์", "ดูสิ่งที่ผมจำเกี่ยวกับพี่บอย"),
+                ("/รอสอน", "ดูคำถามที่ผมยังตอบไม่ได้ (รอสอน)"),
+            ]),
+            ("✏️ แก้ไข/ลบ", [
+                ("/แก้ [หัวข้อ] = [คำตอบใหม่]", "ขอแก้ความรู้ (ต้องยืนยันก่อนทับ)"),
+                ("/ลืม [หัวข้อ]", "ลบความรู้นั้นออกจากสมอง"),
+                ("/ยืนยัน", "ยืนยันงานที่ค้าง (เช่น คำตอบที่เพิ่งสอน)"),
+                ("/ยกเลิก", "ยกเลิกงานที่ค้าง ไม่บันทึกอะไร"),
+            ]),
+            ("📊 สรุป/สำรอง", [
+                ("/สรุปวันนี้", "สรุปสิ่งที่เรียนรู้วันนี้ (หรือ /สรุปสิ่งที่เรียนรู้วันนี้)"),
+                ("/status", "สถิติทั้งหมด + ที่อยู่ไฟล์ข้อมูล"),
+                ("/export", "สำรองความรู้ออกเป็น knowledge_backup.txt"),
+            ]),
+            ("🛡️ อื่น ๆ", [
+                ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
+                ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist"),
+                ("/นโยบาย", "ดูนโยบาย Safe Shell"),
+                ("/ช่องทาง", "ดูช่องทางการเรียนรู้ที่พร้อม/รอต่อ API"),
+                ("/วาดรูป [คำอธิบาย]", "เตรียม prompt วาดรูป (รอต่อ API)"),
+                ("/แต่งเพลง [เรื่อง]", "ร่างโครงเพลง/ชื่อเพลง (รอต่อ API)"),
+                ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
+                ("/ออก", "บันทึกแล้วออกจากโปรแกรม"),
+            ]),
+        ]
+        lines = ["=== คำสั่งทั้งหมดของ AI Again v2 ==="]
+        for title, rows in groups:
+            lines.append("")
+            lines.append(title)
+            for command, desc in rows:
+                lines.append(f"   {command}")
+                lines.append(f"      → {desc}")
+        lines.append("")
+        lines.append("💡 พิมพ์ข้อความธรรมดาได้เลยครับ ผมจะค้นความจำก่อนตอบ — ถ้าไม่รู้ผมจะถามพี่")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /สอน ----------------
+    def cmd_teach(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "สอนผมแบบนี้ครับพี่:\n"
+                "   /สอน วิธีเปลี่ยนน้ำมันเครื่อง = 1.ถ่ายน้ำมันเก่า 2.เปลี่ยนกรอง 3.เติมใหม่\n"
+                "   /สอน สกิล ตั้งศูนย์ล้อ : 1.ยกขาตั้ง 2.วัดแนวล้อ 3.ปรับสกรู",
+                False,
+            )
+
+        # --- สกิล: /สอน สกิล [ชื่อ] : [ขั้นตอน] ---
+        if arg.lower().startswith("สกิล") or arg.lower().startswith("skill"):
+            rest = arg.split(" ", 1)[1].strip() if " " in arg else ""
+            name, steps = _split_skill(rest)
+            if not name or not steps:
+                return (
+                    "รูปแบบสกิลต้องเป็น: /สอน สกิล [ชื่อสกิล] : [ขั้นตอน]\n"
+                    "   ตัวอย่าง: /สอน สกิล เปลี่ยนยาง : 1.ยกขาตั้ง 2.ถอดล้อ 3.ใส่ยางใหม่",
+                    False,
+                )
+            result = learner.teach_skill(self.db, name, steps)
+            if not result["ok"]:
+                return f"บันทึกสกิลไม่สำเร็จครับ: {result.get('error')}", False
+            skill = result["item"]
+            verb = "จำสกิลใหม่" if result["status"] == "created" else "อัปเดตสกิล"
+            self._autosave_quiet()
+            return (
+                f"รับทราบครับพี่ จำแล้ว! {verb} “{skill['skill_name']}” "
+                f"({len(skill['steps'])} ขั้นตอน) ผมจะใช้ตอบครั้งหน้าครับ\n"
+                + "\n".join(f"   {i}. {s}" for i, s in enumerate(skill["steps"], 1)),
+                False,
+            )
+
+        # --- ความรู้: /สอน [หัวข้อ] = [ความรู้] ---
+        topic, answer = _split_teach(arg)
+        if not topic:
+            return (
+                "ต้องมีหัวข้อครับพี่ ลองพิมพ์: /สอน [หัวข้อ] = [ความรู้]\n"
+                "   ถ้าอยากให้ผมตอบคำถามที่ผมยังไม่รู้ ให้ใช้ /สอน ตามด้วยคำถามเดิมครับ",
+                False,
+            )
+        if not answer:
+            # ยังไม่มีคำตอบ → เก็บ pending ไว้รอคำตอบ
+            self.db["memory"]["pending"] = {
+                "kind": "teach",
+                "topic": topic,
+                "question": topic,
+                "new_answer": "",
+                "awaiting_answer": True,
+                "source": "manual",
+                "created": C.stamp(),
+            }
+            storage.save_memory(self.db["memory"])
+            return (
+                f"ได้ครับพี่ หัวข้อ “{topic}” ผมยังไม่มีคำตอบ\n"
+                f"   พิมพ์ความรู้ต่อมาได้เลยครับ (หรือ /สอน {topic} = [คำตอบ])",
+                False,
+            )
+
+        result = learner.teach(
+            self.db, topic=topic, answer=answer, source="manual", confidence=100
+        )
+        if not result["ok"]:
+            return f"บันทึกไม่สำเร็จครับ: {result.get('error')}", False
+
+        learner.resolve_unknown(self.db, topic)
+        item = result["item"]
+        self._autosave_quiet()
+
+        if result["status"] == "updated":
+            return (
+                f"รับทราบครับพี่ จำแล้ว! อัปเดตหัวข้อ “{item['topic']}” ให้ใหม่แล้ว "
+                f"(ความมั่นใจ {item['confidence']}%) ผมจะใช้ตอบครั้งหน้าครับ",
+                False,
+            )
+        stats = learner.stats(self.db)
+        return (
+            f"รับทราบครับพี่ จำแล้ว! หัวข้อ “{item['topic']}” "
+            f"ผมจะใช้ตอบครั้งหน้าครับ 🧠\n"
+            f"   (ความมั่นใจ {item['confidence']}% | ความรู้ทั้งหมด {stats['knowledge']} เรื่อง)",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /ถาม ----------------
+    def cmd_ask(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ผมค้นเรื่องอะไรครับพี่? พิมพ์: /ถาม [คำถาม]", False
+
+        hits = learner.search_knowledge(self.db, arg, limit=3)
+        skill_hits = learner.search_skills(self.db, arg, limit=3)
+
+        if not hits and not skill_hits:
+            learner.log_unknown(self.db, arg, channel="ask")
+            self._autosave_quiet()
+            return (
+                f"ผมค้นในสมองแล้ว ไม่เจอเรื่อง “{arg}” ครับพี่\n"
+                f"   สอนผมหน่อยนะ: /สอน {C.one_line(arg, 40)} = [คำตอบ]",
+                False,
+            )
+
+        lines: list[str] = []
+        if hits:
+            top = hits[0]
+            lines.append(f"เจอ {len(hits)} รายการครับพี่ — อันที่ตรงที่สุด:")
+            lines.append("")
+            lines.append(f"📌 {top['topic']}")
+            lines.extend(f"   {line}" for line in top["answer"].split("\n"))
+            source_label = C.SOURCE_LABEL_TH.get(top.get("source", ""), top.get("source", ""))
+            lines.append(
+                f"   ที่มา: {source_label} | เมื่อ {C.thai_datetime(top.get('time'))} "
+                f"({C.age_text(top.get('time'))}) | ความมั่นใจ {top.get('confidence')}%"
+            )
+            if len(hits) > 1:
+                lines.append("")
+                lines.append("เรื่องอื่นที่ใกล้เคียง:")
+                for item in hits[1:]:
+                    lines.append(f"   • {item['topic']} (คะแนน {item['_score']})")
+            # นับว่าใช้งาน
+            top["hits"] = int(top.get("hits", 0)) + 1
+            top["last_used"] = C.stamp()
+            self.db["memory"]["last_answer_id"] = top["id"]
+        if skill_hits:
+            lines.append("")
+            lines.append("สกิลที่เกี่ยวข้อง:")
+            for skill in skill_hits:
+                lines.append(f"   🔧 {skill['skill_name']} ({len(skill['steps'])} ขั้นตอน)")
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /จำไว้ว่า ----------------
+    def cmd_remember(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "พิมพ์สิ่งที่ให้ผมจำต่อได้เลยครับ เช่น:\n"
+                "   /จำไว้ว่า พี่บอยชอบตอบลูกค้าแบบกันเอง\n"
+                "   /จำไว้ว่า ราคาเปลี่ยนน้ำมัน = 150 บาท",
+                False,
+            )
+        reply = self._learn_quick_memory(arg)
+        return reply, False
+
+    def _learn_quick_memory(self, text: str) -> str:
+        """จำเร็ว ๆ — ถ้ามี = แยกหัวข้อ/คำตอบ, ถ้าไม่มีเก็บเป็นโปรไฟล์+ความรู้"""
+        if "=" in text:
+            topic, _, answer = text.partition("=")
+            result = learner.teach(
+                self.db, topic=topic.strip(), answer=answer.strip(),
+                source="chat", confidence=C.CONFIDENCE_BY_SOURCE["chat"],
+            )
+            if not result["ok"]:
+                return f"จำไม่ได้ครับ: {result.get('error')}"
+            self._autosave_quiet()
+            return (
+                f"รับทราบครับพี่ จำแล้ว! หัวข้อ “{result['item']['topic']}” "
+                f"(ความมั่นใจ {result['item']['confidence']}%)"
+            )
+
+        # ไม่มี = → เก็บทั้งเป็นความรู้ (ใช้ข้อความเป็นหัวข้อ)
+        result = ingester.learn_from_chat(
+            self.db, question=text, answer=text, source="chat"
+        )
+        pref = learner.remember_preference(self.db, text)
+        self._autosave_quiet()
+        parts = [f"รับทราบครับพี่ จำแล้ว! “{C.one_line(text, 60)}”"]
+        if pref.get("status") == "remembered":
+            parts.append("   (เก็บไว้ในโปรไฟล์พี่บอยด้วยครับ)")
+        if result.get("ok"):
+            parts.append(f"   (บันทึกเป็นความรู้หัวข้อ “{result['item']['topic']}” แล้ว)")
+        return "\n".join(parts)
+
+    def _maybe_learn_from_chat(self, text: str) -> str | None:
+        """ข้อความธรรมดาที่ขึ้นต้นด้วย 'จำไว้ว่า' หรือ 'อันนี้ถูก' → เรียนรู้ทันที"""
+        low = text.lower()
+
+        for trigger in C.REMEMBER_WORDS:
+            if low.startswith(trigger):
+                content = text[len(trigger):].strip(" :：-")
+                if content:
+                    return self._learn_quick_memory(content)
+
+        # "อันนี้ถูก" / "ใช่เลย" เมื่อ AI เพิ่งตอบ → เพิ่มความมั่นใจ
+        if any(word in low for word in C.CONFIRM_WORDS) and len(text) <= 40:
+            boost = self.brain._boost_last_answer()
+            if boost:
+                return (
+                    f"ขอบคุณครับพี่ ผมจำว่าอันนั้นถูกและอัปเดตความมั่นใจของ "
+                    f"“{boost['topic']}” เป็น {boost['confidence']}% แล้ว"
+                )
+        return None
+
+    # ---------------- คำสั่ง: /จำอะไรได้บ้าง ----------------
+    def cmd_list(self, arg: str = "") -> tuple[str, bool]:
+        items = learner.list_topics(self.db)
+        skills = self.db["skills"].get("items", [])
+        if not items and not skills:
+            return (
+                "ตอนนี้สมองผมยังว่างครับพี่ 🙏\n"
+                "   สอนเรื่องแรกได้เลย: /สอน วิธีเปลี่ยนน้ำมันเครื่อง = 1.ถ่ายน้ำมันเก่า 2.เปลี่ยนกรอง",
+                False,
+            )
+        lines = [f"🧠 ผมจำได้ {len(items)} เรื่อง และ {len(skills)} สกิลครับพี่", ""]
+        for index, item in enumerate(items, 1):
+            lines.append(f"{index:>3}. {C.one_line(item['topic'], 44)}  [{C.thai_date(item.get('time'))}]")
+        if skills:
+            lines.append("")
+            lines.append("🛠️ สกิล:")
+            for index, skill in enumerate(skills, 1):
+                lines.append(f"{index:>3}. {C.one_line(skill['skill_name'], 42)} ({len(skill['steps'])} ขั้นตอน)")
+        lines.append("")
+        lines.append("ดูรายละเอียด: /ถาม [หัวข้อ] | ลบ: /ลืม [หัวข้อ]")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /เรียนรู้จากไฟล์ ----------------
+    def cmd_learn_file(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "บอกที่อยู่ไฟล์ด้วยครับพี่ เช่น:\n"
+                "   /เรียนรู้จากไฟล์ ~/notes/งานซ่อม.txt\n"
+                "   (รองรับ .txt .md ขนาดไม่เกิน 2 MB)",
+                False,
+            )
+        result = ingester.learn_from_file(self.db, arg)
+        if not result["ok"]:
+            return f"อ่านไฟล์ไม่สำเร็จครับ: {result.get('error')}", False
+
+        saved = result.get("saved", [])
+        lines = [
+            f"เรียนรู้จากไฟล์ “{result.get('file', arg)}” เรียบร้อยครับพี่ 📚",
+            f"   ได้ความรู้ใหม่/อัปเดต {len(saved)} เรื่อง"
+            + (f" (ข้าม {result['skipped']} ส่วนที่ว่าง)" if result.get("skipped") else ""),
+        ]
+        for item in saved[:8]:
+            lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if len(saved) > 8:
+            lines.append(f"   … และอีก {len(saved) - 8} เรื่อง")
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /เรียนรู้จากโฟลเดอร์ ----------------
+    def cmd_learn_dir(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /เรียนรู้จากโฟลเดอร์ ~/notes", False
+        result = ingester.ingest_directory(self.db, arg)
+        if not result["ok"]:
+            if result.get("failures"):
+                return "อ่านไม่ได้เลยครับ:\n   " + "\n   ".join(result["failures"]), False
+            return f"อ่านโฟลเดอร์ไม่สำเร็จครับ: {result.get('error', 'ไม่ทราบสาเหตุ')}", False
+        lines = [
+            f"เรียนรู้จากโฟลเดอร์แล้วครับพี่ 📚 ได้ความรู้ {result['saved_count']} เรื่อง",
+            f"   ไฟล์ที่อ่าน: {', '.join(result['files'][:6])}"
+            + (" …" if len(result["files"]) > 6 else ""),
+        ]
+        if result.get("failures"):
+            lines.append("   อ่านไม่ได้: " + "; ".join(result["failures"][:3]))
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /สรุปวันนี้ ----------------
+    def cmd_summary(self, arg: str = "") -> tuple[str, bool]:
+        summary = learner.summary_today(self.db)
+        if summary["total"] == 0 and not summary["unknown"]:
+            return (
+                f"วันนี้ ({C.thai_date(summary['day'])}) ยังไม่มีอะไรใหม่เลยครับพี่\n"
+                "   ชวนสอนผมสักเรื่องไหม: /สอน [หัวข้อ] = [ความรู้]",
+                False,
+            )
+        lines = [f"📅 สรุปสิ่งที่ผมเรียนรู้วันนี้ ({C.thai_date(summary['day'])})", ""]
+        if summary["added"]:
+            lines.append(f"✅ ความรู้ใหม่ {len(summary['added'])} เรื่อง:")
+            for item in summary["added"]:
+                lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if summary["updated"]:
+            lines.append(f"✏️ ความรู้ที่ถูกแก้/สอนซ้ำ {len(summary['updated'])} เรื่อง:")
+            for item in summary["updated"]:
+                lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if summary["skills"]:
+            lines.append(f"🛠️ สกิลใหม่ {len(summary['skills'])} อย่าง:")
+            for skill in summary["skills"]:
+                lines.append(f"   • {C.one_line(skill['skill_name'], 50)}")
+        if summary["unknown"]:
+            lines.append(f"❓ คำถามที่ผมยังตอบไม่ได้ {len(summary['unknown'])} ข้อ:")
+            for entry in summary["unknown"][:5]:
+                lines.append(f"   • {C.one_line(entry['question'], 46)} (ถูกถาม {entry.get('count', 1)} ครั้ง)")
+            lines.append("   👉 สอนได้ด้วย: /สอน [คำถามนั้น] = [คำตอบ]")
+        lines.append("")
+        lines.append(f"รวมวันนี้ {summary['total']} รายการครับพี่ 💪")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /status ----------------
+    def cmd_status(self, arg: str = "") -> tuple[str, bool]:
+        stats = learner.stats(self.db)
+        pending = learner.pending_questions(self.db, limit=3)
+        lines = [
+            "📊 สถานะ AI Again v2",
+            f"   🧠 ความรู้        : {stats['knowledge']} เรื่อง (ความมั่นใจเฉลี่ย {stats['avg_confidence']}%)",
+            f"   🛠️ สกิล           : {stats['skills']} อย่าง",
+            f"   💬 ความจำแชท     : {stats['memory']}/{C.MAX_CHAT_MEMORY} ข้อความ (สะสม {stats['total_messages']} ข้อความ)",
+            f"   🔁 จำนวน session : {stats['sessions']} ครั้ง (ครั้งนี้เป็นครั้งที่ {self.db['memory'].get('sessions', 0)})",
+            f"   📅 เรียนรู้วันนี้   : {stats['learned_today']} รายการ",
+            f"   ❓ รอสอน          : {len(pending)} ข้อ",
+        ]
+        if stats["by_source"]:
+            parts = [
+                f"{C.SOURCE_LABEL_TH.get(k, k)} {v}"
+                for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1])
+            ]
+            lines.append(f"   📚 ที่มา          : {', '.join(parts)}")
+        lines.extend([
+            "",
+            "📁 ที่เก็บข้อมูล (JSON อ่านง่าย แบ็กอัปขึ้น GitHub ได้):",
+            f"   {C.KNOWLEDGE_PATH}",
+            f"   {C.SKILLS_PATH}",
+            f"   {C.MEMORY_PATH}",
+            f"   {C.USER_PATH}",
+        ])
+        lines.append(f"   สถานะไฟล์: " + ", ".join(
+            f"{os.path.basename(p)}{'✓' if os.path.exists(p) else '✗'}"
+            for p in (C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.MEMORY_PATH, C.USER_PATH)
+        ))
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /export ----------------
+    def cmd_export(self, arg: str = "") -> tuple[str, bool]:
+        self.save_all()
+        path = storage.write_export(self.db)
+        size = os.path.getsize(path)
+        return (
+            "สำรองข้อมูลเรียบร้อยครับพี่ 💾\n"
+            f"   ไฟล์: {path}\n"
+            f"   ขนาด: {size} ไบต์ | ความรู้ {len(self.db['knowledge']['items'])} เรื่อง\n"
+            "   เอาไฟล์นี้ push ขึ้น GitHub ได้เลยครับ (อ่านง่าย เป็นข้อความล้วน)",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /ลืม ----------------
+    def cmd_forget(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ลืมเรื่องอะไรครับพี่? พิมพ์: /ลืม [หัวข้อ]  (ดูหัวข้อได้ที่ /จำอะไรได้บ้าง)", False
+
+        result = learner.forget(self.db, arg)
+        if not result["ok"]:
+            return (
+                f"ไม่เจอหัวข้อ “{arg}” ในสมองผมครับพี่ เลยไม่ได้ลบอะไร\n"
+                "   ดูรายการทั้งหมด: /จำอะไรได้บ้าง",
+                False,
+            )
+        removed = result["removed"]
+        self._autosave_quiet()
+        lines = [f"ลบแล้วครับพี่ 🗑️ (สั่งด้วย /ลืม เท่านั้น)"]
+        for item in removed:
+            lines.append(f"   • {item['topic']}")
+        for skill in result.get("removed_skills", []):
+            lines.append(f"   • สกิล: {skill['skill_name']}")
+        lines.append(f"   เหลือความรู้ในสมอง {len(self.db['knowledge']['items'])} เรื่อง")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /แก้ ----------------
+    def cmd_fix(self, arg: str) -> tuple[str, bool]:
+        if "=" not in arg:
+            return (
+                "รูปแบบ: /แก้ [หัวข้อ] = [คำตอบใหม่]\n"
+                "   ตัวอย่าง: /แก้ ราคาเปลี่ยนน้ำมัน = 180 บาท (รวมกรอง)",
+                False,
+            )
+        topic, _, new_answer = arg.partition("=")
+        result = learner.propose_update(self.db, topic.strip(), new_answer.strip(), source="manual")
+        if not result["ok"]:
+            return f"แก้ไม่ได้ครับ: {result.get('error')}", False
+
+        existing = result.get("existing")
+        lines = [f"จะแก้หัวข้อ “{learner.clean_topic(topic)}” ครับพี่ — ขอยืนยันก่อนบันทึก"]
+        if existing:
+            lines.append("   ของเดิม: " + C.one_line(existing["answer"], 80))
+        else:
+            lines.append("   (ยังไม่มีความรู้นี้ในสมอง — จะสร้างใหม่)")
+        lines.append("   ของใหม่: " + C.one_line(new_answer, 80))
+        lines.append("")
+        lines.append("   พิมพ์ /ยืนยัน เพื่อบันทึก หรือ /ยกเลิก เพื่อไม่บันทึก")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ยืนยัน, /ยกเลิก ----------------
+    def cmd_confirm(self, arg: str = "") -> tuple[str, bool]:
+        if not self.db["memory"].get("pending"):
+            return "ตอนนี้ไม่มีอะไรค้างรอยืนยันครับพี่", False
+        result = learner.confirm_pending(self.db)
+        if not result["ok"]:
+            return "ยืนยันไม่สำเร็จครับ ลองใหม่อีกครั้ง", False
+        item = result.get("item") or {}
+        self._autosave_quiet()
+        return (
+            f"บันทึกแล้วครับพี่ ✅ หัวข้อ “{item.get('topic', '')}” อัปเดตเรียบร้อย "
+            f"(ความมั่นใจ {item.get('confidence', 0)}%)",
+            False,
+        )
+
+    def cmd_cancel(self, arg: str = "") -> tuple[str, bool]:
+        if learner.cancel_pending(self.db):
+            return "ยกเลิกแล้วครับพี่ ไม่ได้บันทึกอะไรลงสมอง", False
+        return "ไม่มีอะไรค้างอยู่ครับพี่", False
+
+    # ---------------- คำสั่ง: /คิด ----------------
+    def cmd_think(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ผมคิดเรื่องอะไรครับพี่? พิมพ์: /คิด [คำถาม]", False
+        return self.brain.explain(arg), False
+
+    # ---------------- คำสั่ง: /รอสอน ----------------
+    def cmd_pending_questions(self, arg: str = "") -> tuple[str, bool]:
+        entries = learner.pending_questions(self.db, limit=20)
+        if not entries:
+            return "ไม่มีคำถามค้างครับพี่ — ตอบได้หมดทุกข้อที่สอนไว้ 🎉", False
+        lines = [f"❓ คำถามที่ผมยังตอบไม่ได้ ({len(entries)} ข้อ) — สอนผมได้เลยครับ", ""]
+        for index, entry in enumerate(entries, 1):
+            lines.append(
+                f"{index:>2}. {C.one_line(entry['question'], 46)}"
+                f"  (ถาม {entry.get('count', 1)} ครั้ง, {C.age_text(entry.get('time'))})"
+            )
+        lines.append("")
+        lines.append("สอนด้วย: /สอน [คำถามนั้น] = [คำตอบ]")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /โปรไฟล์ ----------------
+    def cmd_profile(self, arg: str = "") -> tuple[str, bool]:
+        lines = ["👤 โปรไฟล์ที่ผมจำไว้ครับพี่", ""]
+        lines.extend(learner.profile_lines(self.db))
+        contact = self.db["user"].get("contact", {})
+        if contact:
+            lines.append("")
+            lines.append("📫 ช่องทางติดต่อ:")
+            for key, value in contact.items():
+                lines.append(f"   • {key}: {value}")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /shell ----------------
+    def cmd_shell(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return commands.policy_text() + "\n\nพิมพ์: /shell [คำสั่ง] เช่น /shell ls -la", False
+        result = commands.run(arg)
+        if result["blocked"]:
+            return f"🚫 บล็อกครับพี่: {result['reason']}", False
+        if result.get("returncode") not in (0, None) and not result["output"]:
+            return f"⚠️ คำสั่งจบด้วยรหัส {result['returncode']}: {result['reason']}", False
+        output = result["output"] or "(ไม่มีผลลัพธ์)"
+        return f"$ {arg}\n{output}", False
+
+    def cmd_policy(self, arg: str = "") -> tuple[str, bool]:
+        return commands.policy_text(), False
+
+    # ---------------- คำสั่ง: /วาดรูป ----------------
+    def cmd_draw(self, arg: str) -> tuple[str, bool]:
+        import future
+
+        if not arg:
+            return "บอกผมว่าจะวาดอะไรครับพี่ เช่น: /วาดรูป มอเตอร์ไซค์คลาสสิกข้างร้านซ่อม", False
+        result = future.draw_image(arg)
+        if not result.get("ok"):
+            return f"ยังวาดไม่ได้ครับ: {result.get('message')}", False
+        lines = [
+            "🎨 " + result["message"],
+            f"   prompt ที่จัดเตรียมไว้: {result['prompt']}",
+            f"   สไตล์: {result.get('style', '-')}",
+        ]
+        if result.get("hint"):
+            lines.append("   " + result["hint"])
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /แต่งเพลง ----------------
+    def cmd_music(self, arg: str) -> tuple[str, bool]:
+        import future
+
+        if not arg:
+            return "บอกผมว่าจะแต่งเพลงเรื่องอะไรครับพี่ เช่น: /แต่งเพลง รักที่ร้านซ่อม", False
+        result = future.make_music(arg)
+        if not result.get("ok"):
+            return f"ยังแต่งไม่ได้ครับ: {result.get('message')}", False
+        lines = [
+            "🎵 " + result["message"],
+            f"   แนว: {result['genre']} | อารมณ์: {result['mood']}",
+            "",
+            "   ชื่อเพลงที่น่าลอง:",
+        ]
+        lines.extend(f"     • {title}" for title in result["title_ideas"])
+        lines.append("")
+        lines.append("   โครงเพลง:")
+        lines.extend(f"     {item['section']} → {item['hint']}" for item in result["structure"])
+        lines.append("")
+        lines.append("   ตัวอย่างบาทเปิด (ปรับได้ตามใจพี่):")
+        lines.extend(result["sample_lines"])
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ช่องทาง ----------------
+    def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
+        import future
+
+        rows = future.channel_status()
+        lines = ["📡 ช่องทางการเรียนรู้ของผมตอนนี้", ""]
+        label = {"ready": "✅ พร้อม", "not_configured": "⏳ รอต่อ API", "partial": "🟡 ต่อได้บางส่วน"}
+        for row in rows:
+            lines.append(f"   {label.get(row['status'], row['status'])}  —  {row['channel']}")
+        lines.append("")
+        lines.append("   ช่องทางที่พร้อมแล้วใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์")
+        lines.append("   ต่อ API ทีหลังได้ที่ future.py (มีช่อง '# >>> ต่อ API ที่นี่' กำกับไว้)")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ออก ----------------
+    def cmd_exit(self, arg: str = "") -> tuple[str, bool]:
+        self.save_all()
+        return f"บันทึกทุกอย่างเรียบร้อยแล้วครับพี่ 🙏 แล้วเจอกันใหม่ครับ — {C.AI_NAME}", True
+
+    # ===========================================================
+    # งานที่ค้าง (pending): ยืนยัน/ตอบคำถามที่ AI ถามไว้
+    # ===========================================================
+    def _handle_pending_flow(self, text: str) -> str | None:
+        """
+        จัดการ "งานที่ค้าง" อย่างระวัง — ห้ามแย่งข้อความของพี่บอยไปผิดวัตถุประสงค์
+
+        กติกา:
+        - pending kind=update          → จบได้เมื่อพิมพ์คำยืนยัน/ยกเลิกเท่านั้น
+        - pending kind=teach + awaiting_answer=True
+              (พี่พิมพ์ "/สอน X =" แล้วยังไม่ใส่คำตอบ) → ข้อความถัดไปคือคำตอบ
+        - pending kind=teach ที่ไม่ได้รอคำตอบ → ถ้าพี่เปลี่ยนเรื่อง ให้ทิ้ง pending
+          แล้วให้สมองตอบตามปกติ (ไม่จับข้อความมาเป็นคำตอบมั่ว)
+        คืน None ถ้าไม่เกี่ยวกับงานค้าง
+        """
+        pending = self.db["memory"].get("pending")
+        if not pending:
+            return None
+
+        low = text.lower()
+        is_confirm = any(word in low for word in C.CONFIRM_WORDS) and len(text) <= 30
+        is_cancel = any(word in low for word in ("ยกเลิก", "ไม่ต้อง", "ช่างมัน", "ลบทิ้ง", "ไม่เอา"))
+
+        if is_cancel:
+            learner.cancel_pending(self.db)
+            return "ยกเลิกแล้วครับพี่ ไม่ได้บันทึกอะไรเพิ่ม"
+
+        # --- กำลังรอ "คำตอบ" ที่พี่พิมพ์ค้างไว้ (/สอน X =) ---
+        if pending.get("kind") == "teach" and pending.get("awaiting_answer"):
+            if is_confirm:
+                result = learner.confirm_pending(self.db)
+                item = result.get("item") or {}
+                if result.get("ok"):
+                    return f"จำแล้วครับพี่ 🧠 หัวข้อ “{item.get('topic', '')}”"
+                return "ยังไม่มีคำตอบให้บันทึกครับพี่"
+            if len(text) < 3:
+                return None
+
+            # ข้อความนี้คือคำตอบ → ขอยืนยันก่อนบันทึก
+            pending["new_answer"] = text
+            pending["awaiting_answer"] = False
+            pending["confidence"] = 90
+            self.db["memory"]["pending"] = pending
+            storage.save_memory(self.db["memory"])
+            return (
+                "โอเคครับพี่ ผมจะจำว่า:\n"
+                f"   หัวข้อ: {C.one_line(pending.get('topic') or pending.get('question', ''), 60)}\n"
+                f"   คำตอบ: {C.one_line(text, 100)}\n"
+                "   ยืนยันไหมครับ? พิมพ์ /ยืนยัน (หรือ /ยกเลิก)"
+            )
+
+        # --- เสนอแก้ไข (kind=update) ---
+        if pending.get("kind") == "update":
+            if is_confirm:
+                result = learner.confirm_pending(self.db)
+                item = result.get("item") or {}
+                return f"บันทึกแล้วครับพี่ ✅ “{item.get('topic', '')}” อัปเดตเรียบร้อย"
+            if pending.get("new_answer"):
+                # ยังไม่ยืนยัน แต่พี่พิมพ์เรื่องอื่น → ปล่อยให้ตอบปกติ (เก็บ pending ไว้)
+                return None
+            learner.cancel_pending(self.db)
+            return None
+
+        # --- pending แบบอื่นที่ไม่ได้รอคำตอบ: ทิ้งไป ไม่แย่งข้อความ ---
+        self.db["memory"]["pending"] = None
+        storage.save_memory(self.db["memory"])
+        return None
+
+    # ---------------- ตัวช่วย ----------------
+    def _autosave_quiet(self) -> None:
+        """บันทึกข้อมูลหลังแก้ (กลืน error ไว้ ไม่ให้โปรแกรมค้าง)"""
+        try:
+            storage.save_knowledge(self.db["knowledge"])
+            storage.save_skills(self.db["skills"])
+            storage.save_user(self.db["user"])
+        except storage.StorageError as exc:
+            say(Paint.red(f"⚠️ บันทึกไม่สำเร็จ: {exc}"))
+
+
+# ===============================================================
+# ตัวช่วยแยกข้อความคำสั่ง
+# ===============================================================
+def _split_teach(arg: str) -> tuple[str, str]:
+    """
+    แยก '/สอน [หัวข้อ] = [ความรู้]'
+    รองรับ: = , => , : (เฉพาะเมื่อ : อยู่ต้นบรรทัดแรก), ขึ้นบรรทัดใหม่
+    ถ้าไม่มีตัวคั่นเลย → หัวข้อ = ทั้งข้อความ, คำตอบ = ว่าง (ไปขอคำตอบต่อ)
+    """
+    text = str(arg or "").strip()
+    if not text:
+        return "", ""
+
+    # ใช้ตัวคั่นตัวแรกที่เจอ (= ก่อน, แล้วค่อย : )
+    for separator in ("=", "＝", "=>"):
+        if separator in text:
+            topic, _, answer = text.partition(separator)
+            return learner.clean_topic(topic), learner.clean_teach_text(answer)
+
+    # "หัวข้อ : คำตอบ" — ใช้เฉพาะเมื่อมี : ในบรรทัดแรก
+    first_line, _, rest = text.partition("\n")
+    if ":" in first_line or "：" in first_line:
+        topic, _, answer_start = first_line.replace("：", ":").partition(":")
+        answer = (answer_start + ("\n" + rest if rest else "")).strip()
+        return learner.clean_topic(topic), learner.clean_teach_text(answer)
+
+    # ไม่มีตัวคั่น → ถือว่าทั้งก้อนเป็นหัวข้อ
+    return learner.clean_topic(text), ""
+
+
+def _split_skill(rest: str) -> tuple[str, str]:
+    """แยก 'ชื่อสกิล : ขั้นตอน' (ขั้นตอนอาจอยู่บรรทัดถัดไป)"""
+    text = str(rest or "").strip()
+    for separator in (":", "：", "=", "=>"):
+        if separator in text:
+            name, _, steps = text.partition(separator)
+            return learner.clean_topic(name), steps.strip()
+    first_line, _, rest_lines = text.partition("\n")
+    return learner.clean_topic(first_line), rest_lines.strip()
+
+
+def _closest_command(name: str) -> str | None:
+    """เดาคำสั่งที่ใกล้เคียง (พิมพ์ผิด)"""
+    from difflib import SequenceMatcher
+
+    best: tuple[float, str] | None = None
+    for candidate in COMMANDS:
+        ratio = SequenceMatcher(None, name, candidate).ratio()
+        if ratio >= 0.7 and (best is None or ratio > best[0]):
+            best = (ratio, candidate)
+    return best[1] if best else None
+
+
+# ===============================================================
+# ตารางคำสั่ง (ทุกคำสั่งลงทะเบียนที่นี่)
+# ===============================================================
+COMMANDS = {
+    # หลัก
+    "help": App.cmd_help,
+    "ช่วยเหลือ": App.cmd_help,
+    "commands": App.cmd_help,
+    # การเรียนรู้
+    "สอน": App.cmd_teach,
+    "teach": App.cmd_teach,
+    "learn": App.cmd_teach,
+    "จำไว้ว่า": App.cmd_remember,
+    "จำไว้": App.cmd_remember,
+    "remember": App.cmd_remember,
+    "เรียนรู้จากไฟล์": App.cmd_learn_file,
+    "เรียนรู้จากโฟลเดอร์": App.cmd_learn_dir,
+    "ingest": App.cmd_learn_file,
+    # ค้นความจำ
+    "ถาม": App.cmd_ask,
+    "ask": App.cmd_ask,
+    "จำอะไรได้บ้าง": App.cmd_list,
+    "list": App.cmd_list,
+    "หัวข้อ": App.cmd_list,
+    "โปรไฟล์": App.cmd_profile,
+    "profile": App.cmd_profile,
+    "รอสอน": App.cmd_pending_questions,
+    "ยังไม่รู้": App.cmd_pending_questions,
+    "unknown": App.cmd_pending_questions,
+    # แก้ไข
+    "แก้": App.cmd_fix,
+    "fix": App.cmd_fix,
+    "ลืม": App.cmd_forget,
+    "forget": App.cmd_forget,
+    "ยืนยัน": App.cmd_confirm,
+    "confirm": App.cmd_confirm,
+    "ยกเลิก": App.cmd_cancel,
+    "cancel": App.cmd_cancel,
+    # สรุป/สำรอง
+    "สรุปวันนี้": App.cmd_summary,
+    "สรุปสิ่งที่เรียนรู้วันนี้": App.cmd_summary,
+    "สรุป": App.cmd_summary,
+    "summary": App.cmd_summary,
+    "status": App.cmd_status,
+    "สถานะ": App.cmd_status,
+    "export": App.cmd_export,
+    "สำรอง": App.cmd_export,
+    # อื่น ๆ
+    "คิด": App.cmd_think,
+    "think": App.cmd_think,
+    "shell": App.cmd_shell,
+    "รัน": App.cmd_shell,
+    "นโยบาย": App.cmd_policy,
+    "policy": App.cmd_policy,
+    # ช่องทางอนาคต
+    "วาดรูป": App.cmd_draw,
+    "draw": App.cmd_draw,
+    "แต่งเพลง": App.cmd_music,
+    "music": App.cmd_music,
+    "ช่องทาง": App.cmd_channels,
+    "channels": App.cmd_channels,
+    "ออก": App.cmd_exit,
+    "exit": App.cmd_exit,
+    "quit": App.cmd_exit,
+}
+
+
+# ===============================================================
+# ลูปหลัก
+# ===============================================================
+def run_cli(db: dict) -> int:
+    app = App(db)
+    storage.acquire_lock()
+    db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
+    banner(db)
+
+    try:
+        while True:
+            try:
+                line = input(Paint.green("พี่บอย ▸ "))
+            except EOFError:
+                say("")
+                app.cmd_exit()
+                say(Paint.gray("(จบการทำงาน — บันทึกข้อมูลแล้วครับ)"))
+                return 0
+            except KeyboardInterrupt:
+                say("")
+                ai_say("ปิดโปรแกรมด้วย Ctrl+C ครับ — ผมบันทึกข้อมูลให้แล้ว")
+                app.cmd_exit()
+                return 0
+
+            line = line.strip()
+            if not line:
+                continue
+
+            try:
+                reply, should_exit = app.handle(line)
+            except Exception as exc:  # noqa: BLE001 — CLI ต้องไม่ตายทั้ง session
+                reply, should_exit = (
+                    f"⚠️ ผมเจอข้อผิดพลาดครับพี่: {type(exc).__name__}: {exc}\n"
+                    "   ข้อมูลเดิมยังอยู่ครบ ลองพิมพ์คำสั่งอีกครั้งได้เลย",
+                    False,
+                )
+                if os.environ.get("AI_AGAIN_DEBUG"):
+                    import traceback
+
+                    traceback.print_exc()
+
+            if reply:
+                ai_say(reply)
+            if should_exit:
+                return 0
+            say("")
+    finally:
+        app.save_all()
+        storage.release_lock()
+
+
+# ===============================================================
+# โหมดไม่โต้ตอบ (ใช้เทส/สคริปต์)
+# ===============================================================
+def run_once(db: dict, text: str) -> int:
+    app = App(db)
+    reply, _ = app.handle(text)
+    ai_say(reply)
+    app.save_all()
+    return 0
+
+
+def run_selftest(db: dict) -> int:
+    """ทดสอบตัวเองทั้งระบบ โดยไม่แตะข้อมูลจริง (ใช้ db ชั่วคราว)"""
+    import selftest
+
+    return selftest.run()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AI Again v2 — Self-Learning AI สำหรับ Motorboy Studio",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
+               "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"",
+    )
+    parser.add_argument("--once", metavar="คำถาม", help="ถามครั้งเดียวแล้วจบ")
+    parser.add_argument("--teach", metavar="หัวข้อ=คำตอบ", help="สอนความรู้แล้วจบ")
+    parser.add_argument("--status", action="store_true", help="แสดงสถิติแล้วจบ")
+    parser.add_argument("--export", action="store_true", help="สำรองข้อมูลแล้วจบ")
+    parser.add_argument("--selftest", action="store_true", help="ทดสอบตัวเองทั้งระบบ")
+    parser.add_argument("--memory", metavar="โฟลเดอร์", help="ใช้โฟลเดอร์ข้อมูลอื่น")
+    args = parser.parse_args(argv)
+
+    # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
+    if args.memory:
+        C.MEMORY_DIR = os.path.abspath(os.path.expanduser(args.memory))
+        C.MEMORY_PATH = os.path.join(C.MEMORY_DIR, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(C.MEMORY_DIR, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(C.MEMORY_DIR, "skills.json")
+        C.USER_PATH = os.path.join(C.MEMORY_DIR, "user.json")
+        C.BACKUP_PATH = os.path.join(C.MEMORY_DIR, "knowledge_backup.txt")
+        C.ensure_memory_dir()
+
+    if args.selftest:
+        return run_selftest(None)
+
+    db = storage.load_all()
+    db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
+
+    try:
+        if args.once:
+            return run_once(db, args.once)
+        if args.teach:
+            return run_once(db, "/สอน " + args.teach)
+        if args.status:
+            app = App(db)
+            ai_say(app.cmd_status()[0])
+            app.save_all()
+            return 0
+        if args.export:
+            app = App(db)
+            ai_say(app.cmd_export()[0])
+            app.save_all()
+            return 0
+        return run_cli(db)
+    except KeyboardInterrupt:
+        say("")
+        say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
+        storage.save_all(db)
+        return 0
+    finally:
+        storage.release_lock()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

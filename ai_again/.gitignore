@@ -1,0 +1,24 @@
+# ไม่เก็บไฟล์ชั่วคราว/ไฟล์สำรองอัตโนมัติของ JSON ไว้ใน Git
+# (ข้อมูลจริง knowledge.json ฯลฯ เก็บไว้ — ตั้งใจให้ push ขึ้น GitHub ได้)
+
+# ไฟล์ชั่วคราวจากการเขียนแบบ atomic
+*.json.tmp
+*.json.bak
+
+# ไฟล์ที่เสีย (ถูก quarantine)
+*.broken-*
+
+# lock ของ session
+.lock
+
+# ไฟล์สำรองที่ export เอง (สร้างใหม่ได้ตลอดด้วย /export)
+knowledge_backup.txt
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# ไฟล์ส่วนตัว/ทดลอง
+*.local
+.DS_Store
