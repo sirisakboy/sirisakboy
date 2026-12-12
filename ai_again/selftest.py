@@ -690,6 +690,151 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         _sh.rmtree(ecu_dir, ignore_errors=True)
 
 
+    # ---------------- 11ฉ) อ่าน .xdf (คำจำกัดความตารางจาก TunerPro) ----------------
+    print("\n[11ฉ] อ่าน .xdf: เลิกเดาตาราง ใช้คำจำกัดความจริง")
+    import xdf as xdfmod
+
+    xdf_dir = tempfile.mkdtemp(prefix="xdf_")
+    try:
+        # ---------- XDF ตัวอย่างแบบ TunerPro XML 1.60 ----------
+        # จำลองของจริง: 16-bit little-endian, 29 แถว × 25 คอลัมน์,
+        # แกน x ไม่มี indexcount (มีแต่ mmedrowcount)
+        sample_xdf = os.path.join(xdf_dir, "TEST-ECU.xdf")
+        xml = """<!-- Written 02/10/2021 13:04:19 -->
+<XDFFORMAT version="1.60">
+  <XDFHEADER>
+    <flags>0x1</flags>
+    <description>Test ECU</description>
+    <BASEOFFSET offset="0" subtract="0" />
+    <DEFAULTS datasizeinbits="8" sigdigits="2" outputtype="1" signed="0" lsbfirst="1" float="0" />
+    <CATEGORY index="0x1" name="Fuel" />
+    <CATEGORY index="0x2" name="Ignition" />
+  </XDFHEADER>
+  <XDFTABLE uniqueid="0x1">
+    <title>RPM Breakpoints</title>
+    <CATEGORYMEM index="0" category="1" />
+    <XDFAXIS id="x" uniqueid="0x0">
+      <EMBEDDEDDATA mmedelementsizebits="8" mmedmajorstridebits="-32" />
+      <indexcount>1</indexcount>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0">
+      <EMBEDDEDDATA mmedelementsizebits="8" mmedmajorstridebits="-32" />
+      <indexcount>3</indexcount>
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="z" uniqueid="0x0">
+      <EMBEDDEDDATA mmedtypeflags="0x02" mmedaddress="0x10" mmedelementsizebits="16" mmedrowcount="3" mmedmajorstridebits="0" />
+      <units>rpm</units>
+      <MATH equation="X/3.64081"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+  <XDFTABLE uniqueid="0x2">
+    <title>Ignition 1-6</title>
+    <CATEGORYMEM index="0" category="2" />
+    <XDFAXIS id="x" uniqueid="0x0">
+      <EMBEDDEDDATA mmedelementsizebits="8" mmedmajorstridebits="-32" />
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="y" uniqueid="0x0">
+      <EMBEDDEDDATA mmedelementsizebits="8" mmedmajorstridebits="-32" />
+      <MATH equation="X"><VAR id="X" /></MATH>
+    </XDFAXIS>
+    <XDFAXIS id="z" uniqueid="0x0">
+      <EMBEDDEDDATA mmedtypeflags="0x02" mmedaddress="0x30" mmedelementsizebits="16" mmedrowcount="2" mmedmajorstridebits="0" />
+      <units>deg BTDC</units>
+      <MATH equation="X * 0.3572 - 15.72"><VAR id="X" /></MATH>
+    </XDFAXIS>
+  </XDFTABLE>
+</XDFFORMAT>
+"""
+        with open(sample_xdf, "w", encoding="utf-8") as fh:
+            fh.write(xml)
+
+        d = xdfmod.load(sample_xdf)
+        report.check("อ่าน .xdf XML ได้", d.version == "1.60")
+        report.check("อ่านชื่อ ECU ได้", d.title == "Test ECU")
+        report.check("นับตารางถูก (2 ตาราง)", len(d.tables) == 2)
+        report.check("อ่านหมวดได้ (Fuel, Ignition)",
+                     d.categories() == ["Fuel", "Ignition"])
+        report.check("ค้นตารางด้วยชื่อได้", len(d.find("ignition")) == 1)
+        report.check("ค้นชื่อที่ไม่มี → ไม่เจอ", d.find("turbo") == [])
+
+        # ---------- ขนาดตาราง: mmedrowcount ต้องชนะ indexcount ----------
+        ign = d.find("ignition")[0]
+        report.check("ขนาดตาราง 16-bit 2 แถว 1 คอลัมน์", ign.rows == 2)
+        report.check("รู้ว่าเป็น 16-bit (2 ไบต์/ช่อง)", ign.bytes_per_cell == 2)
+        report.check("รู้ว่าเป็น little-endian", ign.byte_order == "little")
+
+        # ---------- สมการแปลง ----------
+        report.check("แปลงสมการ X ได้", xdfmod.parse_math("X") == (1.0, 0.0))
+        report.check("แปลงสมการ X/3.64081 ได้",
+                     xdfmod.parse_math("X/3.64081") == (1.0 / 3.64081, 0.0))
+        report.check("แปลงสมการ X*0.3572-15.72 ได้",
+                     xdfmod.parse_math("X * 0.3572 - 15.72") == (0.3572, -15.72))
+        report.check("สมการซับซ้อน → ไม่เดา (คืน None)",
+                     xdfmod.parse_math("X*X+log(X)") is None)
+
+        # ---------- อ่านค่าจริงจาก .bin ----------
+        fw_path = os.path.join(xdf_dir, "test.bin")
+        fw = bytearray(256)
+        # RPM 3 ค่า × 16-bit LE: 3057, 4004, 5097 → /3.64081 ≈ 840, 1100, 1400
+        for i, raw in enumerate([3057, 4004, 5097]):
+            fw[0x10 + i * 2 : 0x12 + i * 2] = raw.to_bytes(2, "little")
+        # Ignition 2 ค่า: raw 70, 100 → ×0.3572-15.72 = 9.29, 20.00
+        for i, raw in enumerate([70, 100]):
+            fw[0x30 + i * 2 : 0x32 + i * 2] = raw.to_bytes(2, "little")
+        with open(fw_path, "wb") as fh:
+            fh.write(fw)
+
+        fw_data, _ = ecutune.read_firmware(fw_path)
+        rpm_data = xdfmod.read_table_data(fw_data, d.tables[0])
+        flat_rpm = [v for row in rpm_data["scaled"] for v in row]
+        report.check("อ่านค่า 16-bit little-endian ถูก", flat_rpm[0] == round(3057 / 3.64081, 6))
+        report.check("ค่า RPM ออกมาใกล้ 840", abs(flat_rpm[0] - 840) < 1)
+        report.check("ค่า RPM เรียงขึ้น", flat_rpm[1] > flat_rpm[0])
+
+        ign_data = xdfmod.read_table_data(fw_data, ign)
+        flat_ign = [v for row in ign_data["scaled"] for v in row]
+        report.check("แปลงค่าไฟจุดด้วยสมการถูก",
+                     abs(flat_ign[0] - (70 * 0.3572 - 15.72)) < 0.001)
+
+        # ---------- ตารางที่เกินขอบไฟล์ → ต้องไม่คืนค่าขยะ ----------
+        small = os.path.join(xdf_dir, "small.bin")
+        with open(small, "wb") as fh:
+            fh.write(bytes(16))
+        small_data, _ = ecutune.read_firmware(small)
+        try:
+            xdfmod.read_table_data(small_data, d.tables[1])
+            report.check("ตารางเกินขอบไฟล์ ต้องไม่ผ่าน", False)
+        except xdfmod.XdfError:
+            report.check("ตารางเกินขอบไฟล์ → บอกเหตุผล ไม่คืนค่าขยะ", True)
+
+        # ---------- XDF ไบนารี (TunerPro รุ่นใหม่) ----------
+        bin_xdf = os.path.join(xdf_dir, "binary.xdf")
+        with open(bin_xdf, "wb") as fh:
+            fh.write(b"\x05\x22\x97\x00" + bytes(100))
+        try:
+            xdfmod.load(bin_xdf)
+            report.check("XDF ไบนารี ต้องไม่ผ่าน", False)
+        except xdfmod.XdfError as exc:
+            report.check("XDF ไบนารี → บอกวิธีแก้ (Save As XML)", "Save As" in str(exc))
+
+        # ---------- ไฟล์ที่ไม่ใช่ XDF ----------
+        not_xdf = os.path.join(xdf_dir, "not.xdf")
+        with open(not_xdf, "w", encoding="utf-8") as fh:
+            fh.write("hello world")
+        try:
+            xdfmod.load(not_xdf)
+            report.check("ไฟล์ที่ไม่ใช่ XDF ต้องไม่ผ่าน", False)
+        except xdfmod.XdfError:
+            report.check("ไฟล์ที่ไม่ใช่ XDF ถูกปฏิเสธ", True)
+    finally:
+        import shutil as _sh
+
+        _sh.rmtree(xdf_dir, ignore_errors=True)
+
+
 
 def run() -> int:
     """รันชุดทดสอบทั้งหมดในโฟลเดอร์ชั่วคราว คืน exit code"""

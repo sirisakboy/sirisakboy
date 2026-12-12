@@ -221,6 +221,7 @@ class App:
                 ("/อีซียู หา [ไฟล์]", "หาแผนที่น้ำมัน/ไฟจุด ใน firmware"),
                 ("/อีซียู เทียบ [เก่า] [ใหม่]", "เปลี่ยนอะไรไปบ้าง ทีละไบต์"),
                 ("/อีซียู ตรวจ [เดิม] [จูน]", "ตรวจก่อนแฟลช (กัน ECU ตาย)"),
+                ("/อีซียู xdf [ไฟล์.xdf]", "อ่านตารางจาก .xdf — บอก offset/ขนาด/ตัวคูณจริง"),
                 ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
                 ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
             ]),
@@ -1270,9 +1271,11 @@ class App:
                 "   /อีซียู หา [ไฟล์]               หาแผนที่น้ำมัน/ไฟจุด\n"
                 "   /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตาราง\n"
                 "   /อีซียู เทียบ [เก่า] [ใหม่]     เปลี่ยนอะไรไปบ้าง\n"
+                "   /อีซียู เทียบ [เก่า] [ใหม่] --xdf [ไฟล์.xdf]  บอกด้วยว่ากระทบตารางไหน\n"
                 "   /อีซียู ตรวจ [เดิม] [จูน]       ตรวจก่อนแฟลช\n"
                 "   /อีซียู จด [งาน] [เก่า] [ใหม่]  บันทึกงานจูน\n"
                 "   /อีซียู ประวัติ                  งานที่เคยทำ\n"
+                "   /อีซียู xdf [ไฟล์.xdf]           อ่านคำจำกัดความตาราง (เลิกเดา!)\n"
                 "\n"
                 "อ่านอย่างเดียว — ไม่เขียนทับไฟล์ ECU ของพี่เด็ดขาด",
                 False,
@@ -1318,6 +1321,44 @@ class App:
                 f"🔍 ต่างกัน {d['diff_bytes']:,} ไบต์ / {len(d['regions'])} ช่วง",
                 "",
             ]
+
+            # ถ้ามี .xdf ให้บอกด้วยว่า diff ตกในตารางชื่ออะไร (สำคัญมาก)
+            xdf_hint = ""
+            if " --xdf " in " " + text:
+                pass
+            try:
+                xdf_path = None
+                if "--xdf" in text:
+                    tail = text.split("--xdf", 1)[1].strip()
+                    if tail:
+                        xdf_path = tail
+                if xdf_path and os.path.isfile(xdf_path):
+                    import xdf as xdfmod
+
+                    xd = xdfmod.load(xdf_path)
+                    named = []
+                    for g in d["regions"]:
+                        pos = g["offset"]
+                        end = pos + g["length"]
+                        hits = [
+                            t
+                            for t in xd.tables
+                            if t.address < end and t.address + t.size_bytes > pos
+                        ]
+                        # ตารางที่ทับกันได้หลายอัน (เช่น Ignition 1-6 กับ
+                        # Ignition N อยู่ติดกัน) → บอกให้ครบ ไม่เลือกอันเดียว
+                        for t in hits[:4]:
+                            named.append((t.title, g, t))
+                    if named:
+                        lines.append("   กระทบตาราง:")
+                        for title, g, t in named[:8]:
+                            lines.append(
+                                f"      {title}  @{hex(t.address)} "
+                                f"{t.rows}×{t.cols} ({g['direction']})"
+                            )
+                        lines.append("")
+            except Exception:
+                pass  # xdf อ่านไม่ได้ก็ไม่ทำให้ diff พัง
             for g in d["regions"][:12]:
                 lines.append(
                     f"   {g['offset_hex']:<10} {g['length']:>4} ไบต์  "
@@ -1459,6 +1500,120 @@ class App:
                 lines.append(f"   ⚠️ {r['note']}")
             lines.append("")
             lines.append(f"   อ่านค่าจริง: /อีซียู ตาราง {path} {b['offset_hex']} {b['rows']}x{b['cols']}")
+            return "\n".join(lines), False
+
+        # --- อ่าน .xdf (คำจำกัดความตารางจาก TunerPro) ---
+        if sub_l in ("xdf", "เอกซ์ดีเอฟ"):
+            rest = rest.strip()
+            if not rest:
+                return (
+                    "พิมพ์:\n"
+                    "   /อีซียู xdf [ไฟล์.xdf]                 ดูว่ามีตารางอะไรบ้าง\n"
+                    "   /อีซียู xdf [ไฟล์.xdf] หา fuel        ค้นตาราง\n"
+                    "   /อีซียู xdf [ไฟล์.xdf] + [ไฟล์.bin]   อ่านค่าจริงออกมา",
+                    False,
+                )
+            import xdf as xdfmod
+
+            # แยก: xdf path [+ bin path]
+            xpath, binpath = rest, ""
+            if " + " in rest:
+                xpath, binpath = (x.strip() for x in rest.split(" + ", 1))
+            elif "+" in rest and ".bin" in rest:
+                a, _, b = rest.partition("+")
+                if ".xdf" in a.lower() or ".bin" in b.lower():
+                    xpath, binpath = a.strip(), b.strip()
+
+            # path ของพี่มีเว้นวรรค ("XDF อังกฤษ/...") → หาไฟล์จากท้ายประโยค
+            # ไม่ใช่ตัด token แรก (บั๊กเดิม: "อังกฤษ/..." หายไป)
+            find_kw = ""
+            if " หา " in rest:
+                xpath_part, find_kw = rest.rsplit(" หา ", 1)
+                find_kw = find_kw.strip()
+                if " + " in xpath_part:
+                    xpath = xpath_part.split(" + ")[0].strip()
+                else:
+                    xpath = xpath_part.strip()
+            elif " find " in rest:
+                xpath_part, find_kw = rest.rsplit(" find ", 1)
+                find_kw = find_kw.strip()
+                xpath = xpath_part.split(" + ")[0].strip()
+
+            try:
+                d = xdfmod.load(xpath)
+            except xdfmod.XdfError as exc:
+                return f"อ่าน .xdf ไม่ได้ครับ: {exc}", False
+
+            # --- มี .bin → อ่านค่าจริง ---
+            if binpath:
+                try:
+                    fw, _kind = ecutune.read_firmware(binpath)
+                except ecutune.EcuFileError as exc:
+                    return f"อ่าน .bin ไม่ได้ครับ: {exc}", False
+
+                targets = d.find(find_kw) if find_kw else d.tables
+                if not targets:
+                    return f"ไม่เจอตารางที่ชื่อมีคำว่า “{find_kw}” ในไฟล์นี้ครับ", False
+
+                lines = [
+                    f"📘 {os.path.basename(xpath)} + {os.path.basename(binpath)}",
+                    f"   ({d.tables} ตาราง)"
+                    if False
+                    else f"   {len(targets)} ตาราง · ไฟล์ {len(fw):,} ไบต์",
+                    "",
+                ]
+                shown = 0
+                for t in targets[:10]:
+                    try:
+                        r = xdfmod.read_table_data(fw, t)
+                    except xdfmod.XdfError as exc:
+                        lines.append(f"   ❌ {t.title[:26]:<26} {str(exc)[:44]}")
+                        continue
+                    flat = [v for row in r["scaled"] for v in row]
+                    unit = r["units"] or ""
+                    lines.append(
+                        f"   {t.title[:26]:<26} @{r['address_hex']:<8} "
+                        f"{t.rows}×{t.cols:<3} {min(flat):>7.2f}..{max(flat):<8.2f} {unit}"
+                    )
+                    shown += 1
+                    if not r["math_supported"]:
+                        lines.append(f"      ⚠️ สมการ “{r['math']}” ซับซ้อน — แสดงค่าดิบ ไม่แปลง")
+                if len(targets) > shown:
+                    lines.append(f"   … อีก {len(targets) - shown} ตาราง")
+                return "\n".join(lines), False
+
+            # --- ไม่มี .bin → ดูโครงสร้าง + ค้น ---
+            if find_kw:
+                hits = d.find(find_kw)
+                if not hits:
+                    return f"ไม่เจอตารางที่ชื่อมีคำว่า “{find_kw}” ครับ", False
+                lines = [f"🔍 เจอ {len(hits)} ตารางที่มีคำว่า “{find_kw}”", ""]
+                for t in hits[:15]:
+                    lines.append(
+                        f"   {t.title[:30]:<30} @{hex(t.address):<9} "
+                        f"{t.rows}×{t.cols} {t.units}"
+                    )
+                return "\n".join(lines), False
+
+            sm = xdfmod.summarize(d)
+            lines = [
+                f"📘 {os.path.basename(xpath)}  (XDF v{sm['version']})",
+                f"   {sm['tables']} ตาราง · {sm['constants']} ค่าคงที่",
+            ]
+            if sm["categories"]:
+                lines.append(f"   หมวด: {', '.join(sm['categories'][:6])}")
+            lines.append("")
+            for t in d.tables[:14]:
+                lines.append(
+                    f"   {t.title[:28]:<28} @{hex(t.address):<9} {t.rows}×{t.cols} "
+                    f"{t.units or ''}"
+                )
+            if len(d.tables) > 14:
+                lines.append(f"   … อีก {len(d.tables) - 14} ตาราง")
+            lines.append("")
+            lines.append(
+                f"   อ่านค่าจริง: /อีซียู xdf {xpath} + [ไฟล์.bin]"
+            )
             return "\n".join(lines), False
 
         # --- ค่าเริ่มต้น: ดูข้อมูลไฟล์ ---
