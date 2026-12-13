@@ -835,6 +835,129 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         _sh.rmtree(xdf_dir, ignore_errors=True)
 
 
+    # ---------------- 11ช) ตรวจ CPU ของ firmware (cpuid) ----------------
+    print("\n[11ช] ตรวจ CPU: บอกตระกูลโปรเซสเซอร์ในไฟล์ ECU")
+    import cpuid as cpuidmod
+
+    cpu_dir = tempfile.mkdtemp(prefix="cpuid_")
+    try:
+        # --- pattern parser ---
+        p1 = cpuidmod.parse_pattern("000B 0009")
+        report.check("แปลง pattern ตรงตัวได้", p1.length == 4)
+        report.check("pattern ตรงตัวมี fixed bits ครบ", p1.fixed_bits == 32)
+        p2 = cpuidmod.parse_pattern("4F??")
+        report.check("pattern มี wildcard ได้", p2.fixed_bits == 8)
+        p3 = cpuidmod.parse_pattern("[40/F0]0B")
+        # [40/F0] = mask F0 (4 บิต) + 0B เต็มไบต์ (8 บิต) = 12
+        report.check("pattern แบบ mask ได้", p3.length == 2 and p3.fixed_bits == 12)
+
+        try:
+            cpuidmod.parse_pattern("ABC")
+            report.check("pattern hex ไม่ครบคู่ ต้องไม่ผ่าน", False)
+        except ValueError:
+            report.check("pattern hex ไม่ครบคู่ ถูกปฏิเสธ", True)
+
+        try:
+            cpuidmod.parse_pattern("[FF/0F]")
+            report.check("pattern ค่าอยู่นอก mask ต้องไม่ผ่าน", False)
+        except ValueError:
+            report.check("pattern ค่าอยู่นอก mask ถูกปฏิเสธ (กัน DB เพี้ยน)", True)
+
+        # --- ฐานข้อมูล ---
+        archs = cpuidmod.load_database()
+        report.check("โหลดฐานข้อมูล CPU ได้", len(archs) >= 30)
+        report.check("มีตระกูลที่ใช้ใน Honda จริง (m16c)",
+                     any(a.id == "m16c" for a in archs))
+        report.check("มีตระกูล H8 (ECU Honda บางรุ่น)",
+                     any(a.id == "h8" for a in archs))
+        report.check("มีตระกูล V850 (ECU รถใหญ่)",
+                     any(a.id == "v850" for a in archs))
+
+        # --- Poisson surprise (หัวใจของการให้คะแนน) ---
+        report.check("Poisson surprise: เจอเท่าที่คาด → 0",
+                     cpuidmod._poisson_surprise(5, 5.0) == 0.0)
+        report.check("Poisson surprise: เจอน้อยกว่าคาด → 0",
+                     cpuidmod._poisson_surprise(1, 10.0) == 0.0)
+        s_hi = cpuidmod._poisson_surprise(100, 2.0)
+        report.check("Poisson surprise: เจอมากกว่าคาดมาก → ค่าสูง", s_hi > 20)
+        report.check("Poisson surprise: เพิ่มขึ้นตามจำนวนที่เจอ",
+                     cpuidmod._poisson_surprise(200, 2.0) > s_hi)
+
+        # --- active bytes: flash ว่างต้องไม่ถูกนับ ---
+        blank = bytes([0xFF]) * 4096
+        act_blank, _f = cpuidmod.active_bytes(blank)
+        report.check("flash ว่างล้วน → active = 0", act_blank == 0)
+
+        mixed = bytes([0xFF]) * 2048 + bytes(range(256)) * 8
+        act_mixed, freq_mixed = cpuidmod.active_bytes(mixed)
+        report.check("ไฟล์ที่มีทั้งโค้ดและ flash ว่าง → active นับเฉพาะส่วนมีข้อมูล",
+                     0 < act_mixed <= 2048)
+        report.check("ความถี่ไบต์ normalize เป็น ~1.0",
+                     abs(sum(freq_mixed.values()) - 1.0) < 0.01)
+
+        # --- ไฟล์ที่ต้องตอบ "ไม่ทราบ" ---
+        r_blank = cpuidmod.detect("blank.bin", blank)
+        report.check("flash ว่างทั้งไฟล์ → ตอบไม่ทราบ", not r_blank["ok"])
+        report.check("ตอบไม่ทราบพร้อมเหตุผล (ไม่ปล่อยผ่านเงียบ)", bool(r_blank["reason"]))
+
+        small = bytes([0x12, 0x34]) * 10
+        r_small = cpuidmod.detect("small.bin", small)
+        report.check("ไฟล์เล็กเกินไป → ตอบไม่ทราบ", not r_small["ok"])
+
+        # ไฟล์ที่ไม่มี: detect() คืน "ไม่ทราบ" พร้อมเหตุผล (ไม่โยน exception)
+        # — AI Again ต้องไม่พังเมื่อผู้ใช้พิมพ์ path ผิด
+        r_missing = cpuidmod.detect("/nonexistent/path.bin")
+        report.check("ไฟล์ที่ไม่มี → ตอบไม่ทราบ ไม่พัง", not r_missing["ok"])
+        report.check("ไฟล์ที่ไม่มี → บอกว่าไม่พบไฟล์",
+                     "ไม่พบไฟล์" in r_missing["reason"])
+
+        # --- ตรวจ CPU จริง: สร้างโค้ด M16C จำลอง ---
+        # คำสั่ง M16C จริงผสมกัน: enter/exitd (7CF2/7DF2), fclr I (EB65),
+        # jsr.w (F5 xx xx) กระโดดไปจุดเริ่มฟังก์ชัน, rts (F3)
+        code = bytearray()
+        func_starts = []
+        # 40 ฟังก์ชัน: enter ... jsr ... rts
+        for i in range(40):
+            func_starts.append(len(code))
+            code += b"\x7C\xF2\x00"        # enter #0
+            for _j in range(3):
+                code += b"\xEB\x65"          # fclr I
+                code += b"\xEB\x64"          # fset I
+            # jsr.w rel16 ไปยังฟังก์ชันถัดไป (คำนวณ rel ให้ถูก)
+            here = len(code)
+            target = func_starts[0] if i == 39 else func_starts[-1] + 16
+            rel = (target - (here + 1)) & 0xFFFF
+            code += b"\xF5" + rel.to_bytes(2, "little")
+            code += b"\x7D\xF2"              # exitd
+            code += b"\xF3"                   # rts
+        # เติมให้ถึง 8 KB ขั้นต่ำด้วยโค้ดเดิมซ้ำ (ไม่ใช่ fill)
+        while len(code) < 9000:
+            code += code[:200]
+
+        r_m16c = cpuidmod.detect("fake-m16c.bin", bytes(code))
+        report.check("ตรวจโค้ด M16C จำลอง → m16c", r_m16c["cpu"] == "m16c")
+        report.check("บอกความมั่นใจระดับสูง (>60%)", r_m16c["confidence"] > 60)
+        report.check("บอกภาษา Ghidra ให้ด้วย", bool(r_m16c.get("ghidra")))
+        report.check("มีหลักฐาน call landing",
+                     any(d.get("role") == "call" for d in r_m16c["candidates"][0]["details"]))
+
+        # --- ผลต้องเป็น deterministic ---
+        r_again = cpuidmod.detect("fake-m16c.bin", bytes(code))
+        report.check("ตรวจซ้ำได้ผลเดิม (deterministic)",
+                     r_again["cpu"] == r_m16c["cpu"]
+                     and r_again["confidence"] == r_m16c["confidence"])
+
+        # --- ห้ามบอกว่าเป็น CPU อื่นเมื่อหลักฐานอ่อน ---
+        random_bytes = bytes((i * 37 + 11) % 256 for i in range(9000))
+        r_rand = cpuidmod.detect("noise.bin", random_bytes)
+        report.check("ข้อมูลสุ่ม → ไม่ฟันธงเป็น CPU ใด", r_rand["cpu"] is None
+                     or r_rand["confidence"] < 60)
+    finally:
+        import shutil as _sh
+
+        _sh.rmtree(cpu_dir, ignore_errors=True)
+
+
 
 def run() -> int:
     """รันชุดทดสอบทั้งหมดในโฟลเดอร์ชั่วคราว คืน exit code"""

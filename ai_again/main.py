@@ -222,6 +222,7 @@ class App:
                 ("/อีซียู เทียบ [เก่า] [ใหม่]", "เปลี่ยนอะไรไปบ้าง ทีละไบต์"),
                 ("/อีซียู ตรวจ [เดิม] [จูน]", "ตรวจก่อนแฟลช (กัน ECU ตาย)"),
                 ("/อีซียู xdf [ไฟล์.xdf]", "อ่านตารางจาก .xdf — บอก offset/ขนาด/ตัวคูณจริง"),
+                ("/อีซียู cpu [ไฟล์]", "ตรวจว่า firmware ใช้ CPU อะไร (34 ตระกูล)"),
                 ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
                 ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
             ]),
@@ -1276,6 +1277,7 @@ class App:
                 "   /อีซียู จด [งาน] [เก่า] [ใหม่]  บันทึกงานจูน\n"
                 "   /อีซียู ประวัติ                  งานที่เคยทำ\n"
                 "   /อีซียู xdf [ไฟล์.xdf]           อ่านคำจำกัดความตาราง (เลิกเดา!)\n"
+                "   /อีซียู cpu [ไฟล์]              ไฟล์นี้ใช้ CPU อะไร (V850/M16C/H8...)\n"
                 "\n"
                 "อ่านอย่างเดียว — ไม่เขียนทับไฟล์ ECU ของพี่เด็ดขาด",
                 False,
@@ -1500,6 +1502,51 @@ class App:
                 lines.append(f"   ⚠️ {r['note']}")
             lines.append("")
             lines.append(f"   อ่านค่าจริง: /อีซียู ตาราง {path} {b['offset_hex']} {b['rows']}x{b['cols']}")
+            return "\n".join(lines), False
+
+        # --- ตรวจ CPU ของ firmware ---
+        if sub_l in ("cpu", "ซีพียู", "โปรเซสเซอร์"):
+            target = rest.strip()
+            if not target:
+                return "พิมพ์: /อีซียู cpu [ไฟล์ .bin/.hex]", False
+            import cpuid as cpuidmod
+
+            data = None
+            if target.lower().endswith(".hex"):
+                try:
+                    data, _k = ecutune.read_firmware(target)
+                except ecutune.EcuFileError as exc:
+                    return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            try:
+                r = cpuidmod.detect(target, data)
+            except Exception as exc:
+                return f"ตรวจไม่สำเร็จครับ: {exc}", False
+
+            lines = [f"🔎 {os.path.basename(target)}", ""]
+            lines.extend("   " + x for x in cpuidmod.describe(r))
+
+            if r.get("candidates"):
+                lines.append("")
+                lines.append("   ตัวเลือกอื่นที่ใกล้เคียง:")
+                for c in r["candidates"][1:4]:
+                    if c["score"] > 0:
+                        lines.append(f"      {c['id']:<10} {c['score']:>6.1f}")
+
+            top = r["candidates"][0] if r["candidates"] else None
+            call_item = None
+            if top:
+                for it in top.get("details", []):
+                    if it.get("role") == "call":
+                        call_item = it
+                        break
+            if call_item:
+                lines.append("")
+                lines.append(
+                    f"   หลักฐานสำคัญ: call ตกที่จุดเริ่มฟังก์ชัน "
+                    f"{call_item['hits']} ครั้ง (ถ้าเป็น CPU อื่นคาดว่าแค่ "
+                    f"{call_item['lambda']})"
+                )
             return "\n".join(lines), False
 
         # --- อ่าน .xdf (คำจำกัดความตารางจาก TunerPro) ---
