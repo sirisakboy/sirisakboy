@@ -1,0 +1,12 @@
+{
+  "app": "AI AGAIN v2",
+  "version": 2,
+  "created": "2026-12-12T14:51:06+00:00",
+  "updated": "2026-12-12T14:51:06+00:00",
+  "max_messages": 20,
+  "messages": [],
+  "pending": null,
+  "last_answer_id": null,
+  "sessions": 0,
+  "total_messages": 0
+}

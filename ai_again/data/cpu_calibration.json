@@ -1,0 +1,1191 @@
+{
+  "Generated": "2026-11-13",
+  "Corpus": "airbus-seclab/cpu_rec corpus (Apache-2.0), first half of each file",
+  "Foreign": {
+    "superh-be/rts ; nop": {
+      "Rate": 0.0027,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "superh-be/sts.l pr,@-r15": {
+      "Rate": 0.0022,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "superh-be/lds.l @r15\u002B,pr": {
+      "Rate": 0.0066,
+      "Source": "MSP430",
+      "OwnRate": 0
+    },
+    "superh-be/mov.l r14,@-r15": {
+      "Rate": 0.0141,
+      "Source": "FR30",
+      "OwnRate": 0
+    },
+    "superh-be/mov r15,r14": {
+      "Rate": 0.0959,
+      "Source": "Z80",
+      "OwnRate": 0
+    },
+    "superh-be/mov.l @r15\u002B,r14": {
+      "Rate": 0.5752,
+      "Source": "Z80",
+      "OwnRate": 0
+    },
+    "superh-be/jsr @rN ; nop": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "superh-be/rte ; nop": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "superh-be/rts/n (SH-2A)": {
+      "Rate": 0.7817,
+      "Source": "STM8",
+      "OwnRate": 0
+    },
+    "superh-be/jsr/n @rN (SH-2A)": {
+      "Rate": 0.2525,
+      "Source": "RX",
+      "OwnRate": 0
+    },
+    "superh-be/rtv/n rN (SH-2A)": {
+      "Rate": 2.8662,
+      "Source": "STM8",
+      "OwnRate": 0
+    },
+    "superh-le/rts ; nop": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.7338310342522227
+    },
+    "superh-le/sts.l pr,@-r15": {
+      "Rate": 0.0164,
+      "Source": "M32R",
+      "OwnRate": 3.1947941969558533
+    },
+    "superh-le/lds.l @r15\u002B,pr": {
+      "Rate": 0.2461,
+      "Source": "M32R",
+      "OwnRate": 3.477761682971943
+    },
+    "superh-le/mov.l r14,@-r15": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.0816660352550531
+    },
+    "superh-le/mov r15,r14": {
+      "Rate": 0.523,
+      "Source": "PIC18",
+      "OwnRate": 0.11409979274842333
+    },
+    "superh-le/mov.l @r15\u002B,r14": {
+      "Rate": 0.0691,
+      "Source": "M32C",
+      "OwnRate": 1.0771020435451162
+    },
+    "superh-le/jsr @rN ; nop": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 8.324720878924966
+    },
+    "v850/jmp [lp] (return)": {
+      "Rate": 7.9466,
+      "Source": "68HC11",
+      "OwnRate": 3.0306117941544577
+    },
+    "v850/addi n,sp,sp ; jmp [lp]": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0.8443495545902967
+    },
+    "v850/ld.w n[sp],lp": {
+      "Rate": 0.0463,
+      "Source": "ARM64",
+      "OwnRate": 0.3618640948244129
+    },
+    "v850/st.w lp,n[sp]": {
+      "Rate": 0.3823,
+      "Source": "ARM64",
+      "OwnRate": 1.2966796731208128
+    },
+    "v850/dispose imm,list,[lp] (return)": {
+      "Rate": 0.2606,
+      "Source": "STM8",
+      "OwnRate": 0.015077670617683869
+    },
+    "v850/prepare list,imm": {
+      "Rate": 0.751,
+      "Source": "RISC-V",
+      "OwnRate": 0
+    },
+    "v850/jarl disp22,lp (call)": {
+      "Rate": 6.8534,
+      "Source": "TMS320C2x",
+      "OwnRate": 8.910903335051167
+    },
+    "v850/di": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "v850/ei": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "v850/reti": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "v850/ldsr reg,sysreg": {
+      "Rate": 0.4127,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "v850/stsr sysreg,reg": {
+      "Rate": 0.5363,
+      "Source": "SuperH",
+      "OwnRate": 0
+    },
+    "v850/jr disp32 (V850E2 / RH850)": {
+      "Rate": 0.8373,
+      "Source": "MIPSel",
+      "OwnRate": 0
+    },
+    "v850/jarl disp32,lp (V850E2 / RH850)": {
+      "Rate": 2.0918,
+      "Source": "PIC18",
+      "OwnRate": 0
+    },
+    "v850/ldsr with selID (RH850)": {
+      "Rate": 0.1785,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "v850/stsr with selID (RH850)": {
+      "Rate": 0.1227,
+      "Source": "H8S",
+      "OwnRate": 0
+    },
+    "v850/syncp (V850E2M / RH850)": {
+      "Rate": 2.4441,
+      "Source": "ARM64",
+      "OwnRate": 0.7689612015018773
+    },
+    "v850/eiret (V850E2M / RH850)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "v850/feret (V850E2M / RH850)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-be/blr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.743821159445525
+    },
+    "ppc-be/mflr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.599736885380694
+    },
+    "ppc-be/mtlr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.218830107277247
+    },
+    "ppc-be/stwu r1,-n(r1)": {
+      "Rate": 0.0066,
+      "Source": "MSP430",
+      "OwnRate": 1.8473741741393153
+    },
+    "ppc-be/lwz r0,n(r1)": {
+      "Rate": 0.2664,
+      "Source": "ARM64",
+      "OwnRate": 1.8226104452634533
+    },
+    "ppc-be/stw r0,n(r1)": {
+      "Rate": 0.2606,
+      "Source": "STM8",
+      "OwnRate": 1.6046896311558665
+    },
+    "ppc-be/bctrl": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0.4011724077889666
+    },
+    "ppc-be/isync": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-be/bl (call)": {
+      "Rate": 9.8345,
+      "Source": "X86-64",
+      "OwnRate": 7.404354933882779
+    },
+    "ppc-vle/se_blr": {
+      "Rate": 10.5583,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_stwu r1,-n(r1) ; se_mflr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-vle/se_mflr r0 ; e_stw r0,n(r1)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-vle/e_lwz r0,n(r1) ; se_mtlr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-vle/e_add16i r1,r1,n ; se_blr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "ppc-vle/se_mflr r0": {
+      "Rate": 2.8482,
+      "Source": "TMS320C2x",
+      "OwnRate": 0
+    },
+    "ppc-vle/se_mtlr r0": {
+      "Rate": 1.5225,
+      "Source": "8051",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_stwu r1,-n(r1)": {
+      "Rate": 0.1826,
+      "Source": "SuperH",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_stw r0,n(r1)": {
+      "Rate": 0.1496,
+      "Source": "M32C",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_lwz r0,n(r1)": {
+      "Rate": 0.9281,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_bl (call)": {
+      "Rate": 16.3048,
+      "Source": "PPCel",
+      "OwnRate": 0
+    },
+    "ppc-vle/e_add16i r1,r1,n": {
+      "Rate": 0.0689,
+      "Source": "RX",
+      "OwnRate": 0
+    },
+    "ppc-le/blr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.4621625733168813
+    },
+    "ppc-le/mflr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.2159361741687937
+    },
+    "ppc-le/mtlr r0": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.5664373489291932
+    },
+    "ppc-le/stwu r1,-n(r1)": {
+      "Rate": 0.0045,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "tricore/ret (16-bit)": {
+      "Rate": 1.5225,
+      "Source": "8051",
+      "OwnRate": 0
+    },
+    "tricore/lea a10,[a10]n (stack frame)": {
+      "Rate": 0.0055,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "tricore/ret (32-bit)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "tricore/rfe": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "tricore/isync": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "tricore/dsync": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "tricore/svlcx": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "tricore/call disp24": {
+      "Rate": 10.7996,
+      "Source": "_words",
+      "OwnRate": 0
+    },
+    "tricore/fcall disp24 (TC1.6)": {
+      "Rate": 38.8423,
+      "Source": "_words",
+      "OwnRate": 0
+    },
+    "c166/rets": {
+      "Rate": 0.0959,
+      "Source": "Z80",
+      "OwnRate": 0
+    },
+    "c166/ret": {
+      "Rate": 0.1185,
+      "Source": "RL78",
+      "OwnRate": 0
+    },
+    "c166/reti": {
+      "Rate": 0.1149,
+      "Source": "M32R",
+      "OwnRate": 0
+    },
+    "c166/calls seg,addr": {
+      "Rate": 7.2779,
+      "Source": "PIC18",
+      "OwnRate": 0
+    },
+    "c166/calla cc_UC,addr": {
+      "Rate": 0.3949,
+      "Source": "ARMeb",
+      "OwnRate": 0
+    },
+    "c166/push rN": {
+      "Rate": 0.7586,
+      "Source": "RL78",
+      "OwnRate": 0
+    },
+    "c166/pop rN": {
+      "Rate": 5.6497,
+      "Source": "MIPSel",
+      "OwnRate": 0
+    },
+    "m16c/enter #n": {
+      "Rate": 0.7994,
+      "Source": "Xtensa",
+      "OwnRate": 1.1280702346024574
+    },
+    "m16c/rts": {
+      "Rate": 6.4064,
+      "Source": "FR30",
+      "OwnRate": 1.530952461246192
+    },
+    "m16c/exitd": {
+      "Rate": 0.0164,
+      "Source": "M32R",
+      "OwnRate": 3.084926764014883
+    },
+    "m16c/pushm regs": {
+      "Rate": 31.897,
+      "Source": "RL78",
+      "OwnRate": 2.267651389966164
+    },
+    "m16c/popm regs": {
+      "Rate": 34.8259,
+      "Source": "RX",
+      "OwnRate": 0.41439314740498434
+    },
+    "m16c/jsr.w rel16": {
+      "Rate": 27.0242,
+      "Source": "8051",
+      "OwnRate": 2.3021841522499127
+    },
+    "m16c/jsr.a abs20": {
+      "Rate": 2.9338,
+      "Source": "PPCel",
+      "OwnRate": 6.60726851695725
+    },
+    "m16c/fset I": {
+      "Rate": 0.1154,
+      "Source": "ARMel",
+      "OwnRate": 0
+    },
+    "m16c/fclr I": {
+      "Rate": 0.0463,
+      "Source": "ARM64",
+      "OwnRate": 0
+    },
+    "m32c/enter #n": {
+      "Rate": 31.897,
+      "Source": "RL78",
+      "OwnRate": 2.267651389966164
+    },
+    "m32c/rts": {
+      "Rate": 44.2626,
+      "Source": "68HC11",
+      "OwnRate": 0.5640351173012287
+    },
+    "m32c/jsr.a abs24": {
+      "Rate": 21.4558,
+      "Source": "68HC11",
+      "OwnRate": 0.18417473217999303
+    },
+    "m32c/jsr.w rel16": {
+      "Rate": 101.9773,
+      "Source": "PIC18",
+      "OwnRate": 0.610078800346227
+    },
+    "arm-le/bx lr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 3.262113805704523
+    },
+    "arm-le/push {..,lr}": {
+      "Rate": 0.0115,
+      "Source": "M32C",
+      "OwnRate": 1.956053343457833
+    },
+    "arm-le/pop {..,pc}": {
+      "Rate": 0.3437,
+      "Source": "RL78",
+      "OwnRate": 0.72798056822702
+    },
+    "arm-le/str lr,[sp,#-4]!": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0.0728963978928385
+    },
+    "arm-le/ldr pc,[sp],#4": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "arm-le/bl": {
+      "Rate": 14.5546,
+      "Source": "ARM64",
+      "OwnRate": 11.64519956338095
+    },
+    "arm-be/bx lr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "arm-be/push {..,lr}": {
+      "Rate": 0.0107,
+      "Source": "X86-64",
+      "OwnRate": 2.550083010514665
+    },
+    "arm-be/pop {..,pc}": {
+      "Rate": 0.1541,
+      "Source": "RL78",
+      "OwnRate": 2.315823416372898
+    },
+    "arm-be/bl": {
+      "Rate": 2.0605,
+      "Source": "M32C",
+      "OwnRate": 24.93637603545268
+    },
+    "thumb/bx lr": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.2133009470450333
+    },
+    "thumb/push {..,lr}": {
+      "Rate": 5.2605,
+      "Source": "M32C",
+      "OwnRate": 0.8146449215873796
+    },
+    "thumb/pop {..,pc}": {
+      "Rate": 16.4878,
+      "Source": "RL78",
+      "OwnRate": 1.0486386756603503
+    },
+    "thumb/push.w {..,lr}": {
+      "Rate": 0.2337,
+      "Source": "PPCel",
+      "OwnRate": 1.8459507265756578
+    },
+    "thumb/pop.w {..,pc}": {
+      "Rate": 0.9423,
+      "Source": "RL78",
+      "OwnRate": 2.4959333767783543
+    },
+    "thumb/bl": {
+      "Rate": 11.3258,
+      "Source": "RL78",
+      "OwnRate": 2.7819257428675406
+    },
+    "aarch64/ret": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.9248207054139046
+    },
+    "aarch64/stp x29,x30,[sp,#-n]!": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.5521820773285673
+    },
+    "aarch64/mov x29,sp": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.523223456482885
+    },
+    "aarch64/bl": {
+      "Rate": 20.8716,
+      "Source": "TMS320C2x",
+      "OwnRate": 9.892264880885048
+    },
+    "m68k/rts": {
+      "Rate": 0.0023,
+      "Source": "SuperH",
+      "OwnRate": 3.7270420616145525
+    },
+    "m68k/link a6,#n": {
+      "Rate": 1.5634,
+      "Source": "STM8",
+      "OwnRate": 2.985478792170242
+    },
+    "m68k/unlk a6": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.9470273633842408
+    },
+    "m68k/movem.l regs,-(sp)": {
+      "Rate": 0.026,
+      "Source": "ARMhf",
+      "OwnRate": 1.505098783909193
+    },
+    "m68k/movem.l (sp)\u002B,regs": {
+      "Rate": 0.023,
+      "Source": "RX",
+      "OwnRate": 0.14831265388886206
+    },
+    "m68k/jsr abs.l": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "m68k/bsr.w": {
+      "Rate": 1.0364,
+      "Source": "_words",
+      "OwnRate": 0
+    },
+    "m68k/rte": {
+      "Rate": 0.0115,
+      "Source": "M32C",
+      "OwnRate": 0
+    },
+    "hc12/rts": {
+      "Rate": 19.797,
+      "Source": "V850",
+      "OwnRate": 0
+    },
+    "hc12/rtc": {
+      "Rate": 42.5938,
+      "Source": "68HC11",
+      "OwnRate": 0
+    },
+    "hc12/jsr ext": {
+      "Rate": 25.6444,
+      "Source": "RL78",
+      "OwnRate": 0
+    },
+    "hc12/call ext,page": {
+      "Rate": 19.5608,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "hc12/leas n,sp": {
+      "Rate": 13.6794,
+      "Source": "STM8",
+      "OwnRate": 0
+    },
+    "hc12/ldx #imm16": {
+      "Rate": 10.003,
+      "Source": "68HC08",
+      "OwnRate": 0
+    },
+    "hc12/leas -n,sp": {
+      "Rate": 2.7359,
+      "Source": "STM8",
+      "OwnRate": 0
+    },
+    "hc12/ldd n,sp": {
+      "Rate": 2.3766,
+      "Source": "RL78",
+      "OwnRate": 0
+    },
+    "hc12/std n,sp": {
+      "Rate": 0.7715,
+      "Source": "MIPSel",
+      "OwnRate": 0
+    },
+    "hc12/movb #imm,ext": {
+      "Rate": 0.2145,
+      "Source": "SuperH",
+      "OwnRate": 0
+    },
+    "hc12/movw #imm,ext": {
+      "Rate": 1.0867,
+      "Source": "MIPSel",
+      "OwnRate": 0
+    },
+    "hc12/gldab ext (S12X)": {
+      "Rate": 0.073,
+      "Source": "MSP430",
+      "OwnRate": 0
+    },
+    "hc12/lbra rel16": {
+      "Rate": 0.7168,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "hc12/lbne / lbeq rel16": {
+      "Rate": 0.3289,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "hc12/gldaa ext (S12X)": {
+      "Rate": 0.0228,
+      "Source": "Xtensa",
+      "OwnRate": 0
+    },
+    "hc12/gldd ext (S12X)": {
+      "Rate": 0.4005,
+      "Source": "TMS320C2x",
+      "OwnRate": 0
+    },
+    "hc11/rts": {
+      "Rate": 14.7513,
+      "Source": "PPCel",
+      "OwnRate": 0.8741269594909203
+    },
+    "hc11/jsr ext": {
+      "Rate": 33.6098,
+      "Source": "RL78",
+      "OwnRate": 7.628744373738941
+    },
+    "hc11/pshx": {
+      "Rate": 10.262,
+      "Source": "MSP430",
+      "OwnRate": 5.403693931398417
+    },
+    "hc11/pulx": {
+      "Rate": 19.0314,
+      "Source": "RX",
+      "OwnRate": 10.251125252211702
+    },
+    "hc11/ldx #imm16": {
+      "Rate": 10.003,
+      "Source": "68HC08",
+      "OwnRate": 4.291168710228154
+    },
+    "hc11/ldy #imm16": {
+      "Rate": 0.0464,
+      "Source": "MSP430",
+      "OwnRate": 2.781313052925656
+    },
+    "hc08/rts": {
+      "Rate": 69.5124,
+      "Source": "AVR",
+      "OwnRate": 10.764068804417073
+    },
+    "hc08/jsr ext": {
+      "Rate": 21.4558,
+      "Source": "68HC11",
+      "OwnRate": 10.22042896581015
+    },
+    "hc08/pshh": {
+      "Rate": 49.7417,
+      "Source": "X86",
+      "OwnRate": 4.240390741133999
+    },
+    "hc08/pulh": {
+      "Rate": 9.1012,
+      "Source": "MSP430",
+      "OwnRate": 10.111700998088766
+    },
+    "hc08/ais #n": {
+      "Rate": 7.9415,
+      "Source": "M32R",
+      "OwnRate": 2.7181991930346148
+    },
+    "hc08/ldhx #imm16": {
+      "Rate": 12.7671,
+      "Source": "X86",
+      "OwnRate": 3.4792949670843067
+    },
+    "i8051/ret": {
+      "Rate": 21.448,
+      "Source": "Xtensa",
+      "OwnRate": 6.724321645397101
+    },
+    "i8051/lcall addr16": {
+      "Rate": 19.3897,
+      "Source": "MSP430",
+      "OwnRate": 31.845372320654192
+    },
+    "i8051/mov dptr,#imm16": {
+      "Rate": 14.4611,
+      "Source": "STM8",
+      "OwnRate": 16.87424111014744
+    },
+    "i8051/push acc": {
+      "Rate": 0.0736,
+      "Source": "H8S",
+      "OwnRate": 3.1718498327344813
+    },
+    "i8051/pop acc": {
+      "Rate": 0.0274,
+      "Source": "SuperH",
+      "OwnRate": 0.12687399330937926
+    },
+    "i8051/push psw": {
+      "Rate": 0.0457,
+      "Source": "Xtensa",
+      "OwnRate": 0
+    },
+    "i8051/pop psw": {
+      "Rate": 0.1599,
+      "Source": "Xtensa",
+      "OwnRate": 0
+    },
+    "mcs96/ret": {
+      "Rate": 54.1141,
+      "Source": "M32R",
+      "OwnRate": 0
+    },
+    "mcs96/lcall rel16": {
+      "Rate": 29.4539,
+      "Source": "RX",
+      "OwnRate": 0
+    },
+    "mcs96/push": {
+      "Rate": 19.5093,
+      "Source": "M32R",
+      "OwnRate": 0
+    },
+    "mcs96/pop": {
+      "Rate": 19.0025,
+      "Source": "TMS320C2x",
+      "OwnRate": 0
+    },
+    "mcs96/pushf": {
+      "Rate": 21.7803,
+      "Source": "RL78",
+      "OwnRate": 0
+    },
+    "mcs96/popf": {
+      "Rate": 6.4064,
+      "Source": "FR30",
+      "OwnRate": 0
+    },
+    "h8/rts": {
+      "Rate": 0.0182,
+      "Source": "ARMel",
+      "OwnRate": 1.345774740438954
+    },
+    "h8/rte": {
+      "Rate": 0.0027,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "h8/jsr @abs24": {
+      "Rate": 3.5472,
+      "Source": "Z80",
+      "OwnRate": 6.325141280063083
+    },
+    "h8/push.w rN": {
+      "Rate": 0.0811,
+      "Source": "ARM64",
+      "OwnRate": 5.016069487090646
+    },
+    "h8/pop.w rN": {
+      "Rate": 2.6135,
+      "Source": "_words",
+      "OwnRate": 3.303265271986523
+    },
+    "rx/rts": {
+      "Rate": 39.3396,
+      "Source": "MIPSeb",
+      "OwnRate": 15.496020625490416
+    },
+    "rx/rtsd #n": {
+      "Rate": 27.6973,
+      "Source": "_words",
+      "OwnRate": 0.7116690953928931
+    },
+    "rx/pushm rA-rB": {
+      "Rate": 69.0981,
+      "Source": "_words",
+      "OwnRate": 1.9972648806187647
+    },
+    "rx/popm rA-rB": {
+      "Rate": 115.6143,
+      "Source": "H8-300",
+      "OwnRate": 0.32139894630646787
+    },
+    "rx/bsr.w rel16": {
+      "Rate": 14.7513,
+      "Source": "PPCel",
+      "OwnRate": 1.7217800694989351
+    },
+    "rx/rte": {
+      "Rate": 0.0693,
+      "Source": "PPCeb",
+      "OwnRate": 0
+    },
+    "rx/bCC.b \u002B5 ; bra.w (long conditional jump)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 6.795292007622463
+    },
+    "rx/pushm r7-r14": {
+      "Rate": 0.0454,
+      "Source": "X86",
+      "OwnRate": 0
+    },
+    "rl78/ret": {
+      "Rate": 4.9106,
+      "Source": "RISC-V",
+      "OwnRate": 3.0284986688274107
+    },
+    "rl78/reti": {
+      "Rate": 0.1141,
+      "Source": "SuperH",
+      "OwnRate": 0
+    },
+    "rl78/call !addr16": {
+      "Rate": 19.1742,
+      "Source": "Z80",
+      "OwnRate": 1.0490103021183008
+    },
+    "rl78/movw ax,sp (stack frame)": {
+      "Rate": 0.0459,
+      "Source": "RX",
+      "OwnRate": 5.873272369487209
+    },
+    "rl78/sknz (skip if not zero)": {
+      "Rate": 0.5618,
+      "Source": "ARM64",
+      "OwnRate": 9.055862947100358
+    },
+    "rl78/skz (skip if zero)": {
+      "Rate": 0.0909,
+      "Source": "PPCel",
+      "OwnRate": 5.191712003704132
+    },
+    "rl78/movw saddr,ax": {
+      "Rate": 0.9761,
+      "Source": "MIPSeb",
+      "OwnRate": 27.73061696955666
+    },
+    "rl78/movw ax,saddr": {
+      "Rate": 0.7805,
+      "Source": "RX",
+      "OwnRate": 23.297511286028474
+    },
+    "k78k0/ret": {
+      "Rate": 19.9533,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "k78k0/reti": {
+      "Rate": 42.7146,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "k78k0/call !addr16": {
+      "Rate": 16.8662,
+      "Source": "AVR",
+      "OwnRate": 0
+    },
+    "m32r/jmp lr (return)": {
+      "Rate": 0.159,
+      "Source": "H8-300",
+      "OwnRate": 4.019997436226125
+    },
+    "m32r/push rN (st rN,@-sp)": {
+      "Rate": 1.3414,
+      "Source": "PPCel",
+      "OwnRate": 7.843097038841174
+    },
+    "m32r/pop rN (ld rN,@sp\u002B)": {
+      "Rate": 2.4878,
+      "Source": "V850",
+      "OwnRate": 9.237790026919626
+    },
+    "m32r/bl disp24": {
+      "Rate": 8.4835,
+      "Source": "M32C",
+      "OwnRate": 10.123830278169466
+    },
+    "m32r/nop": {
+      "Rate": 2.1104,
+      "Source": "H8S",
+      "OwnRate": 1.3290603768747598
+    },
+    "fr/ret": {
+      "Rate": 0.0289,
+      "Source": "RISC-V",
+      "OwnRate": 0.6081096011490443
+    },
+    "fr/ret:d": {
+      "Rate": 0.023,
+      "Source": "RX",
+      "OwnRate": 2.559717158325047
+    },
+    "fr/enter #n": {
+      "Rate": 19.2086,
+      "Source": "X86",
+      "OwnRate": 1.0323721135786101
+    },
+    "fr/leave": {
+      "Rate": 0.1138,
+      "Source": "AVR",
+      "OwnRate": 0.14142083747652193
+    },
+    "fr/st rp,@-r15": {
+      "Rate": 0.0459,
+      "Source": "RX",
+      "OwnRate": 1.2020771185504364
+    },
+    "fr/ld @r15\u002B,rp": {
+      "Rate": 0.2175,
+      "Source": "68HC08",
+      "OwnRate": 2.0647442271572203
+    },
+    "avr/ret": {
+      "Rate": 0.0347,
+      "Source": "ARMhf",
+      "OwnRate": 1.54081375034083
+    },
+    "avr/reti": {
+      "Rate": 0.0137,
+      "Source": "SuperH",
+      "OwnRate": 0
+    },
+    "avr/call k": {
+      "Rate": 1.5634,
+      "Source": "STM8",
+      "OwnRate": 5.077446653807701
+    },
+    "avr/push rN": {
+      "Rate": 1.0061,
+      "Source": "H8S",
+      "OwnRate": 7.621340496652293
+    },
+    "avr/pop rN": {
+      "Rate": 1.3988,
+      "Source": "H8S",
+      "OwnRate": 7.80747907051897
+    },
+    "msp430/ret": {
+      "Rate": 0.0446,
+      "Source": "ARMeb",
+      "OwnRate": 4.48424543946932
+    },
+    "msp430/reti": {
+      "Rate": 0.6686,
+      "Source": "MIPSeb",
+      "OwnRate": 0
+    },
+    "msp430/call #abs": {
+      "Rate": 0.0707,
+      "Source": "FR30",
+      "OwnRate": 6.553897180762853
+    },
+    "msp430/push rN": {
+      "Rate": 4.06,
+      "Source": "8051",
+      "OwnRate": 2.958540630182421
+    },
+    "msp430/pop rN": {
+      "Rate": 2.1014,
+      "Source": "Xtensa",
+      "OwnRate": 6.109452736318408
+    },
+    "msp430/reta (MSP430X)": {
+      "Rate": 1.1936,
+      "Source": "ARMeb",
+      "OwnRate": 1.1741293532338308
+    },
+    "msp430/calla #abs20 (MSP430X)": {
+      "Rate": 0.4349,
+      "Source": "68HC08",
+      "OwnRate": 4.059701492537314
+    },
+    "mips-be/jr ra": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 2.2544698588135743
+    },
+    "mips-be/addiu sp,sp,-n": {
+      "Rate": 0.0711,
+      "Source": "RL78",
+      "OwnRate": 0.9761346363783566
+    },
+    "mips-be/sw ra,n(sp)": {
+      "Rate": 0.0087,
+      "Source": "ARMhf",
+      "OwnRate": 0.930670831396351
+    },
+    "mips-be/lw ra,n(sp)": {
+      "Rate": 0.0061,
+      "Source": "ARMel",
+      "OwnRate": 1.7008811746209174
+    },
+    "mips-be/jal": {
+      "Rate": 39.2106,
+      "Source": "MSP430",
+      "OwnRate": 0
+    },
+    "mips-le/jr ra": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 3.1047409040793825
+    },
+    "mips-le/addiu sp,sp,-n": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.260712973171628
+    },
+    "mips-le/sw ra,n(sp)": {
+      "Rate": 0.0023,
+      "Source": "SuperH",
+      "OwnRate": 1.1995589856670341
+    },
+    "mips-le/lw ra,n(sp)": {
+      "Rate": 0.0068,
+      "Source": "SuperH",
+      "OwnRate": 2.1403895626607863
+    },
+    "riscv/ret": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 3.495176304654443
+    },
+    "riscv/c.ret": {
+      "Rate": 0.1511,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "riscv/addi sp,sp,-n": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.6464880112834979
+    },
+    "x86/ret": {
+      "Rate": 9.0061,
+      "Source": "H8S",
+      "OwnRate": 6.633235140540488
+    },
+    "x86/push ebp ; mov ebp,esp": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0.40354282223820453
+    },
+    "x86/push ebp ; mov ebp,esp (MSVC)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "x86/sub esp,imm8": {
+      "Rate": 0.0267,
+      "Source": "MIPSeb",
+      "OwnRate": 6.653412281652398
+    },
+    "x86/mov edi,edi ; push ebp": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0
+    },
+    "x86/mov eax,[esp\u002Bn]": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 4.035428222382046
+    },
+    "x86/add esp,imm8": {
+      "Rate": 0.0424,
+      "Source": "FR30",
+      "OwnRate": 8.348292135052857
+    },
+    "x86/sub rsp,imm8 (x64)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.2892431273801843
+    },
+    "x86/add rsp,imm8 (x64)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 1.0601627369779203
+    },
+    "x86/mov [rsp\u002Bn],rbx (x64)": {
+      "Rate": 0,
+      "Source": null,
+      "OwnRate": 0.015982352818762615
+    },
+    "z80/ret": {
+      "Rate": 7.1713,
+      "Source": "M32C",
+      "OwnRate": 3.9307180975564084
+    },
+    "z80/call nn": {
+      "Rate": 21.4558,
+      "Source": "68HC11",
+      "OwnRate": 7.382080329557158
+    },
+    "z80/push ix": {
+      "Rate": 0.1269,
+      "Source": "8051",
+      "OwnRate": 2.4926505008894297
+    },
+    "z80/pop ix": {
+      "Rate": 0.0353,
+      "Source": "X86",
+      "OwnRate": 2.396779327778298
+    },
+    "m6502/rts": {
+      "Rate": 20.1705,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "m6502/jsr abs": {
+      "Rate": 40.808,
+      "Source": "M68k",
+      "OwnRate": 0
+    },
+    "m6502/lda #imm": {
+      "Rate": 13.7423,
+      "Source": "H8S",
+      "OwnRate": 0
+    },
+    "m6502/sta abs": {
+      "Rate": 25.2838,
+      "Source": "AVR",
+      "OwnRate": 0
+    }
+  }
+}

@@ -1,0 +1,2445 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+main.py — จุดเริ่มต้นของ AI Again v2 (Entry + CLI + Command Router)
+==================================================================
+วิธีรันใน Termux:
+    cd ~/sirisakboy/ai_again
+    python main.py
+
+โหมดใช้งานอื่น (มีประโยชน์ตอนเทส/ใช้จากสคริปต์):
+    python main.py --once "วิธีเปลี่ยนน้ำมันเครื่อง"      ถามครั้งเดียวแล้วจบ
+    python main.py --teach "หัวข้อ=คำตอบ"                สอนแล้วจบ
+    python main.py --status                              ดูสถิติแล้วจบ
+    python main.py --selftest                            ทดสอบตัวเองทั้งระบบ
+    python main.py --memory ~/ai_data                    ใช้โฟลเดอร์ข้อมูลอื่น
+
+หลักการของ CLI นี้:
+- พิมพ์อะไรที่ไม่ขึ้นต้นด้วย / → เข้า "สมอง" (brain.think) คิด 4 ขั้นแล้วตอบ
+- พิมพ์ /คำสั่ง → เข้า command router (commands ทั้งหมดอยู่ใน handle_command)
+- ออกจากโปรแกรม → บันทึกทุกไฟล์อัตโนมัติ + ปลด lock
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+import textwrap
+
+# ให้ import ได้ทั้งรันตรง ๆ (python main.py) และ import เป็นโมดูล
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import brain as brain_mod
+import commands
+import config as C
+import finance_news
+import ingester
+import isan
+import learner
+import maintenance
+import osiris
+import storage
+
+# ---------------------------------------------------------------
+# สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
+# ---------------------------------------------------------------
+class Paint:
+    enabled = sys.stdout.isatty() and os.environ.get("NO_COLOR") is None
+
+    @classmethod
+    def _wrap(cls, code: str, text: str) -> str:
+        return f"\033[{code}m{text}\033[0m" if cls.enabled else text
+
+    @classmethod
+    def cyan(cls, t):  return cls._wrap("36", t)
+    @classmethod
+    def green(cls, t): return cls._wrap("32", t)
+    @classmethod
+    def yellow(cls, t): return cls._wrap("33", t)
+    @classmethod
+    def red(cls, t):   return cls._wrap("31", t)
+    @classmethod
+    def gray(cls, t):  return cls._wrap("90", t)
+    @classmethod
+    def bold(cls, t):  return cls._wrap("1", t)
+
+
+def say(text: str = "") -> None:
+    print(text)
+    sys.stdout.flush()
+
+
+def ai_say(text: str) -> None:
+    """พิมพ์ข้อความของ AI พร้อมชื่อนำหน้า (ตัดบรรทัดให้อ่านง่ายบนมือถือ)"""
+    lines = str(text).split("\n")
+    prefix = Paint.cyan("AI Again ▸ ")
+    say(prefix + lines[0])
+    for line in lines[1:]:
+        say("           " + line)
+
+
+def banner(db: dict) -> None:
+    """หน้าจอต้อนรับ + สถิติ (ตามสเปก: ต้องมีบรรทัด === AI AGAIN v2 ... ===)"""
+    stats = learner.stats(db)
+    width = 56
+    say("")
+    say(Paint.bold(C.APP_TITLE))
+    say(Paint.gray("─" * width))
+    say(f"  👤 เจ้าของ : {stats['owner']} — {stats['studio']}")
+    say(f"  🧠 ความรู้ : {Paint.green(str(stats['knowledge']))} เรื่อง"
+        f"   🛠️ สกิล: {Paint.green(str(stats['skills']))} อย่าง"
+        f"   💬 ความจำแชท: {stats['memory']}/{C.MAX_CHAT_MEMORY}")
+    say(f"  📅 วันนี้   : {C.thai_datetime(C.now())}")
+    say(f"  📈 วันนี้เรียนไปแล้ว {stats['learned_today']} เรื่อง"
+        f" | คำถามที่ยังตอบไม่ได้ {stats['unknown_today']} ข้อ")
+    if stats["knowledge"] == 0:
+        say(Paint.yellow("  💡 เริ่มต้น: พิมพ์ /สอน [หัวข้อ] = [ความรู้] เพื่อสอนผมเรื่องแรกครับ"))
+    else:
+        say(Paint.gray("  💡 พิมพ์ /help ดูคำสั่งทั้งหมด | /status ดูสถิติละเอียด"))
+    say(Paint.gray("─" * width))
+    say("")
+
+
+# ===============================================================
+# ตัวจัดการสถานะ (db + brain + session context จาก cache/live OSIRIS)
+# ===============================================================
+_LOAD_OSIRIS_CONTEXT = object()
+
+
+class App:
+    def __init__(self, db: dict, osiris_context=_LOAD_OSIRIS_CONTEXT):
+        self.db = db
+        if osiris_context is _LOAD_OSIRIS_CONTEXT:
+            try:
+                # Load cached/fresh briefs and the selected public map layers once at startup.
+                osiris_context = osiris.fetch_session_snapshot()
+            except Exception:  # noqa: BLE001 — optional live data must not prevent startup
+                osiris_context = osiris.empty_session_context("unavailable")
+        self.osiris_context = osiris_context
+        self.brain = brain_mod.Brain(db, session_context=osiris_context)
+
+    # ---------- บันทึก ----------
+    def save_all(self) -> None:
+        storage.save_all(self.db)
+
+    # ---------- บันทึกบทสนทนาลงความจำ ----------
+    def remember_turn(self, user_text: str, ai_text: str) -> None:
+        learner.save_message(self.db, "owner", user_text)
+        learner.save_message(self.db, "ai", ai_text)
+        storage.save_memory(self.db["memory"])
+
+    # ===========================================================
+    # ตัว router หลัก: รับข้อความ 1 บรรทัด → คืนข้อความตอบ
+    # ===========================================================
+    def handle(self, raw: str) -> tuple[str, bool]:
+        """
+        คืน (ข้อความตอบ, ควรออกจากโปรแกรมไหม)
+        """
+        text = str(raw or "").strip()
+        if not text:
+            return "", False
+
+        # ---------- 1) คำสั่งขึ้นต้นด้วย / ----------
+        if text.startswith("/"):
+            return self.handle_command(text)
+
+        # ---------- 2) งานที่ค้างรอคำตอบ (ยืนยัน/แก้/สอน) ----------
+        pending_reply = self._handle_pending_flow(text)
+        if pending_reply is not None:
+            return pending_reply, False
+
+        # ---------- 3) เลือกตัวเลือกที่ AI ถามไว้ (1-3) ----------
+        choice = brain_mod.parse_choice(text)
+        if choice is not None:
+            picked = self.brain.pick_choice(choice)
+            if picked:
+                reply = picked["answer"] + (
+                    f"\n\n   (จากที่พี่สอนผมเมื่อ {C.thai_date(picked.get('time'))} "
+                    f"— {C.age_text(picked.get('time'))})"
+                )
+                self.remember_turn(text, reply)
+                return reply, False
+
+        # ---------- 4) "จำไว้ว่า ..." แบบไม่ต้องมี / ----------
+        chat_saved = self._maybe_learn_from_chat(text)
+        if chat_saved is not None:
+            self.remember_turn(text, chat_saved)
+            return chat_saved, False
+
+        # ---------- 5) เข้าสมอง (ULTRATHINK) ----------
+        thought = self.brain.think(text)
+        reply = thought["reply"]
+
+        # OSIRIS material is a temporary session context, never chat/learner memory.
+        if thought.get("session_context"):
+            return reply, False
+
+        # ถ้า AI ถามให้สอน → ตั้ง pending ไว้รอคำตอบของพี่บอย
+        if thought["needs_teaching"]:
+            # จดเป็น "คำถามรอสอน" แต่ไม่ดักข้อความถัดไปของพี่บอย
+            # (พี่อาจเปลี่ยนเรื่องคุย ถ้าไปดักจะตอบผิดวัตถุประสงค์)
+            self.db["memory"]["pending"] = {
+                "kind": "teach",
+                "question": text,
+                "topic": "",
+                "new_answer": "",
+                "awaiting_answer": False,
+                "source": "chat",
+                "created": C.stamp(),
+            }
+            storage.save_memory(self.db["memory"])
+
+        self.remember_turn(text, reply)
+        return reply, False
+
+    # ===========================================================
+    # คำสั่งทั้งหมด (/...)
+    # ===========================================================
+    def handle_command(self, text: str) -> tuple[str, bool]:
+        body = text[1:].strip()
+        if not body:
+            return "พิมพ์ /help เพื่อดูคำสั่งทั้งหมดครับพี่", False
+
+        # แยกชื่อคำสั่งกับ argument (รองรับทั้งไทย/อังกฤษ)
+        name, _, arg = body.partition(" ")
+        name = name.strip().lower()
+        arg = arg.strip()
+
+        # เผื่อพิมพ์ติดกัน เช่น /สอนวิธี... → ใช้ชื่อคำสั่งเต็มแทน
+        if not arg and name not in COMMANDS:
+            for candidate in sorted(COMMANDS, key=len, reverse=True):
+                if name.startswith(candidate) and len(name) > len(candidate):
+                    arg = body[len(candidate):].strip()
+                    name = candidate
+                    break
+
+        handler = COMMANDS.get(name)
+        if handler is None:
+            guess = _closest_command(name)
+            hint = f" หรือหมายถึง /{guess}?" if guess else ""
+            return f"ไม่รู้จักคำสั่ง /{name} ครับพี่{hint} พิมพ์ /help ดูรายการทั้งหมดครับ", False
+        return handler(self, arg)
+
+    # ---------------- คำสั่ง: /help ----------------
+    def cmd_help(self, arg: str = "") -> tuple[str, bool]:
+        # จัดเป็นบล็อกคำสั่ง + คำอธิบาย (ไม่พยายามจัดคอลัมน์ เพราะฟอนต์ไทยกว้างไม่เท่ากัน)
+        groups = [
+            ("🧠 การเรียนรู้", [
+                ("/สอน [หัวข้อ] = [ความรู้]", "สอนความรู้ใหม่ (หัวข้อซ้ำ = อัปเดตของเดิม)"),
+                ("/สอน สกิล [ชื่อ] : [ขั้นตอน]", "สอนสกิลเป็นขั้น ๆ เช่น 1. 2. 3."),
+                ("/จำไว้ว่า [ข้อความ]", "จำเร็ว ๆ (ถ้ามี = จะแยกหัวข้อ/คำตอบ)"),
+                ("/อีสาน สอน [วลี] = [ความหมายไทย]", "เรียนจากคำที่เจ้าของยืนยัน; ไม่เดาคำแปล"),
+                ("/อีสาน แปล [วลี]", "ค้นคำตรงตัวจาก memory/isan.json"),
+                ("/อีสาน รายการ", "ดูคำที่สอนแล้ว"),
+                ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
+                ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
+                ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
+                ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
+                ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
+                ("/โค้ด ตรวจ [โฟลเดอร์]", "หาปัญหาที่เจอบ่อย (TODO/คีย์หลุด/log ค้าง)"),
+                ("/อีซียู [ไฟล์]", "ดูไฟล์ ECU: รุ่น/ECU-ID/ขนาด"),
+                ("/อีซียู หา [ไฟล์]", "หาแผนที่น้ำมัน/ไฟจุด ใน firmware"),
+                ("/อีซียู เทียบ [เก่า] [ใหม่]", "เปลี่ยนอะไรไปบ้าง ทีละไบต์"),
+                ("/อีซียู ตรวจ [เดิม] [จูน]", "ตรวจก่อนแฟลช (กัน ECU ตาย)"),
+                ("/อีซียู xdf [ไฟล์.xdf]", "อ่านตารางจาก .xdf — บอก offset/ขนาด/ตัวคูณจริง"),
+                ("/อีซียู cpu [ไฟล์]", "ตรวจว่า firmware ใช้ CPU อะไร (34 ตระกูล)"),
+                ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
+                ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
+            ]),
+            ("📰 ข่าวเศรษฐกิจ/การเงิน", [
+                ("/ข่าว [คำค้น]", "ดึงข่าว RSS ไทย + โลก; คัดคริปโตออก; กรองคำค้นในเครื่อง"),
+                ("/news [คำค้น]", "คำสั่งภาษาอังกฤษแทน /ข่าว; ไม่บันทึกข่าวลงคลังความจำ"),
+            ]),
+            ("🌐 สถานการณ์โลก/ไทย (OSIRIS)", [
+                ("/osiris [global|thailand|layers]", "ดู brief และชั้นข้อมูลที่เลือก; brief cache แยกอายุไม่เกิน 48 ชม.; ไม่บันทึกลงความจำ"),
+                ("/world", "alias สำหรับดู snapshot OSIRIS ทั้งโลก ไทย และ map layers"),
+            ]),
+            ("🔎 การค้นความจำ", [
+                ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
+                ("/จำอะไรได้บ้าง", "ดูรายการหัวข้อทั้งหมด"),
+                ("/โปรไฟล์", "ดูสิ่งที่ผมจำเกี่ยวกับพี่บอย"),
+                ("/รอสอน", "ดูคำถามที่ผมยังตอบไม่ได้ (รอสอน)"),
+            ]),
+            ("✏️ แก้ไข/ลบ", [
+                ("/แก้ [หัวข้อ] = [คำตอบใหม่]", "ขอแก้ความรู้ (ต้องยืนยันก่อนทับ)"),
+                ("/ลืม [หัวข้อ]", "ลบความรู้นั้นออกจากสมอง"),
+                ("/ลืม อีสาน [รหัส/วลี]", "ลบคำจากคลังอีสานแบบตรงตัวเท่านั้น"),
+                ("/ยืนยัน", "ยืนยันงานที่ค้าง (เช่น คำตอบที่เพิ่งสอน)"),
+                ("/ยกเลิก", "ยกเลิกงานที่ค้าง ไม่บันทึกอะไร"),
+            ]),
+            ("📊 สรุป/สำรอง", [
+                ("/สรุปวันนี้", "สรุปสิ่งที่เรียนรู้วันนี้ (หรือ /สรุปสิ่งที่เรียนรู้วันนี้)"),
+                ("/status", "สถิติทั้งหมด + ที่อยู่ไฟล์ข้อมูล"),
+                ("/export", "สำรองความรู้ออกเป็น knowledge_backup.txt"),
+            ]),
+            ("🛡️ อื่น ๆ", [
+                ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
+                ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ AI Again สร้างเอง"),
+                ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist; rm ทั่วไปยังถูกบล็อก"),
+                ("/นโยบาย", "ดูนโยบาย Safe Shell"),
+                ("/ช่องทาง", "ดูช่องทางการเรียนรู้ที่พร้อม/รอต่อ API"),
+                ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
+                ("/วาดรูป [คำอธิบาย]", "เตรียม prompt วาดรูป (รอต่อ API)"),
+                ("/แต่งเพลง [เรื่อง]", "ร่างโครงเพลง/ชื่อเพลง (รอต่อ API)"),
+                ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
+                ("/ออก", "บันทึกแล้วออกจากโปรแกรม"),
+            ]),
+        ]
+        lines = ["=== คำสั่งทั้งหมดของ AI Again v2 ==="]
+        for title, rows in groups:
+            lines.append("")
+            lines.append(title)
+            for command, desc in rows:
+                lines.append(f"   {command}")
+                lines.append(f"      → {desc}")
+        lines.append("")
+        lines.append("💡 พิมพ์ข้อความธรรมดาได้เลยครับ ผมจะค้นความจำก่อนตอบ — ถ้าไม่รู้ผมจะถามพี่")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /สอน ----------------
+    def cmd_teach(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "สอนผมแบบนี้ครับพี่:\n"
+                "   /สอน วิธีเปลี่ยนน้ำมันเครื่อง = 1.ถ่ายน้ำมันเก่า 2.เปลี่ยนกรอง 3.เติมใหม่\n"
+                "   /สอน สกิล ตั้งศูนย์ล้อ : 1.ยกขาตั้ง 2.วัดแนวล้อ 3.ปรับสกรู",
+                False,
+            )
+
+        # --- สกิล: /สอน สกิล [ชื่อ] : [ขั้นตอน] ---
+        if arg.lower().startswith("สกิล") or arg.lower().startswith("skill"):
+            rest = arg.split(" ", 1)[1].strip() if " " in arg else ""
+            name, steps = _split_skill(rest)
+            if not name or not steps:
+                return (
+                    "รูปแบบสกิลต้องเป็น: /สอน สกิล [ชื่อสกิล] : [ขั้นตอน]\n"
+                    "   ตัวอย่าง: /สอน สกิล เปลี่ยนยาง : 1.ยกขาตั้ง 2.ถอดล้อ 3.ใส่ยางใหม่",
+                    False,
+                )
+            result = learner.teach_skill(self.db, name, steps)
+            if not result["ok"]:
+                return f"บันทึกสกิลไม่สำเร็จครับ: {result.get('error')}", False
+            skill = result["item"]
+            verb = "จำสกิลใหม่" if result["status"] == "created" else "อัปเดตสกิล"
+            self._autosave_quiet()
+            return (
+                f"รับทราบครับพี่ จำแล้ว! {verb} “{skill['skill_name']}” "
+                f"({len(skill['steps'])} ขั้นตอน) ผมจะใช้ตอบครั้งหน้าครับ\n"
+                + "\n".join(f"   {i}. {s}" for i, s in enumerate(skill["steps"], 1)),
+                False,
+            )
+
+        # --- ความรู้: /สอน [หัวข้อ] = [ความรู้] ---
+        topic, answer = _split_teach(arg)
+        if not topic:
+            return (
+                "ต้องมีหัวข้อครับพี่ ลองพิมพ์: /สอน [หัวข้อ] = [ความรู้]\n"
+                "   ถ้าอยากให้ผมตอบคำถามที่ผมยังไม่รู้ ให้ใช้ /สอน ตามด้วยคำถามเดิมครับ",
+                False,
+            )
+        if not answer:
+            # ยังไม่มีคำตอบ → เก็บ pending ไว้รอคำตอบ
+            self.db["memory"]["pending"] = {
+                "kind": "teach",
+                "topic": topic,
+                "question": topic,
+                "new_answer": "",
+                "awaiting_answer": True,
+                "source": "manual",
+                "created": C.stamp(),
+            }
+            storage.save_memory(self.db["memory"])
+            return (
+                f"ได้ครับพี่ หัวข้อ “{topic}” ผมยังไม่มีคำตอบ\n"
+                f"   พิมพ์ความรู้ต่อมาได้เลยครับ (หรือ /สอน {topic} = [คำตอบ])",
+                False,
+            )
+
+        result = learner.teach(
+            self.db, topic=topic, answer=answer, source="manual", confidence=100
+        )
+        if not result["ok"]:
+            return f"บันทึกไม่สำเร็จครับ: {result.get('error')}", False
+
+        learner.resolve_unknown(self.db, topic)
+        item = result["item"]
+        self._autosave_quiet()
+
+        if result["status"] == "updated":
+            return (
+                f"รับทราบครับพี่ จำแล้ว! อัปเดตหัวข้อ “{item['topic']}” ให้ใหม่แล้ว "
+                f"(ความมั่นใจ {item['confidence']}%) ผมจะใช้ตอบครั้งหน้าครับ",
+                False,
+            )
+        stats = learner.stats(self.db)
+        return (
+            f"รับทราบครับพี่ จำแล้ว! หัวข้อ “{item['topic']}” "
+            f"ผมจะใช้ตอบครั้งหน้าครับ 🧠\n"
+            f"   (ความมั่นใจ {item['confidence']}% | ความรู้ทั้งหมด {stats['knowledge']} เรื่อง)",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /อีสาน ----------------
+    def cmd_isan(self, arg: str = "") -> tuple[str, bool]:
+        """สอน/ค้นคำอีสานจากข้อมูลเจ้าของเท่านั้น; ไม่แปลด้วยการเดาหรือคำใกล้เคียง"""
+        sub, _, rest = arg.partition(" ")
+        sub_key = sub.strip().casefold()
+        rest = rest.strip()
+        help_text = (
+            "คลังภาษาอีสานเรียนจากคำที่พี่สอนเองเท่านั้นครับ — ยังไม่มีคำตั้งต้นและไม่เดา\n"
+            "   /อีสาน สอน [คำ/วลี] = [ความหมายภาษาไทย]\n"
+            "   /อีสาน สอน [คำ/วลี] = [ความหมาย] | พื้นที่=[ถิ่น] | บริบท=[บริบท]\n"
+            "   /อีสาน แปล [คำ/วลี] [| พื้นที่=... | บริบท=...]\n"
+            "   /อีสาน ค้น [คำหรือความหมาย]   |   /อีสาน รายการ\n"
+            "   ลบเฉพาะเมื่อสั่ง: /ลืม อีสาน [รหัส/วลี]"
+        )
+        if sub_key in ("", "help", "ช่วยเหลือ", "วิธีใช้"):
+            return help_text, False
+
+        try:
+            if sub_key in ("สอน", "teach", "learn"):
+                phrase, separator, raw_fields = rest.partition("=")
+                if not separator:
+                    return help_text, False
+                meaning, options, error = _split_isan_fields(raw_fields)
+                if error or not phrase.strip() or not meaning:
+                    return error or help_text, False
+                result = isan.teach(
+                    phrase,
+                    meaning,
+                    region=options.get("region", ""),
+                    context=options.get("context", ""),
+                    memory_dir=C.MEMORY_DIR,
+                )
+                if result["status"] == "created":
+                    entry = result["entry"]
+                    details = []
+                    if entry.get("region"):
+                        details.append(f"พื้นที่: {entry['region']}")
+                    if entry.get("context"):
+                        details.append(f"บริบท: {entry['context']}")
+                    suffix = " | ".join(details)
+                    return (
+                        f"บันทึกตามที่พี่สอนแล้วครับ: {entry['phrase']} = {entry['meaning_th']}\n"
+                        f"   รหัส {entry['id']} · เก็บใน memory/isan.json"
+                        + (f" · {suffix}" if suffix else "")
+                        + "\n   ใช้แปลแบบตรงตัว: /อีสาน แปล [คำ/วลี]",
+                        False,
+                    )
+                if result["status"] == "unchanged":
+                    entry = result["entry"]
+                    return f"มีคู่นี้อยู่แล้วครับพี่ ไม่ได้เขียนทับ: {entry['phrase']} = {entry['meaning_th']}", False
+                if result["status"] == "conflict":
+                    entry = result["entry"]
+                    return (
+                        f"คำนี้มีความหมายเดิมอยู่แล้วครับ: {entry['phrase']} = {entry['meaning_th']}\n"
+                        f"   ผมไม่ทับเงียบ ๆ; ถ้าจะเปลี่ยน ให้สั่ง /ลืม อีสาน {entry['id']} แล้วสอนใหม่",
+                        False,
+                    )
+                if result["status"] == "needs_context":
+                    return (
+                        "มีคำสะกดเดียวกันหลายรายการ จึงยังไม่บันทึกครับ\n"
+                        "   ระบุพื้นที่หรือบริบท เช่น `| พื้นที่=[ถิ่น]` หรือ `| บริบท=[ความหมายเฉพาะ]`",
+                        False,
+                    )
+                return f"บันทึกไม่ได้ครับพี่: {result.get('error', 'ข้อมูลไม่ครบ')}", False
+
+            if sub_key in ("แปล", "translate", "lookup"):
+                phrase, options, error = _split_isan_fields(rest)
+                if error:
+                    return error, False
+                if not phrase:
+                    return "พิมพ์: /อีสาน แปล [คำ/วลี]", False
+                result = isan.lookup(
+                    phrase,
+                    region=options.get("region", ""),
+                    context=options.get("context", ""),
+                    memory_dir=C.MEMORY_DIR,
+                )
+                if result["status"] == "found":
+                    entry = result["entry"]
+                    details = []
+                    if entry.get("region"):
+                        details.append(f"พื้นที่: {entry['region']}")
+                    if entry.get("context"):
+                        details.append(f"บริบท: {entry['context']}")
+                    suffix = f" ({' | '.join(details)})" if details else ""
+                    return f"จากคลังที่พี่สอน: {entry['phrase']} = {entry['meaning_th']}{suffix}", False
+                if result["status"] == "ambiguous":
+                    lines = ["คำนี้มีหลายรายการ ผมไม่เลือกความหมายเองครับ — ระบุพื้นที่/บริบทเพิ่ม:"]
+                    for entry in result["matches"][:10]:
+                        label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                        lines.append(f"   • {entry['id']}: {entry['meaning_th']}" + (f" ({label})" if label else ""))
+                    lines.append("   รูปแบบ: /อีสาน แปล [คำ] | พื้นที่=[ถิ่น] | บริบท=[บริบท]")
+                    return "\n".join(lines), False
+                return (
+                    f"ยังไม่มีคำแปลตรงตัวของ “{phrase}” ในคลังครับ ผมจะไม่เดา\n"
+                    f"   ถ้าพี่ทราบ สอนด้วย: /อีสาน สอน {phrase} = [ความหมายภาษาไทย]",
+                    False,
+                )
+
+            if sub_key in ("ค้น", "search"):
+                if not rest:
+                    return "พิมพ์: /อีสาน ค้น [คำหรือความหมาย]", False
+                entries = isan.search(rest, memory_dir=C.MEMORY_DIR)
+                if not entries:
+                    return "ไม่พบรายการที่ตรงกับข้อความค้นหาครับ (ยังไม่เดาคำใกล้เคียง)", False
+                lines = [f"พบในคลังภาษาอีสาน {len(entries)} รายการ:"]
+                for entry in entries[:15]:
+                    label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                    lines.append(
+                        f"   • {entry['id']}: {entry['phrase']} = {entry['meaning_th']}"
+                        + (f" ({label})" if label else "")
+                    )
+                return "\n".join(lines), False
+
+            if sub_key in ("รายการ", "list"):
+                entries = isan.load(C.MEMORY_DIR)["entries"]
+                if not entries:
+                    return "คลังภาษาอีสานยังว่างครับ — เริ่มสอนด้วย /อีสาน สอน [คำ/วลี] = [ความหมายภาษาไทย]", False
+                lines = [f"คำ/วลีที่พี่สอนแล้ว {len(entries)} รายการ:"]
+                for entry in entries[-20:]:
+                    label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                    lines.append(
+                        f"   • {entry['id']}: {entry['phrase']} = {entry['meaning_th']}"
+                        + (f" ({label})" if label else "")
+                    )
+                return "\n".join(lines), False
+
+            return help_text, False
+        except (isan.IsanDataError, storage.StorageError, OSError) as exc:
+            return f"คลังภาษาอีสานอ่าน/บันทึกไม่ได้ครับ: {exc}", False
+
+    # ---------------- คำสั่ง: /ถาม ----------------
+    def cmd_ask(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ผมค้นเรื่องอะไรครับพี่? พิมพ์: /ถาม [คำถาม]", False
+
+        hits = learner.search_knowledge(self.db, arg, limit=3)
+        skill_hits = learner.search_skills(self.db, arg, limit=3)
+
+        if not hits and not skill_hits:
+            learner.log_unknown(self.db, arg, channel="ask")
+            self._autosave_quiet()
+            return (
+                f"ผมค้นในสมองแล้ว ไม่เจอเรื่อง “{arg}” ครับพี่\n"
+                f"   สอนผมหน่อยนะ: /สอน {C.one_line(arg, 40)} = [คำตอบ]",
+                False,
+            )
+
+        lines: list[str] = []
+        if hits:
+            top = hits[0]
+            lines.append(f"เจอ {len(hits)} รายการครับพี่ — อันที่ตรงที่สุด:")
+            lines.append("")
+            lines.append(f"📌 {top['topic']}")
+            lines.extend(f"   {line}" for line in top["answer"].split("\n"))
+            source_label = C.SOURCE_LABEL_TH.get(top.get("source", ""), top.get("source", ""))
+            lines.append(
+                f"   ที่มา: {source_label} | เมื่อ {C.thai_datetime(top.get('time'))} "
+                f"({C.age_text(top.get('time'))}) | ความมั่นใจ {top.get('confidence')}%"
+            )
+            if len(hits) > 1:
+                lines.append("")
+                lines.append("เรื่องอื่นที่ใกล้เคียง:")
+                for item in hits[1:]:
+                    lines.append(f"   • {item['topic']} (คะแนน {item['_score']})")
+            # นับว่าใช้งาน
+            top["hits"] = int(top.get("hits", 0)) + 1
+            top["last_used"] = C.stamp()
+            self.db["memory"]["last_answer_id"] = top["id"]
+        if skill_hits:
+            lines.append("")
+            lines.append("สกิลที่เกี่ยวข้อง:")
+            for skill in skill_hits:
+                lines.append(f"   🔧 {skill['skill_name']} ({len(skill['steps'])} ขั้นตอน)")
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /จำไว้ว่า ----------------
+    def cmd_remember(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "พิมพ์สิ่งที่ให้ผมจำต่อได้เลยครับ เช่น:\n"
+                "   /จำไว้ว่า พี่บอยชอบตอบลูกค้าแบบกันเอง\n"
+                "   /จำไว้ว่า ราคาเปลี่ยนน้ำมัน = 150 บาท",
+                False,
+            )
+        reply = self._learn_quick_memory(arg)
+        return reply, False
+
+    def _learn_quick_memory(self, text: str) -> str:
+        """จำเร็ว ๆ — ถ้ามี = แยกหัวข้อ/คำตอบ, ถ้าไม่มีเก็บเป็นโปรไฟล์+ความรู้"""
+        if "=" in text:
+            topic, _, answer = text.partition("=")
+            result = learner.teach(
+                self.db, topic=topic.strip(), answer=answer.strip(),
+                source="chat", confidence=C.CONFIDENCE_BY_SOURCE["chat"],
+            )
+            if not result["ok"]:
+                return f"จำไม่ได้ครับ: {result.get('error')}"
+            self._autosave_quiet()
+            return (
+                f"รับทราบครับพี่ จำแล้ว! หัวข้อ “{result['item']['topic']}” "
+                f"(ความมั่นใจ {result['item']['confidence']}%)"
+            )
+
+        # ไม่มี = → เก็บทั้งเป็นความรู้ (ใช้ข้อความเป็นหัวข้อ)
+        result = ingester.learn_from_chat(
+            self.db, question=text, answer=text, source="chat"
+        )
+        pref = learner.remember_preference(self.db, text)
+        self._autosave_quiet()
+        parts = [f"รับทราบครับพี่ จำแล้ว! “{C.one_line(text, 60)}”"]
+        if pref.get("status") == "remembered":
+            parts.append("   (เก็บไว้ในโปรไฟล์พี่บอยด้วยครับ)")
+        if result.get("ok"):
+            parts.append(f"   (บันทึกเป็นความรู้หัวข้อ “{result['item']['topic']}” แล้ว)")
+        return "\n".join(parts)
+
+    def _maybe_learn_from_chat(self, text: str) -> str | None:
+        """ข้อความธรรมดาที่ขึ้นต้นด้วย 'จำไว้ว่า' หรือ 'อันนี้ถูก' → เรียนรู้ทันที"""
+        low = text.lower()
+
+        for trigger in C.REMEMBER_WORDS:
+            if low.startswith(trigger):
+                content = text[len(trigger):].strip(" :：-")
+                if content:
+                    return self._learn_quick_memory(content)
+
+        # "อันนี้ถูก" / "ใช่เลย" เมื่อ AI เพิ่งตอบ → เพิ่มความมั่นใจ
+        if any(word in low for word in C.CONFIRM_WORDS) and len(text) <= 40:
+            boost = self.brain._boost_last_answer()
+            if boost:
+                return (
+                    f"ขอบคุณครับพี่ ผมจำว่าอันนั้นถูกและอัปเดตความมั่นใจของ "
+                    f"“{boost['topic']}” เป็น {boost['confidence']}% แล้ว"
+                )
+        return None
+
+    # ---------------- คำสั่ง: /จำอะไรได้บ้าง ----------------
+    def cmd_list(self, arg: str = "") -> tuple[str, bool]:
+        items = learner.list_topics(self.db)
+        skills = self.db["skills"].get("items", [])
+        if not items and not skills:
+            return (
+                "ตอนนี้สมองผมยังว่างครับพี่ 🙏\n"
+                "   สอนเรื่องแรกได้เลย: /สอน วิธีเปลี่ยนน้ำมันเครื่อง = 1.ถ่ายน้ำมันเก่า 2.เปลี่ยนกรอง",
+                False,
+            )
+        lines = [f"🧠 ผมจำได้ {len(items)} เรื่อง และ {len(skills)} สกิลครับพี่", ""]
+        for index, item in enumerate(items, 1):
+            lines.append(f"{index:>3}. {C.one_line(item['topic'], 44)}  [{C.thai_date(item.get('time'))}]")
+        if skills:
+            lines.append("")
+            lines.append("🛠️ สกิล:")
+            for index, skill in enumerate(skills, 1):
+                lines.append(f"{index:>3}. {C.one_line(skill['skill_name'], 42)} ({len(skill['steps'])} ขั้นตอน)")
+        lines.append("")
+        lines.append("ดูรายละเอียด: /ถาม [หัวข้อ] | ลบ: /ลืม [หัวข้อ]")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /เรียนรู้จากไฟล์ ----------------
+    def cmd_learn_file(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return (
+                "บอกที่อยู่ไฟล์ด้วยครับพี่ เช่น:\n"
+                "   /เรียนรู้จากไฟล์ ~/notes/งานซ่อม.txt\n"
+                "   (รองรับ .txt .md ขนาดไม่เกิน 2 MB)",
+                False,
+            )
+        result = ingester.learn_from_file(self.db, arg)
+        if not result["ok"]:
+            return f"อ่านไฟล์ไม่สำเร็จครับ: {result.get('error')}", False
+
+        saved = result.get("saved", [])
+        lines = [
+            f"เรียนรู้จากไฟล์ “{result.get('file', arg)}” เรียบร้อยครับพี่ 📚",
+            f"   ได้ความรู้ใหม่/อัปเดต {len(saved)} เรื่อง"
+            + (f" (ข้าม {result['skipped']} ส่วนที่ว่าง)" if result.get("skipped") else ""),
+        ]
+        for item in saved[:8]:
+            lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if len(saved) > 8:
+            lines.append(f"   … และอีก {len(saved) - 8} เรื่อง")
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /เรียนรู้จากโฟลเดอร์ ----------------
+    def cmd_learn_dir(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /เรียนรู้จากโฟลเดอร์ ~/notes", False
+        result = ingester.ingest_directory(self.db, arg)
+        if not result["ok"]:
+            if result.get("failures"):
+                return "อ่านไม่ได้เลยครับ:\n   " + "\n   ".join(result["failures"]), False
+            return f"อ่านโฟลเดอร์ไม่สำเร็จครับ: {result.get('error', 'ไม่ทราบสาเหตุ')}", False
+        lines = [
+            f"เรียนรู้จากโฟลเดอร์แล้วครับพี่ 📚 ได้ความรู้ {result['saved_count']} เรื่อง",
+            f"   ไฟล์ที่อ่าน: {', '.join(result['files'][:6])}"
+            + (" …" if len(result["files"]) > 6 else ""),
+        ]
+        if result.get("failures"):
+            lines.append("   อ่านไม่ได้: " + "; ".join(result["failures"][:3]))
+        self._autosave_quiet()
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /สรุปวันนี้ ----------------
+    def cmd_summary(self, arg: str = "") -> tuple[str, bool]:
+        summary = learner.summary_today(self.db)
+        if summary["total"] == 0 and not summary["unknown"]:
+            return (
+                f"วันนี้ ({C.thai_date(summary['day'])}) ยังไม่มีอะไรใหม่เลยครับพี่\n"
+                "   ชวนสอนผมสักเรื่องไหม: /สอน [หัวข้อ] = [ความรู้]",
+                False,
+            )
+        lines = [f"📅 สรุปสิ่งที่ผมเรียนรู้วันนี้ ({C.thai_date(summary['day'])})", ""]
+        if summary["added"]:
+            lines.append(f"✅ ความรู้ใหม่ {len(summary['added'])} เรื่อง:")
+            for item in summary["added"]:
+                lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if summary["updated"]:
+            lines.append(f"✏️ ความรู้ที่ถูกแก้/สอนซ้ำ {len(summary['updated'])} เรื่อง:")
+            for item in summary["updated"]:
+                lines.append(f"   • {C.one_line(item['topic'], 50)}")
+        if summary["skills"]:
+            lines.append(f"🛠️ สกิลใหม่ {len(summary['skills'])} อย่าง:")
+            for skill in summary["skills"]:
+                lines.append(f"   • {C.one_line(skill['skill_name'], 50)}")
+        if summary["unknown"]:
+            lines.append(f"❓ คำถามที่ผมยังตอบไม่ได้ {len(summary['unknown'])} ข้อ:")
+            for entry in summary["unknown"][:5]:
+                lines.append(f"   • {C.one_line(entry['question'], 46)} (ถูกถาม {entry.get('count', 1)} ครั้ง)")
+            lines.append("   👉 สอนได้ด้วย: /สอน [คำถามนั้น] = [คำตอบ]")
+        lines.append("")
+        lines.append(f"รวมวันนี้ {summary['total']} รายการครับพี่ 💪")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ข่าว ----------------
+    def cmd_finance_news(self, arg: str = "") -> tuple[str, bool]:
+        """ดึงข่าวเศรษฐกิจ/การเงินจาก RSS ที่กำหนดไว้และแสดงแหล่งอ้างอิง"""
+        query = finance_news.sanitize_query(arg)
+        try:
+            result = finance_news.fetch_news(query)
+        except Exception as exc:  # noqa: BLE001 — ข่าวภายนอกต้องไม่ทำให้ CLI ล่ม
+            return (
+                "⚠️ ดึงข่าวไม่สำเร็จครับ: " + C.one_line(f"{type(exc).__name__}: {exc}", 180)
+                + "\n   ลองอีกครั้งภายหลังได้; คำค้นไม่ได้ถูกส่งไปกับ URL ครับ",
+                False,
+            )
+
+        lines = [
+            "📰 ข่าวเศรษฐกิจ/การเงินจาก RSS",
+            "   ขอบเขต: ไทย + โลก | ไม่รวมข่าวคริปโต",
+            "   พาดหัว/คำโปรยคงภาษาต้นทาง; การวิเคราะห์ด้านล่างเป็น keyword ไม่ใช่คำแปลอัตโนมัติ",
+        ]
+        if query:
+            lines.append(f"   คำค้น: {C.one_line(query, 100)} (กรองในเครื่องเท่านั้น)")
+        lines.append(
+            f"   พบ {result.get('matched_count', len(result.get('articles', [])))} รายการ"
+            + (f" จาก {result.get('fetched_count', 0)} ข่าวในฟีด" if result.get("fetched_count") else "")
+        )
+        if result.get("from_cache"):
+            lines.append("   ใช้สำเนาชั่วคราวในหน่วยความจำ (อายุไม่เกิน 5 นาที)")
+        lines.append("   เนื้อหาที่แหล่งข่าวรายงาน (RSS; ยังไม่ยืนยันอิสระ) แยกจากวิเคราะห์ที่จัดหมวดด้วย keyword เท่านั้น")
+
+        if result.get("themes"):
+            lines.append("\n🔎 ภาพรวมคำสำคัญในข่าวที่แสดง:")
+            for theme in result["themes"][:5]:
+                lines.append(f"   • {theme['label']}: {theme['count']} ข่าว")
+                watch = str(theme.get("watch") or "").strip()
+                if watch:
+                    lines.append(f"      จุดติดตาม: {watch}")
+
+        articles = result.get("articles", [])
+        if not articles:
+            lines.append("\n   ไม่พบข่าวที่ตรงกับคำค้นจาก RSS ที่ตั้งไว้ครับ")
+        for index, item in enumerate(articles, 1):
+            lines.append("")
+            lines.append(f"{index}. {C.one_line(item.get('title', 'ไม่มีพาดหัว'), 180)}")
+            source = C.one_line(item.get("source", "ไม่ทราบแหล่ง"), 80)
+            published = C.one_line(item.get("published") or "ไม่ระบุวันที่ใน RSS", 80)
+            lines.append(f"   แหล่งข่าว: {source} | วันที่: {published}")
+            summary = C.one_line(item.get("summary") or "RSS ไม่มีคำโปรยเพิ่มเติม", 240)
+            lines.append(f"   รายงานจาก RSS (ยังไม่ยืนยันอิสระ): {summary}")
+            themes = item.get("themes", [])
+            matched_themes = [theme for theme in themes if theme.get("evidence")]
+            if matched_themes:
+                for theme in matched_themes:
+                    evidence = ", ".join(C.one_line(word, 40) for word in theme["evidence"][:3])
+                    lines.append(f"   วิเคราะห์อัตโนมัติ: จัดเป็น «{theme['label']}» เพราะพบคำ: {evidence}")
+            else:
+                lines.append("   วิเคราะห์อัตโนมัติ: ยังไม่เข้า keyword ที่กำหนดไว้")
+            url = str(item.get("url") or "")
+            if url:
+                lines.append(f"   อ่านต่อ: {url}")
+
+        if result.get("matched_count", len(articles)) > len(articles):
+            lines.append(f"\n   แสดง {len(articles)} ข่าวล่าสุดจาก {result['matched_count']} ข่าวที่ตรงคำค้น")
+        if result.get("issues"):
+            lines.append("\n⚠️ ฟีดบางแหล่งอ่านไม่ได้ในรอบนี้:")
+            for issue in result["issues"][:5]:
+                lines.append(f"   • {issue.get('source', 'แหล่งข่าว')}: {C.one_line(issue.get('error', 'ข้อผิดพลาด'), 100)}")
+        lines.append("\n   ข่าวไม่ถูกบันทึกลงคลังความจำ; ตรวจเนื้อหาฉบับเต็มจากลิงก์ก่อนสรุปผลหรือใช้ตัดสินใจลงทุนครับ")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /osiris ----------------
+    def cmd_osiris(self, arg: str = "") -> tuple[str, bool]:
+        """แสดง snapshot OSIRIS ที่โหลดไว้แล้วตอนเริ่ม App โดยไม่ยิง API ซ้ำ"""
+        topic = arg.strip().casefold()
+        if topic in ("", "all", "both", "ทั้งหมด"):
+            scope = "both"
+        elif topic in ("global", "world", "โลก", "ทั่วโลก"):
+            scope = "global"
+        elif topic in ("thailand", "ไทย", "ประเทศไทย", "th"):
+            scope = "thailand"
+        elif topic in ("layers", "layer", "ชั้นข้อมูล", "layers only"):
+            scope = "layers"
+        else:
+            return "ใช้ /osiris [global|thailand|layers] ครับพี่ — ไม่ระบุจะแสดง briefs โลก/ไทยพร้อมชั้นข้อมูล", False
+        return osiris.format_session_brief(self.osiris_context, scope=scope), False
+
+    # ---------------- คำสั่ง: /status ----------------
+    def cmd_status(self, arg: str = "") -> tuple[str, bool]:
+        stats = learner.stats(self.db)
+        pending = learner.pending_questions(self.db, limit=3)
+        isan_path = os.path.join(C.MEMORY_DIR, "isan.json")
+        try:
+            isan_count = isan.count(C.MEMORY_DIR)
+        except isan.IsanDataError:
+            isan_count = "อ่านไม่ได้"
+        lines = [
+            "📊 สถานะ AI Again v2",
+            f"   🧠 ความรู้        : {stats['knowledge']} เรื่อง (ความมั่นใจเฉลี่ย {stats['avg_confidence']}%)",
+            f"   🛠️ สกิล           : {stats['skills']} อย่าง",
+            f"   🗣️ คลังภาษาอีสาน : {isan_count} รายการ (แยกไฟล์; ไม่ซิงค์อัตโนมัติ)",
+            f"   💬 ความจำแชท     : {stats['memory']}/{C.MAX_CHAT_MEMORY} ข้อความ (สะสม {stats['total_messages']} ข้อความ)",
+            f"   🔁 จำนวน session : {stats['sessions']} ครั้ง (ครั้งนี้เป็นครั้งที่ {self.db['memory'].get('sessions', 0)})",
+            f"   📅 เรียนรู้วันนี้   : {stats['learned_today']} รายการ",
+            f"   ❓ รอสอน          : {len(pending)} ข้อ",
+        ]
+        if stats["by_source"]:
+            parts = [
+                f"{C.SOURCE_LABEL_TH.get(k, k)} {v}"
+                for k, v in sorted(stats["by_source"].items(), key=lambda kv: -kv[1])
+            ]
+            lines.append(f"   📚 ที่มา          : {', '.join(parts)}")
+        lines.extend([
+            "",
+            "📁 ที่เก็บข้อมูล (JSON อ่านง่าย แบ็กอัปขึ้น GitHub ได้):",
+            f"   {C.KNOWLEDGE_PATH}",
+            f"   {C.SKILLS_PATH}",
+            f"   {C.MEMORY_PATH}",
+            f"   {C.USER_PATH}",
+            f"   {isan_path}  (คลังภาษาอีสาน; local ไม่ซิงค์)",
+        ])
+        lines.append(f"   สถานะไฟล์: " + ", ".join(
+            f"{os.path.basename(p)}{'✓' if os.path.exists(p) else '✗'}"
+            for p in (C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.MEMORY_PATH, C.USER_PATH, isan_path)
+        ))
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /export ----------------
+    def cmd_export(self, arg: str = "") -> tuple[str, bool]:
+        self.save_all()
+        path = storage.write_export(self.db)
+        size = os.path.getsize(path)
+        return (
+            "สำรองข้อมูลเรียบร้อยครับพี่ 💾\n"
+            f"   ไฟล์: {path}\n"
+            f"   ขนาด: {size} ไบต์ | ความรู้ {len(self.db['knowledge']['items'])} เรื่อง\n"
+            "   เอาไฟล์นี้ push ขึ้น GitHub ได้เลยครับ (อ่านง่าย เป็นข้อความล้วน)",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /ลืม ----------------
+    def cmd_forget(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ลืมเรื่องอะไรครับพี่? พิมพ์: /ลืม [หัวข้อ]  (ดูหัวข้อได้ที่ /จำอะไรได้บ้าง)", False
+
+        target_kind, _, target = arg.partition(" ")
+        if target_kind.casefold() in ("อีสาน", "isan"):
+            target = target.strip()
+            if not target:
+                return "พิมพ์: /ลืม อีสาน [รหัส IS-0001 หรือวลีที่ตรงตัว]", False
+            try:
+                result_isan = isan.forget(target, memory_dir=C.MEMORY_DIR)
+            except (isan.IsanDataError, storage.StorageError, OSError) as exc:
+                return f"คลังภาษาอีสานอ่าน/บันทึกไม่ได้ครับ: {exc}", False
+            if result_isan["status"] == "ambiguous":
+                ids = ", ".join(entry["id"] for entry in result_isan["entries"])
+                return f"วลีนี้มีหลายรายการครับ; ไม่ได้ลบอะไร ใช้รหัสที่ต้องการ: /ลืม อีสาน [รหัส] ({ids})", False
+            if not result_isan["ok"]:
+                return "ไม่พบรหัสหรือวลีภาษาอีสานที่ตรงตัวครับ — ไม่ได้ลบอะไร", False
+            entry = result_isan["entry"]
+            return f"ลบรายการภาษาอีสานตามคำสั่ง /ลืม แล้วครับ: {entry['id']} · {entry['phrase']}", False
+
+        result = learner.forget(self.db, arg)
+        if not result["ok"]:
+            return (
+                f"ไม่เจอหัวข้อ “{arg}” ในสมองผมครับพี่ เลยไม่ได้ลบอะไร\n"
+                "   ดูรายการทั้งหมด: /จำอะไรได้บ้าง",
+                False,
+            )
+        removed = result["removed"]
+        self._autosave_quiet()
+        lines = [f"ลบแล้วครับพี่ 🗑️ (สั่งด้วย /ลืม เท่านั้น)"]
+        for item in removed:
+            lines.append(f"   • {item['topic']}")
+        for skill in result.get("removed_skills", []):
+            lines.append(f"   • สกิล: {skill['skill_name']}")
+        lines.append(f"   เหลือความรู้ในสมอง {len(self.db['knowledge']['items'])} เรื่อง")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /แก้ ----------------
+    def cmd_fix(self, arg: str) -> tuple[str, bool]:
+        if "=" not in arg:
+            return (
+                "รูปแบบ: /แก้ [หัวข้อ] = [คำตอบใหม่]\n"
+                "   ตัวอย่าง: /แก้ ราคาเปลี่ยนน้ำมัน = 180 บาท (รวมกรอง)",
+                False,
+            )
+        topic, _, new_answer = arg.partition("=")
+        result = learner.propose_update(self.db, topic.strip(), new_answer.strip(), source="manual")
+        if not result["ok"]:
+            return f"แก้ไม่ได้ครับ: {result.get('error')}", False
+
+        existing = result.get("existing")
+        lines = [f"จะแก้หัวข้อ “{learner.clean_topic(topic)}” ครับพี่ — ขอยืนยันก่อนบันทึก"]
+        if existing:
+            lines.append("   ของเดิม: " + C.one_line(existing["answer"], 80))
+        else:
+            lines.append("   (ยังไม่มีความรู้นี้ในสมอง — จะสร้างใหม่)")
+        lines.append("   ของใหม่: " + C.one_line(new_answer, 80))
+        lines.append("")
+        lines.append("   พิมพ์ /ยืนยัน เพื่อบันทึก หรือ /ยกเลิก เพื่อไม่บันทึก")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ยืนยัน, /ยกเลิก ----------------
+    def cmd_confirm(self, arg: str = "") -> tuple[str, bool]:
+        if not self.db["memory"].get("pending"):
+            return "ตอนนี้ไม่มีอะไรค้างรอยืนยันครับพี่", False
+        result = learner.confirm_pending(self.db)
+        if not result["ok"]:
+            return "ยืนยันไม่สำเร็จครับ ลองใหม่อีกครั้ง", False
+        item = result.get("item") or {}
+        self._autosave_quiet()
+        return (
+            f"บันทึกแล้วครับพี่ ✅ หัวข้อ “{item.get('topic', '')}” อัปเดตเรียบร้อย "
+            f"(ความมั่นใจ {item.get('confidence', 0)}%)",
+            False,
+        )
+
+    def cmd_cancel(self, arg: str = "") -> tuple[str, bool]:
+        if learner.cancel_pending(self.db):
+            return "ยกเลิกแล้วครับพี่ ไม่ได้บันทึกอะไรลงสมอง", False
+        return "ไม่มีอะไรค้างอยู่ครับพี่", False
+
+    # ---------------- คำสั่ง: /คิด ----------------
+    def cmd_think(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return "จะให้ผมคิดเรื่องอะไรครับพี่? พิมพ์: /คิด [คำถาม]", False
+        return self.brain.explain(arg), False
+
+    # ---------------- คำสั่ง: /รอสอน ----------------
+    def cmd_pending_questions(self, arg: str = "") -> tuple[str, bool]:
+        entries = learner.pending_questions(self.db, limit=20)
+        if not entries:
+            return "ไม่มีคำถามค้างครับพี่ — ตอบได้หมดทุกข้อที่สอนไว้ 🎉", False
+        lines = [f"❓ คำถามที่ผมยังตอบไม่ได้ ({len(entries)} ข้อ) — สอนผมได้เลยครับ", ""]
+        for index, entry in enumerate(entries, 1):
+            lines.append(
+                f"{index:>2}. {C.one_line(entry['question'], 46)}"
+                f"  (ถาม {entry.get('count', 1)} ครั้ง, {C.age_text(entry.get('time'))})"
+            )
+        lines.append("")
+        lines.append("สอนด้วย: /สอน [คำถามนั้น] = [คำตอบ]")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /โปรไฟล์ ----------------
+    def cmd_profile(self, arg: str = "") -> tuple[str, bool]:
+        lines = ["👤 โปรไฟล์ที่ผมจำไว้ครับพี่", ""]
+        lines.extend(learner.profile_lines(self.db))
+        contact = self.db["user"].get("contact", {})
+        if contact:
+            lines.append("")
+            lines.append("📫 ช่องทางติดต่อ:")
+            for key, value in contact.items():
+                lines.append(f"   • {key}: {value}")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /shell ----------------
+    def cmd_shell(self, arg: str) -> tuple[str, bool]:
+        if not arg:
+            return commands.policy_text() + "\n\nพิมพ์: /shell [คำสั่ง] เช่น /shell ls -la", False
+        result = commands.run(arg)
+        if result["blocked"]:
+            message = f"🚫 บล็อกครับพี่: {result['reason']}"
+            if "rm -rf /" in result["reason"]:
+                message += "\n   ถ้าต้องการล้าง temp ที่ AI Again สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ"
+            return message, False
+        if result.get("returncode") not in (0, None) and not result["output"]:
+            return f"⚠️ คำสั่งจบด้วยรหัส {result['returncode']}: {result['reason']}", False
+        output = result["output"] or "(ไม่มีผลลัพธ์)"
+        return f"$ {arg}\n{output}", False
+
+    def cmd_policy(self, arg: str = "") -> tuple[str, bool]:
+        return commands.policy_text(), False
+
+    def cmd_cleanup(self, arg: str = "") -> tuple[str, bool]:
+        """Preview or remove only old, allowlisted AI Again temporary artifacts."""
+        mode = str(arg or "").strip().casefold()
+        if not mode or mode in {"ดู", "preview", "dry-run", "dry run"}:
+            return maintenance.preview_text(), False
+        if mode in {"ยืนยัน", "confirm"}:
+            result = maintenance.cleanup_stale_artifacts(
+                min_age_seconds=maintenance.MANUAL_MIN_AGE_SECONDS,
+            )
+            if not result["removed_count"]:
+                return (
+                    "ไม่มีไฟล์ชั่วคราวเก่าที่เข้าเกณฑ์ให้ลบครับพี่ "
+                    "(ต้องเป็นไฟล์ที่รู้จักและเก่ากว่า 1 ชั่วโมง)",
+                    False,
+                )
+            return (
+                f"🧹 ลบไฟล์ชั่วคราวของ AI Again แล้ว {result['removed_count']} ไฟล์ "
+                f"({maintenance.format_size(result['removed_bytes'])}) ครับพี่\n"
+                "   เก็บความรู้ ความจำแชท cache และไฟล์สำรองไว้ครบ",
+                False,
+            )
+        return "ใช้ /cleanup เพื่อดูรายการ หรือ /cleanup ยืนยัน เพื่อลบเฉพาะไฟล์ที่ปลอดภัยครับพี่", False
+
+    # ---------------- คำสั่ง: /วาดรูป ----------------
+    def cmd_draw(self, arg: str) -> tuple[str, bool]:
+        import future
+
+        if not arg:
+            return "บอกผมว่าจะวาดอะไรครับพี่ เช่น: /วาดรูป มอเตอร์ไซค์คลาสสิกข้างร้านซ่อม", False
+        result = future.draw_image(arg)
+        if not result.get("ok"):
+            return f"ยังวาดไม่ได้ครับ: {result.get('message')}", False
+        lines = [
+            "🎨 " + result["message"],
+            f"   prompt ที่จัดเตรียมไว้: {result['prompt']}",
+            f"   สไตล์: {result.get('style', '-')}",
+        ]
+        if result.get("hint"):
+            lines.append("   " + result["hint"])
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /แต่งเพลง ----------------
+    def cmd_music(self, arg: str) -> tuple[str, bool]:
+        import future
+
+        if not arg:
+            return "บอกผมว่าจะแต่งเพลงเรื่องอะไรครับพี่ เช่น: /แต่งเพลง รักที่ร้านซ่อม", False
+        result = future.make_music(arg)
+        if not result.get("ok"):
+            return f"ยังแต่งไม่ได้ครับ: {result.get('message')}", False
+        lines = [
+            "🎵 " + result["message"],
+            f"   แนว: {result['genre']} | อารมณ์: {result['mood']}",
+            "",
+            "   ชื่อเพลงที่น่าลอง:",
+        ]
+        lines.extend(f"     • {title}" for title in result["title_ideas"])
+        lines.append("")
+        lines.append("   โครงเพลง:")
+        lines.extend(f"     {item['section']} → {item['hint']}" for item in result["structure"])
+        lines.append("")
+        lines.append("   ตัวอย่างบาทเปิด (ปรับได้ตามใจพี่):")
+        lines.extend(result["sample_lines"])
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /คลาวด์ (ซิงค์ Supabase) ----------------
+    def cmd_cloud(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /คลาวด์              สถานะการตั้งค่า + คิวค้าง
+        /คลาวด์ ตั้งค่า      วิธีตั้งค่าครั้งแรก
+        /คลาวด์ ตรวจ         ทดสอบเชื่อมต่อ + ดูสถิติบนคลาวด์
+        /คลาวด์ ส่ง           อัปความรู้ขึ้นคลาวด์
+        /คลาวด์ รับ           ดึงความรู้จากคลาวด์ลงเครื่อง
+        /คลาวด์ คิว           ดูรายการที่ยังซิงค์ไม่สำเร็จ
+        /คลาวด์ รีไทร์        ลองซิงค์คิวที่ค้างอีกครั้ง
+        """
+        import supabase_sync
+
+        sub = (arg or "").strip().lower()
+
+        # --- ตั้งค่า ---
+        if sub in ("ตั้งค่า", "setup", "config"):
+            status = supabase_sync.config_status()
+            lines = []
+            if status["configured"]:
+                lines.append("✅ ตั้งค่าครบแล้วครับพี่")
+                lines.append(f"   URL: {status['url']}")
+                lines.append(f"   อุปกรณ์: {status['device_id']} (token {status['token_hint']})")
+                lines.append("")
+            lines.append(supabase_sync.setup_instructions())
+            return "\n".join(lines), False
+
+        status = supabase_sync.config_status()
+
+        # --- ยังไม่ตั้งค่า: บอกให้ตั้งก่อน (ไม่ error) ---
+        if not status["configured"] and sub not in ("คิว", "queue"):
+            pending = supabase_sync.pending_count()
+            lines = [
+                "☁️ ยังไม่ได้ตั้งค่าคลาวด์ครับพี่ — ไม่เป็นไร AI ยังทำงานในเครื่องได้เต็มที่",
+                "   ที่ยังขาด: " + ", ".join(status["missing"]),
+                "",
+                "   ตั้งค่าครั้งแรก:  /คลาวด์ ตั้งค่า",
+            ]
+            if pending:
+                lines.append(f"   (มี {pending} รายการรอซิงค์ เก็บไว้ปลอดภัยแล้วครับ)")
+            return "\n".join(lines), False
+
+        # --- คิว ---
+        if sub in ("คิว", "queue"):
+            queue = supabase_sync.load_queue()
+            if not queue:
+                return "✅ ไม่มีรายการค้างซิงค์ครับพี่ ทุกอย่างขึ้นคลาวด์หมดแล้ว", False
+            lines = [f"📤 รายการรอซิงค์ {len(queue)} รายการ (เก็บไว้ในเครื่อง ปลอดภัยดี)"]
+            for entry in queue[:15]:
+                lines.append(f"   • {entry.get('item_id')}  (ค้างตั้งแต่ {C.age_text(entry.get('queued_at'))})")
+            if len(queue) > 15:
+                lines.append(f"   … และอีก {len(queue) - 15} รายการ")
+            lines.append("")
+            lines.append("   ลองซิงค์อีกครั้ง:  /คลาวด์ รีไทร์")
+            return "\n".join(lines), False
+
+        # --- ตรวจการเชื่อมต่อ ---
+        if sub in ("ตรวจ", "test", "status"):
+            try:
+                info = supabase_sync.stats()
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ เชื่อมต่อคลาวด์ไม่สำเร็จครับพี่: {exc}", False
+            pending = supabase_sync.pending_count()
+            lines = [
+                "☁️ เชื่อมต่อคลาวด์ได้ปกติครับพี่",
+                f"   อุปกรณ์: {info.get('device_label') or info.get('device_id')}",
+                f"   ความรู้บนคลาวด์: {info.get('total', 0)} เรื่อง"
+                f" (เปิดเผยได้ {info.get('public_count', 0)})",
+                f"   รายการที่ลบไว้ (tombstone): {info.get('tombstones', 0)}",
+                f"   อัปเดตล่าสุด: {C.thai_datetime(info.get('last_updated_at')) if info.get('last_updated_at') else '-'}",
+                f"   ในเครื่อง: {len(self.db['knowledge']['items'])} เรื่อง",
+            ]
+            if pending:
+                lines.append(f"   ⏳ รอซิงค์: {pending} รายการ (/คลาวด์ รีไทร์)")
+            return "\n".join(lines), False
+
+        # --- ส่งขึ้นคลาวด์ ---
+        if sub in ("ส่ง", "push", "sync"):
+            try:
+                result = supabase_sync.push(self.db)
+            except supabase_sync.SyncError as exc:
+                # เน็ตหลุด → เก็บเข้าคิว ห้ามทิ้งความรู้
+                ids = [i.get("id") for i in self.db["knowledge"]["items"] if i.get("id")]
+                supabase_sync.enqueue(ids)
+                return (
+                    f"⚠️ ซิงค์ไม่สำเร็จครับพี่: {exc}\n"
+                    f"   ผมเก็บ {len(ids)} รายการไว้ในคิวแล้ว — ข้อมูลในเครื่องยังครบ\n"
+                    "   ลองใหม่ทีหลังด้วย /คลาวด์ รีไทร์",
+                    False,
+                )
+            lines = [
+                "☁️ ซิงค์ขึ้นคลาวด์เรียบร้อยครับพี่",
+                f"   ส่งขึ้นใหม่/อัปเดต: {result['pushed']} เรื่อง",
+                f"   ไม่เปลี่ยน: {result['skipped']} เรื่อง",
+            ]
+            if result["conflicts"]:
+                lines.append("")
+                lines.append(f"   ⚠️ พบ {result['conflicts']} เรื่องที่ถูกแก้ทั้งสองทาง — ผมไม่ทับให้")
+                for conflict in result["conflict_details"][:3]:
+                    lines.append(f"      • {conflict.get('item_id')}: {C.one_line(conflict.get('server_topic', ''), 40)}")
+                    lines.append(f"        บนคลาวด์: {C.one_line(conflict.get('server_answer', ''), 60)}")
+                    lines.append(f"        ในเครื่อง: {C.one_line(conflict.get('client_answer', ''), 60)}")
+                lines.append("   👉 ตรวจแล้วแก้ในเครื่องให้ถูก แล้ว /คลาวด์ ส่ง อีกครั้ง")
+            if result["queued_left"]:
+                lines.append(f"   ⏳ ยังมีในคิวอีก {result['queued_left']} รายการ")
+            return "\n".join(lines), False
+
+        # --- ดึงลงเครื่อง ---
+        if sub in ("รับ", "pull", "download"):
+            try:
+                result = supabase_sync.pull(self.db)
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ ดึงข้อมูลไม่สำเร็จครับพี่: {exc}", False
+            lines = [
+                "☁️ ดึงจากคลาวด์เรียบร้อยครับพี่",
+                f"   ใหม่: {result['added']} เรื่อง | อัปเดต: {result['updated']} เรื่อง",
+                f"   ลบตามคลาวด์: {result['removed']} เรื่อง | ไม่เปลี่ยน: {result['skipped']} เรื่อง",
+            ]
+            if result["added"] or result["updated"] or result["removed"]:
+                lines.append(f"   ตอนนี้ในเครื่องมี {len(self.db['knowledge']['items'])} เรื่อง")
+            return "\n".join(lines), False
+
+        # --- รีไทร์คิว ---
+        if sub in ("รีไทร์", "retry", "ลองใหม่"):
+            if not supabase_sync.pending_count():
+                return "✅ ไม่มีอะไรค้างในคิวครับพี่", False
+            try:
+                result = supabase_sync.push(self.db, only_queued=True)
+            except supabase_sync.SyncError as exc:
+                return f"⚠️ ยังซิงค์ไม่ได้ครับพี่: {exc}\n   คิวยังอยู่ครบ ลองใหม่ทีหลังได้เลย", False
+            return (
+                "☁️ ซิงค์คิวที่ค้างเรียบร้อยครับพี่\n"
+                f"   สำเร็จ: {result['pushed']} เรื่อง | เหลือในคิว: {result['queued_left']}",
+                False,
+            )
+
+        return (
+            "คำสั่งคลาวด์ที่ใช้ได้ครับพี่:\n"
+            "   /คลาวด์ ตรวจ     — ทดสอบเชื่อมต่อ + ดูสถิติบนคลาวด์\n"
+            "   /คลาวด์ ส่ง       — อัปความรู้ขึ้นคลาวด์\n"
+            "   /คลาวด์ รับ       — ดึงความรู้จากคลาวด์ลงเครื่อง\n"
+            "   /คลาวด์ คิว       — ดูรายการที่ยังซิงค์ไม่สำเร็จ\n"
+            "   /คลาวด์ รีไทร์    — ลองซิงค์คิวที่ค้างอีกครั้ง\n"
+            "   /คลาวด์ ตั้งค่า   — วิธีตั้งค่าครั้งแรก",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /คลัง (สร้างฐานข้อมูล) ----------------
+    def cmd_vault(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /คลัง                  สรุปว่าฐานข้อมูลโตแค่ไหน
+        /คลัง สำรวจ [โฟลเดอร์]  ดูว่ามีไฟล์อะไร อะไรอ่านได้ (ยังไม่อ่าน)
+        /คลัง อ่าน [โฟลเดอร์]    อ่านทั้งโฟลเดอร์เข้าเป็นความรู้
+        /คลัง อ่าน [โฟลเดอร์] ทับ  อ่านซ้ำทั้งหมด (แม้ไฟล์ไม่เปลี่ยน)
+        /คลัง ไฟล์              รายชื่อไฟล์ที่อ่านแล้ว
+        /คลัง ตรวจ              รายการที่ควรตรวจ (ความมั่นใจต่ำ)
+        """
+        import corpus
+
+        sub, _, rest = (arg or "").strip().partition(" ")
+        sub = sub.strip().lower()
+        rest = rest.strip()
+
+        # --- สรุป ---
+        if not sub or sub in ("สรุป", "status"):
+            info = corpus.status(self.db)
+            lines = [
+                "🏛️ สถานะการสร้างฐานข้อมูล",
+                "",
+                f"   📚 ไฟล์ที่อ่านเข้าแล้ว : {info['files_ingested']} ไฟล์",
+                f"   🧠 ความรู้ทั้งหมด      : {info['items']} เรื่อง",
+                f"   🛠️ สกิล                : {info['skills']} อย่าง",
+            ]
+            if info["by_source"]:
+                parts = [
+                    f"{C.SOURCE_LABEL_TH.get(k, k)} {v}"
+                    for k, v in sorted(info["by_source"].items(), key=lambda kv: -kv[1])
+                ]
+                lines.append(f"   📥 ที่มา               : {', '.join(parts)}")
+            if info["low_confidence"]:
+                lines.append(f"   ⚠️ ความมั่นใจต่ำกว่า 80% : {info['low_confidence']} เรื่อง (/คลัง ตรวจ)")
+            if info["last_file_read"]:
+                lines.append(f"   🕐 อ่านไฟล์ล่าสุด       : {C.thai_datetime(info['last_file_read'])}")
+            lines.append("")
+            lines.append("   เริ่มสะสมข้อมูล:  /คลัง สำรวจ [โฟลเดอร์]")
+            return "\n".join(lines), False
+
+        # --- สำรวจ ---
+        if sub in ("สำรวจ", "scan", "ดู"):
+            if not rest:
+                return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /คลัง สำรวจ ~/notes", False
+            scan = corpus.scan_directory(rest)
+            if not scan.get("ok"):
+                return f"สำรวจไม่ได้ครับ: {scan.get('error')}", False
+
+            lines = [f"🔍 สำรวจโฟลเดอร์: {scan['directory']}", ""]
+            lines.append(f"   ✅ อ่านได้ทันที : {len(scan['readable'])} ไฟล์"
+                         f" ({scan['total_bytes'] // 1024} KB)")
+            for entry in scan["readable"][:10]:
+                lines.append(f"      • {C.one_line(entry['name'], 46)} ({entry['size'] // 1024} KB)")
+            if len(scan["readable"]) > 10:
+                lines.append(f"      … และอีก {len(scan['readable']) - 10} ไฟล์")
+
+            if scan["needs_conversion"]:
+                lines.append("")
+                lines.append(f"   🔄 ต้องแปลงก่อน : {len(scan['needs_conversion'])} ไฟล์")
+                seen_ext = set()
+                for entry in scan["needs_conversion"]:
+                    if entry["ext"] in seen_ext:
+                        continue
+                    seen_ext.add(entry["ext"])
+                    lines.append(f"      • {entry['name']} → {entry['reason']}")
+
+            if scan["skipped"]:
+                lines.append("")
+                lines.append(f"   ⏭️ ข้ามไว้ : {len(scan['skipped'])} ไฟล์")
+
+            if scan["readable"]:
+                lines.append("")
+                lines.append(f"   อ่านทั้งหมด:  /คลัง อ่าน {rest}")
+            return "\n".join(lines), False
+
+        # --- อ่านทั้งโฟลเดอร์ ---
+        if sub in ("อ่าน", "ingest", "โหลด"):
+            force = "ทับ" in rest or "force" in rest.lower()
+            directory = rest.replace("ทับ", "").replace("force", "").strip()
+            if not directory:
+                return "บอกโฟลเดอร์ด้วยครับพี่ เช่น: /คลัง อ่าน ~/notes", False
+
+            result = corpus.ingest_batch(self.db, directory, force=force)
+            if not result.get("ok"):
+                return f"อ่านไม่สำเร็จครับ: {result.get('error')}", False
+
+            lines = [f"📥 อ่านโฟลเดอร์แล้วครับพี่: {C.one_line(result['directory'], 50)}", ""]
+            lines.append(f"   ไฟล์ที่อ่าน : {result['files_read']} ไฟล์")
+            lines.append(f"   ความรู้ที่ได้: {result['items_learned']} เรื่อง")
+            if result["unchanged"]:
+                lines.append(f"   ข้าม (ไม่เปลี่ยน): {result['unchanged']} ไฟล์")
+            for entry in result["learned"][:6]:
+                lines.append(f"      • {C.one_line(entry['name'], 40)} → {entry['items']} เรื่อง")
+            if len(result["learned"]) > 6:
+                lines.append(f"      … และอีก {len(result['learned']) - 6} ไฟล์")
+
+            if result["failed"]:
+                lines.append("")
+                lines.append(f"   ⚠️ อ่านไม่ได้ {len(result['failed'])} ไฟล์:")
+                for entry in result["failed"][:3]:
+                    lines.append(f"      • {entry['name']}: {entry['error']}")
+
+            if result["needs_conversion"]:
+                lines.append("")
+                lines.append(f"   🔄 ยังต้องแปลงก่อน {len(result['needs_conversion'])} ไฟล์"
+                             " (/คลัง สำรวจ เพื่อดูวิธีแปลง)")
+
+            lines.append("")
+            lines.append(f"   ไฟล์ในทะเบียนทั้งหมด: {result['manifest_count']} | "
+                         f"ความรู้ในสมอง: {len(self.db['knowledge']['items'])} เรื่อง")
+            self._autosave_quiet()
+            return "\n".join(lines), False
+
+        # --- รายชื่อไฟล์ที่อ่านแล้ว ---
+        if sub in ("ไฟล์", "files", "ทะเบียน"):
+            manifest = corpus.load_manifest()
+            if not manifest["files"]:
+                return "ยังไม่เคยอ่านไฟล์ไหนเลยครับพี่ — เริ่มที่ /คลัง สำรวจ [โฟลเดอร์]", False
+            lines = [f"📄 ไฟล์ที่อ่านเข้าแล้ว {len(manifest['files'])} ไฟล์"]
+            for entry in manifest["files"][-15:]:
+                lines.append(
+                    f"   • {C.one_line(entry.get('name', ''), 40)}"
+                    f" — {entry.get('items', 0)} เรื่อง ({C.age_text(entry.get('read_at'))})"
+                )
+            if len(manifest["files"]) > 15:
+                lines.append(f"   … และอีก {len(manifest['files']) - 15} ไฟล์")
+            return "\n".join(lines), False
+
+        # --- ตรวจคุณภาพ ---
+        if sub in ("ตรวจ", "review", "คุณภาพ"):
+            queue = corpus.review_queue(self.db)
+            if not queue:
+                return "✅ ไม่มีรายการที่น่ากังวลครับพี่ ความรู้ทุกเรื่องความมั่นใจ 80% ขึ้นไป", False
+            lines = [f"🔎 รายการที่ควรตรวจ {len(queue)} เรื่อง", ""]
+            for index, item in enumerate(queue, 1):
+                lines.append(
+                    f"{index:>2}. {C.one_line(item['topic'], 40)}"
+                    f"  (มั่นใจ {item.get('confidence', 0)}%, {C.age_text(item.get('time'))})"
+                )
+                lines.append(f"     {C.one_line(item.get('answer', ''), 70)}")
+            lines.append("")
+            lines.append("   แก้ด้วย: /แก้ [หัวข้อ] = [คำตอบใหม่]  แล้ว /ยืนยัน")
+            return "\n".join(lines), False
+
+        return (
+            "คำสั่งคลังข้อมูลครับพี่:\n"
+            "   /คลัง                 — สรุปว่าฐานข้อมูลโตแค่ไหน\n"
+            "   /คลัง สำรวจ [โฟลเดอร์] — ดูว่ามีไฟล์อะไร อะไรอ่านได้\n"
+            "   /คลัง อ่าน [โฟลเดอร์]  — อ่านทั้งโฟลเดอร์เข้าเป็นความรู้\n"
+            "   /คลัง ไฟล์            — รายชื่อไฟล์ที่อ่านแล้ว\n"
+            "   /คลัง ตรวจ            — รายการที่ควรตรวจ (ความมั่นใจต่ำ)",
+            False,
+        )
+
+    # ---------------- คำสั่ง: /โค้ด (แก้ปัญหาเว็บ/แอพ) ----------------
+    def cmd_code(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /โค้ด [โฟลเดอร์]              ดูภาพรวมโปรเจกต์
+        /โค้ด หา [คำ] ใน [โฟลเดอร์]   ค้นในโค้ด (ฟังก์ชันนี้อยู่ไฟล์ไหน)
+        /โค้ด ตรวจ [โฟลเดอร์]         หาปัญหาที่เจอบ่อย
+        /โค้ด ไฟล์ [path]             อ่านไฟล์เดียว
+        """
+        import codescan
+
+        sub, _, rest = (arg or "").strip().partition(" ")
+        sub = sub.strip().lower()
+        rest = rest.strip()
+
+        # --- ค้นหาในโค้ด ---
+        if sub in ("หา", "search", "grep", "ค้น"):
+            keyword, _, directory = rest.partition(" ใน ")
+            if not directory:
+                keyword, _, directory = rest.partition(" in ")
+            keyword = keyword.strip()
+            directory = (directory or rest if not keyword else directory).strip()
+
+            # ถ้าไม่ได้ระบุโฟลเดอร์ ให้ใช้โฟลเดอร์ปัจจุบัน
+            if not directory or directory == keyword:
+                directory = os.getcwd()
+                keyword = rest.strip()
+            if not keyword:
+                return "พิมพ์: /โค้ด หา [คำ] ใน [โฟลเดอร์]", False
+
+            result = codescan.search_code(directory, keyword)
+            if not result.get("ok"):
+                return f"ค้นไม่ได้ครับ: {result.get('error')}", False
+            if not result["hits"]:
+                return (
+                    f"ไม่เจอคำ “{keyword}” ใน {result['files_searched']} ไฟล์ครับพี่\n"
+                    "   ลองคำที่สั้นลง หรือเช็คว่าโฟลเดอร์ถูกไหม",
+                    False,
+                )
+            lines = [f"🔍 เจอ “{keyword}” {len(result['hits'])} จุด"
+                     f" (ค้น {result['files_searched']} ไฟล์)", ""]
+            for hit in result["hits"][:20]:
+                lines.append(f"   {hit['file']}:{hit['line']}")
+                lines.append(f"      {C.one_line(hit['text'], 90)}")
+            if len(result["hits"]) > 20:
+                lines.append(f"   … และอีก {len(result['hits']) - 20} จุด")
+            return "\n".join(lines), False
+
+        # --- ตรวจปัญหาที่เจอบ่อย ---
+        if sub in ("ตรวจ", "lint", "เช็ค"):
+            directory = rest or os.getcwd()
+            result = codescan.lint_project(directory)
+            if not result.get("ok"):
+                return f"ตรวจไม่ได้ครับ: {result.get('error')}", False
+
+            lines = [f"🔎 ตรวจโปรเจกต์: {C.one_line(directory, 50)}", ""]
+            if result["possible_secrets"]:
+                lines.append(f"   🔴 อาจมีคีย์ฝังในโค้ด {len(result['possible_secrets'])} จุด (ควรดู!)")
+                for item in result["possible_secrets"][:5]:
+                    lines.append(f"      {item['file']}:{item['line']} — {item['text']}")
+                lines.append("")
+            if result["todos"]:
+                lines.append(f"   📝 งานค้าง (TODO/FIXME) {len(result['todos'])} จุด")
+                for item in result["todos"][:6]:
+                    lines.append(f"      {item['file']}:{item['line']} — {C.one_line(item['text'], 60)}")
+                lines.append("")
+            if result["logs"]:
+                lines.append(f"   🧹 log ที่อาจลืมลบ {len(result['logs'])} จุด")
+                for item in result["logs"][:5]:
+                    lines.append(f"      {item['file']}:{item['line']}")
+                lines.append("")
+            if result["big_files"]:
+                lines.append("   📦 ไฟล์ใหญ่ผิดปกติ:")
+                for item in result["big_files"][:5]:
+                    lines.append(f"      {item['file']} ({item['kb']} KB)")
+                lines.append("")
+
+            if not any((result["possible_secrets"], result["todos"],
+                        result["logs"], result["big_files"])):
+                lines.append("   ✅ ไม่เจอปัญหาที่รู้จักครับ")
+            return "\n".join(lines), False
+
+        # --- อ่านไฟล์เดียว ---
+        if sub in ("ไฟล์", "file", "เปิด"):
+            if not rest:
+                return "พิมพ์: /โค้ด ไฟล์ [path]", False
+            path = os.path.expanduser(rest.strip("'\""))
+            if not os.path.isfile(path):
+                return f"ไม่พบไฟล์: {path}", False
+            try:
+                text = codescan.read_text(path, limit=200_000)
+            except OSError as exc:
+                return f"อ่านไม่ได้ครับ: {exc}", False
+            head = text.split("\n")[:60]
+            lines = [f"📄 {os.path.basename(path)} ({len(text.split(chr(10)))} บรรทัด)", ""]
+            lines.extend(f"   {i:>4}  {C.one_line(line, 88)}" for i, line in enumerate(head, 1))
+            if len(text.split("\n")) > 60:
+                lines.append("   …")
+            return "\n".join(lines), False
+
+        # --- ภาพรวมโปรเจกต์ ---
+        directory = rest or os.getcwd()
+        info = codescan.scan_project(directory)
+        if not info.get("ok"):
+            return f"สำรวจไม่ได้ครับ: {info.get('error')}", False
+
+        lines = [
+            f"🗂️ โปรเจกต์: {C.one_line(info['directory'], 55)}",
+            "",
+            f"   ไฟล์ที่อ่านได้ : {info['readable_count']} ไฟล์"
+            f" ({info['total_bytes'] // 1024} KB)",
+            f"   ไฟล์ที่ข้าม     : {info['unreadable_count']} ไฟล์",
+        ]
+        if info["by_ext"]:
+            top = ", ".join(f"{ext} {n}" for ext, n in list(info["by_ext"].items())[:6])
+            lines.append(f"   ชนิดไฟล์       : {top}")
+        if info["entries"]:
+            lines.append("   จุดเริ่มทำงาน   : " + ", ".join(os.path.basename(e) for e in info["entries"][:4]))
+        if info["configs"]:
+            lines.append("   ไฟล์ตั้งค่า      : " + ", ".join(os.path.basename(c) for c in info["configs"][:6]))
+        lines.append("")
+        lines.append("   ค้นในโค้ด : /โค้ด หา [คำ] ใน " + C.one_line(directory, 30))
+        lines.append("   หาปัญหา   : /โค้ด ตรวจ " + C.one_line(directory, 30))
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /จด (บันทึกเคสที่ซ่อมแล้ว) ----------------
+    def cmd_log(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /จด [อาการ] -> [สาเหตุ/ที่แก้]
+        /จด เคย [คำ]   ค้นเคสที่เคยซ่อม
+        /จด ทั้งหมด     ดูเคสทั้งหมด
+        """
+        import codescan
+
+        text = (arg or "").strip()
+        if not text:
+            return (
+                "จดเคสที่ซ่อมแล้ว 1 บรรทัดครับพี่:\n"
+                "   /จด เว็บร้าน กดบันทึกบิลแล้วค้าง -> localStorage เต็ม ล้างแล้วหาย\n"
+                "   /จด shop build fail -> ลืม commit lock file\n"
+                "\n"
+                "ค้นที่เคยซ่อม: /จด เคย localStorage",
+                False,
+            )
+
+        sub, _, rest = text.partition(" ")
+        if sub.lower() in ("เคย", "search", "หา"):
+            keyword = rest.strip()
+            if not keyword:
+                return "พิมพ์: /จด เคย [คำ]", False
+            hits = codescan.search_cases(keyword)
+            if not hits:
+                return (
+                    f"ยังไม่เคยจดเคสที่เกี่ยวกับ “{keyword}” ครับพี่\n"
+                    f"   ถ้าเจอแล้วจดได้เลย: /จด ... -> ...",
+                    False,
+                )
+            lines = [f"🔧 เคสที่เคยซ่อมใกล้เคียง “{keyword}” ({len(hits)} รายการ)", ""]
+            for case in hits:
+                label = f"[{case['project']}] " if case.get("project") else ""
+                lines.append(f"   {label}{case['symptom']}")
+                if case.get("fix"):
+                    lines.append(f"      → {case['fix']}")
+                lines.append(f"      ({C.age_text(case.get('time'))})")
+                lines.append("")
+            return "\n".join(lines), False
+
+        if sub.lower() in ("ทั้งหมด", "all", "list"):
+            data = codescan.load_cases()
+            if not data["cases"]:
+                return "ยังไม่มีเคสที่จดไว้ครับพี่ — เริ่มด้วย /จด [อาการ] -> [วิธีแก้]", False
+            lines = [f"📓 เคสที่จดไว้ {len(data['cases'])} รายการ", ""]
+            for case in data["cases"][-15:]:
+                label = f"[{case['project']}] " if case.get("project") else ""
+                lines.append(f"   • {label}{C.one_line(case['symptom'], 55)}")
+            if len(data["cases"]) > 15:
+                lines.append(f"   … และอีก {len(data['cases']) - 15} รายการ")
+            return "\n".join(lines), False
+
+        result = codescan.add_case(text)
+        if not result.get("ok"):
+            return f"จดไม่ได้ครับ: {result.get('error')}", False
+        case = result["case"]
+        lines = [f"📓 จดแล้วครับพี่ ({result['total']} เคส)"]
+        if case["project"]:
+            lines.append(f"   โปรเจกต์: {case['project']}")
+        lines.append(f"   อาการ: {C.one_line(case['symptom'], 70)}")
+        if case["fix"]:
+            lines.append(f"   ที่แก้: {C.one_line(case['fix'], 70)}")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ช่องทาง ----------------
+
+    # ---------------- คำสั่ง: /อีซียู (จูน ECU) ----------------
+    def cmd_ecu(self, arg: str = "") -> tuple[str, bool]:
+        """
+        /อีซียู                        วิธีใช้
+        /อีซียู [ไฟล์]                 ดูว่า ECU อะไร + มีอะไรในไฟล์
+        /อีซียู หา [ไฟล์]              หาแผนที่เชื้อเพลิง/ไฟจุด
+        /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตารางเป็นตัวเลข
+        /อีซียู เทียบ [เก่า] [ใหม่]    เปลี่ยนอะไรไปบ้าง
+        /อีซียู ตรวจ [เดิม] [จูน]      ตรวจก่อนแฟลช
+        /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน] บันทึกเฉพาะผลต่างทางเทคนิค
+        /อีซียู ประวัติ                 ดูสรุปผลต่าง (ไม่เก็บ firmware/ECU ID/hash/path)
+        """
+        import ecutune
+
+        text = (arg or "").strip()
+        if not text:
+            return (
+                "ผู้ช่วยจูน ECU ครับพี่ — ทำงานกับไฟล์ .bin/.hex โดยตรง\n"
+                "\n"
+                "   /อีซียู [ไฟล์]                  ดูว่าเป็น ECU อะไร\n"
+                "   /อีซียู หา [ไฟล์]               หาแผนที่น้ำมัน/ไฟจุด\n"
+                "   /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตาราง\n"
+                "   /อีซียู เทียบ [เก่า] [ใหม่]     เปลี่ยนอะไรไปบ้าง\n"
+                "   /อีซียู เทียบ [เก่า] [ใหม่] --xdf [ไฟล์.xdf]  บอกด้วยว่ากระทบตารางไหน\n"
+                "   /อีซียู ตรวจ [เดิม] [จูน]       ตรวจก่อนแฟลช\n"
+                "   /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]  บันทึกเฉพาะผลต่างทางเทคนิค\n"
+                "   /อีซียู ประวัติ                  งานที่เคยทำ\n"
+                "   /อีซียู xdf [ไฟล์.xdf]           อ่านคำจำกัดความตาราง (เลิกเดา!)\n"
+                "   /อีซียู cpu [ไฟล์]              ไฟล์นี้ใช้ CPU อะไร (V850/M16C/H8...)\n"
+                "\n"
+                "อ่านอย่างเดียว — ไม่เขียนทับไฟล์ ECU ของพี่เด็ดขาด",
+                False,
+            )
+
+        sub, _, rest = text.partition(" ")
+        sub_l = sub.lower()
+
+        # --- ประวัติงานจูน ---
+        if sub_l in ("ประวัติ", "history", "log"):
+            sessions = ecutune.load_sessions(C.MEMORY_DIR)
+            if not sessions:
+                return "ยังไม่มีประวัติเทคนิคครับพี่ — ใช้ /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]", False
+            lines = [f"🔧 ประวัติผลต่างทางเทคนิค {len(sessions)} ครั้ง (ไม่เก็บ firmware/ECU ID/hash/ชื่อลูกค้า/path)", ""]
+            for s_ in sessions[-10:]:
+                sm = s_.get("summary", {})
+                lines.append(f"   • ECU diff — {s_.get('when', '-')}")
+                if sm.get("identical"):
+                    lines.append("      (ไฟล์เหมือนเดิม ไม่ได้แก้อะไร)")
+                else:
+                    lines.append(
+                        f"      แก้ {sm.get('diff_bytes', 0):,} ไบต์ / "
+                        f"{sm.get('regions', 0)} ช่วง"
+                        + (f" · ขึ้น {sm['up']}" if sm.get("up") else "")
+                        + (f" · ลง {sm['down']}" if sm.get("down") else "")
+                    )
+            return "\n".join(lines), False
+
+        # --- เทียบสองไฟล์ ---
+        if sub_l in ("เทียบ", "diff", "compare"):
+            parts = _split_paths(rest)
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู เทียบ [ไฟล์เดิม] [ไฟล์ใหม่]", False
+            try:
+                d = ecutune.diff_files(parts[0], parts[1])
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            if d["identical"]:
+                return "✅ สองไฟล์เหมือนกันทุกไบต์ — ไม่มีการแก้ไข", False
+
+            lines = [
+                f"🔍 ต่างกัน {d['diff_bytes']:,} ไบต์ / {len(d['regions'])} ช่วง",
+                "",
+            ]
+
+            # ถ้ามี .xdf ให้บอกด้วยว่า diff ตกในตารางชื่ออะไร (สำคัญมาก)
+            xdf_hint = ""
+            if " --xdf " in " " + text:
+                pass
+            try:
+                xdf_path = None
+                if "--xdf" in text:
+                    tail = text.split("--xdf", 1)[1].strip()
+                    if tail:
+                        xdf_path = tail
+                if xdf_path and os.path.isfile(xdf_path):
+                    import xdf as xdfmod
+
+                    xd = xdfmod.load(xdf_path)
+                    named = []
+                    for g in d["regions"]:
+                        pos = g["offset"]
+                        end = pos + g["length"]
+                        hits = [
+                            t
+                            for t in xd.tables
+                            if t.address < end and t.address + t.size_bytes > pos
+                        ]
+                        # ตารางที่ทับกันได้หลายอัน (เช่น Ignition 1-6 กับ
+                        # Ignition N อยู่ติดกัน) → บอกให้ครบ ไม่เลือกอันเดียว
+                        for t in hits[:4]:
+                            named.append((t.title, g, t))
+                    if named:
+                        lines.append("   กระทบตาราง:")
+                        for title, g, t in named[:8]:
+                            lines.append(
+                                f"      {title}  @{hex(t.address)} "
+                                f"{t.rows}×{t.cols} ({g['direction']})"
+                            )
+                        lines.append("")
+            except Exception:
+                pass  # xdf อ่านไม่ได้ก็ไม่ทำให้ diff พัง
+            for g in d["regions"][:12]:
+                lines.append(
+                    f"   {g['offset_hex']:<10} {g['length']:>4} ไบต์  "
+                    f"{g['old_hex'][:14]} → {g['new_hex'][:14]}  ({g['direction']})"
+                )
+            if len(d["regions"]) > 12:
+                lines.append(f"   … และอีก {len(d['regions']) - 12} ช่วง")
+            if not d["same_size"]:
+                tail = d.get("tail", {})
+                lines.append("")
+                lines.append(
+                    f"   ⚠️ ขนาดไม่เท่ากัน ({d['old_size']:,} vs {d['new_size']:,}) "
+                    + ("— ส่วนเกินเป็น flash ว่าง" if tail.get("fill_only") else "— ตรวจให้ดี")
+                )
+            up = sum(1 for g in d["regions"] if g["direction"] == "ขึ้น")
+            down = sum(1 for g in d["regions"] if g["direction"] == "ลง")
+            if up or down:
+                lines.append("")
+                lines.append(
+                    f"   ทิศทาง: ขึ้น {up} ช่วง · ลง {down} ช่วง"
+                    " (ขึ้น = ค่าเพิ่ม/เติมน้ำมันมากขึ้น)"
+                )
+            return "\n".join(lines), False
+
+        # --- ตรวจก่อนแฟลช ---
+        if sub_l in ("ตรวจ", "check"):
+            parts = _split_paths(rest)
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู ตรวจ [ไฟล์เดิม] [ไฟล์จูน]", False
+            try:
+                r = ecutune.pre_flash_check(parts[0], parts[1])
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            lines = []
+            if r["ok"]:
+                lines.append("✅ ผ่านการตรวจเบื้องต้น — ยังต้องยืนยัน checksum ก่อนแฟลช")
+            else:
+                lines.append("🛑 ห้ามแฟลชตอนนี้ครับพี่:")
+            for b in r["blockers"]:
+                lines.append(f"   - {b}")
+            if r["warnings"]:
+                lines.append("")
+                for w in r["warnings"]:
+                    lines.append(f"   ⚠️ {w}")
+            return "\n".join(lines), False
+
+        # --- บันทึกงานจูน ---
+        if sub_l in ("จด", "save", "record"):
+            parts = _split_paths(rest)
+            split_at = _find_path_pair(parts)
+            if split_at != 0 or len(parts) != 2:
+                return (
+                    "พิมพ์: /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]\n"
+                    "   บันทึกเฉพาะผลต่างทางเทคนิค — ไม่ใส่ชื่อลูกค้า ชื่องาน หรือหมายเหตุ",
+                    False,
+                )
+            old_p, new_p = parts
+            try:
+                rec = ecutune.session_record(old_p, new_p)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+            path = ecutune.save_session(rec, C.MEMORY_DIR)
+            sm = rec["summary"]
+            lines = ["💾 บันทึกสรุปทางเทคนิคแล้วครับพี่ (ไม่เก็บ firmware/ECU ID/hash/ชื่อลูกค้า/path)"]
+            if sm["identical"]:
+                lines.append("   (ไฟล์เหมือนเดิม — ไม่ได้แก้อะไร)")
+            else:
+                lines.append(
+                    f"   แก้ {sm['diff_bytes']:,} ไบต์ / {sm['regions']} ช่วง"
+                )
+            lines.append(f"   เก็บที่: {os.path.basename(path)}")
+            return "\n".join(lines), False
+
+        # --- อ่านตาราง ---
+        if sub_l in ("ตาราง", "table"):
+            parts = rest.split()
+            if len(parts) < 2:
+                return "พิมพ์: /อีซียู ตาราง [ไฟล์] [offset] [ขนาด เช่น 16x16]", False
+            path = parts[0]
+            try:
+                offset = int(parts[1], 0)
+            except ValueError:
+                return f"offset ไม่ถูกต้อง: {parts[1]} (ใส่แบบ 0x20000)", False
+            rows, cols = 16, 16
+            if len(parts) > 2 and "x" in parts[2].lower():
+                try:
+                    rows, cols = (int(x) for x in parts[2].lower().split("x", 1))
+                except ValueError:
+                    return f"ขนาดตารางไม่ถูกต้อง: {parts[2]} (ใส่แบบ 16x16)", False
+            try:
+                table = ecutune.read_table_from_file(path, offset, rows, cols)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านตารางไม่ได้ครับ: {exc}", False
+
+            st = ecutune.table_stats(table)
+            lines = [
+                f"📊 ตาราง {rows}×{cols} @ {hex(offset)}",
+                f"   ต่ำสุด {st['min']:g} · สูงสุด {st['max']:g} · เฉลี่ย {st['avg']:g}",
+                "",
+            ]
+            for row in table[:6]:
+                lines.append("   " + " ".join(f"{v:6.1f}" for v in row[:10]))
+            if rows > 6:
+                lines.append(f"   … อีก {rows - 6} แถว")
+            lines.append("")
+            lines.append(f"   ส่งออก CSV: python3 ecutune.py table {path} --offset {hex(offset)} --csv fuel.csv")
+            return "\n".join(lines), False
+
+        # --- หา map ---
+        if sub_l in ("หา", "maps", "map"):
+            path = rest.strip()
+            if not path:
+                return "พิมพ์: /อีซียู หา [ไฟล์]", False
+            try:
+                r = ecutune.find_maps(path)
+            except ecutune.EcuFileError as exc:
+                return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            if not r["maps"]:
+                return (
+                    f"⚠️ {r['note']}\n"
+                    f"   ไฟล์: {os.path.basename(path)} ({r['size']:,} ไบต์)",
+                    False,
+                )
+
+            lines = [f"🗺️ เจอ {len(r['maps'])} ตารางที่น่าจะเป็นแผนที่", ""]
+            for m in r["maps"][:8]:
+                lines.append(
+                    f"   {m['offset_hex']:<10} {m['rows']}×{m['cols']:<3} "
+                    f"คะแนน {m['score']:<6} ค่า {m['value_min']}-{m['value_max']}"
+                )
+            b = r["best"]
+            lines.append("")
+            lines.append(f"   ใกล้น่าดูสุด: {b['offset_hex']} ({b['rows']}×{b['cols']})")
+            if r["note"]:
+                lines.append(f"   ⚠️ {r['note']}")
+            lines.append("")
+            lines.append(f"   อ่านค่าจริง: /อีซียู ตาราง {path} {b['offset_hex']} {b['rows']}x{b['cols']}")
+            return "\n".join(lines), False
+
+        # --- ตรวจ CPU ของ firmware ---
+        if sub_l in ("cpu", "ซีพียู", "โปรเซสเซอร์"):
+            target = rest.strip()
+            if not target:
+                return "พิมพ์: /อีซียู cpu [ไฟล์ .bin/.hex]", False
+            import cpuid as cpuidmod
+
+            data = None
+            if target.lower().endswith(".hex"):
+                try:
+                    data, _k = ecutune.read_firmware(target)
+                except ecutune.EcuFileError as exc:
+                    return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+            try:
+                r = cpuidmod.detect(target, data)
+            except Exception as exc:
+                return f"ตรวจไม่สำเร็จครับ: {exc}", False
+
+            lines = [f"🔎 {os.path.basename(target)}", ""]
+            lines.extend("   " + x for x in cpuidmod.describe(r))
+
+            if r.get("candidates"):
+                lines.append("")
+                lines.append("   ตัวเลือกอื่นที่ใกล้เคียง:")
+                for c in r["candidates"][1:4]:
+                    if c["score"] > 0:
+                        lines.append(f"      {c['id']:<10} {c['score']:>6.1f}")
+
+            top = r["candidates"][0] if r["candidates"] else None
+            call_item = None
+            if top:
+                for it in top.get("details", []):
+                    if it.get("role") == "call":
+                        call_item = it
+                        break
+            if call_item:
+                lines.append("")
+                lines.append(
+                    f"   หลักฐานสำคัญ: call ตกที่จุดเริ่มฟังก์ชัน "
+                    f"{call_item['hits']} ครั้ง (ถ้าเป็น CPU อื่นคาดว่าแค่ "
+                    f"{call_item['lambda']})"
+                )
+            return "\n".join(lines), False
+
+        # --- อ่าน .xdf (คำจำกัดความตารางจาก TunerPro) ---
+        if sub_l in ("xdf", "เอกซ์ดีเอฟ"):
+            rest = rest.strip()
+            if not rest:
+                return (
+                    "พิมพ์:\n"
+                    "   /อีซียู xdf [ไฟล์.xdf]                 ดูว่ามีตารางอะไรบ้าง\n"
+                    "   /อีซียู xdf [ไฟล์.xdf] หา fuel        ค้นตาราง\n"
+                    "   /อีซียู xdf [ไฟล์.xdf] + [ไฟล์.bin]   อ่านค่าจริงออกมา",
+                    False,
+                )
+            import xdf as xdfmod
+
+            # แยก: xdf path [+ bin path]
+            xpath, binpath = rest, ""
+            if " + " in rest:
+                xpath, binpath = (x.strip() for x in rest.split(" + ", 1))
+            elif "+" in rest and ".bin" in rest:
+                a, _, b = rest.partition("+")
+                if ".xdf" in a.lower() or ".bin" in b.lower():
+                    xpath, binpath = a.strip(), b.strip()
+
+            # path ของพี่มีเว้นวรรค ("XDF อังกฤษ/...") → หาไฟล์จากท้ายประโยค
+            # ไม่ใช่ตัด token แรก (บั๊กเดิม: "อังกฤษ/..." หายไป)
+            find_kw = ""
+            if " หา " in rest:
+                xpath_part, find_kw = rest.rsplit(" หา ", 1)
+                find_kw = find_kw.strip()
+                if " + " in xpath_part:
+                    xpath = xpath_part.split(" + ")[0].strip()
+                else:
+                    xpath = xpath_part.strip()
+            elif " find " in rest:
+                xpath_part, find_kw = rest.rsplit(" find ", 1)
+                find_kw = find_kw.strip()
+                xpath = xpath_part.split(" + ")[0].strip()
+
+            try:
+                d = xdfmod.load(xpath)
+            except xdfmod.XdfError as exc:
+                return f"อ่าน .xdf ไม่ได้ครับ: {exc}", False
+
+            # --- มี .bin → อ่านค่าจริง ---
+            if binpath:
+                try:
+                    fw, _kind = ecutune.read_firmware(binpath)
+                except ecutune.EcuFileError as exc:
+                    return f"อ่าน .bin ไม่ได้ครับ: {exc}", False
+
+                targets = d.find(find_kw) if find_kw else d.tables
+                if not targets:
+                    return f"ไม่เจอตารางที่ชื่อมีคำว่า “{find_kw}” ในไฟล์นี้ครับ", False
+
+                lines = [
+                    f"📘 {os.path.basename(xpath)} + {os.path.basename(binpath)}",
+                    f"   ({d.tables} ตาราง)"
+                    if False
+                    else f"   {len(targets)} ตาราง · ไฟล์ {len(fw):,} ไบต์",
+                    "",
+                ]
+                shown = 0
+                for t in targets[:10]:
+                    try:
+                        r = xdfmod.read_table_data(fw, t)
+                    except xdfmod.XdfError as exc:
+                        lines.append(f"   ❌ {t.title[:26]:<26} {str(exc)[:44]}")
+                        continue
+                    flat = [v for row in r["scaled"] for v in row]
+                    unit = r["units"] or ""
+                    lines.append(
+                        f"   {t.title[:26]:<26} @{r['address_hex']:<8} "
+                        f"{t.rows}×{t.cols:<3} {min(flat):>7.2f}..{max(flat):<8.2f} {unit}"
+                    )
+                    shown += 1
+                    if not r["math_supported"]:
+                        lines.append(f"      ⚠️ สมการ “{r['math']}” ซับซ้อน — แสดงค่าดิบ ไม่แปลง")
+                if len(targets) > shown:
+                    lines.append(f"   … อีก {len(targets) - shown} ตาราง")
+                return "\n".join(lines), False
+
+            # --- ไม่มี .bin → ดูโครงสร้าง + ค้น ---
+            if find_kw:
+                hits = d.find(find_kw)
+                if not hits:
+                    return f"ไม่เจอตารางที่ชื่อมีคำว่า “{find_kw}” ครับ", False
+                lines = [f"🔍 เจอ {len(hits)} ตารางที่มีคำว่า “{find_kw}”", ""]
+                for t in hits[:15]:
+                    lines.append(
+                        f"   {t.title[:30]:<30} @{hex(t.address):<9} "
+                        f"{t.rows}×{t.cols} {t.units}"
+                    )
+                return "\n".join(lines), False
+
+            sm = xdfmod.summarize(d)
+            lines = [
+                f"📘 {os.path.basename(xpath)}  (XDF v{sm['version']})",
+                f"   {sm['tables']} ตาราง · {sm['constants']} ค่าคงที่",
+            ]
+            if sm["categories"]:
+                lines.append(f"   หมวด: {', '.join(sm['categories'][:6])}")
+            lines.append("")
+            for t in d.tables[:14]:
+                lines.append(
+                    f"   {t.title[:28]:<28} @{hex(t.address):<9} {t.rows}×{t.cols} "
+                    f"{t.units or ''}"
+                )
+            if len(d.tables) > 14:
+                lines.append(f"   … อีก {len(d.tables) - 14} ตาราง")
+            lines.append("")
+            lines.append(
+                f"   อ่านค่าจริง: /อีซียู xdf {xpath} + [ไฟล์.bin]"
+            )
+            return "\n".join(lines), False
+
+        # --- ค่าเริ่มต้น: ดูข้อมูลไฟล์ ---
+        path = text
+        try:
+            fp = ecutune.fingerprint(path)
+        except ecutune.EcuFileError as exc:
+            return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
+
+        lines = [
+            f"🔧 {fp['name']} ({fp['kind']})",
+            f"   ขนาด: {fp['size']:,} ไบต์ — {fp['standard_class']}",
+            f"   md5 : {fp['md5']}",
+        ]
+        ids = [i for i in fp["ecu_ids"] if i["confidence"] >= 75]
+        if ids:
+            lines.append("   ECU-ID:")
+            for i in ids[:4]:
+                lines.append(f"      {i['value']} @ {i['offset_hex']}")
+            # ค้นในคลังความรู้
+            for i in ids[:4]:
+                known = ecutune.lookup_ecu(i["value"])
+                if known:
+                    lines.append(f"      → {known['model']} (รู้จักในคลัง)")
+        elif fp["ecu_ids"]:
+            lines.append("   ECU-ID ที่เดาได้ (ยังไม่ยืนยัน):")
+            for i in fp["ecu_ids"][:3]:
+                lines.append(f"      {i['value']} @ {i['offset_hex']} (เดา)")
+        else:
+            lines.append("   ⚠️ ไม่พบ ECU-ID — บอกไม่ได้ว่าเป็น ECU รุ่นไหน")
+
+        lines.append("")
+        lines.append(f"   หาแผนที่: /อีซียู หา {path}")
+        return "\n".join(lines), False
+
+    def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
+        import future
+
+        rows = future.channel_status()
+        lines = ["📡 ช่องทางการเรียนรู้ของผมตอนนี้", ""]
+        label = {"ready": "✅ พร้อม", "not_configured": "⏳ รอต่อ API", "partial": "🟡 ต่อได้บางส่วน"}
+        for row in rows:
+            lines.append(f"   {label.get(row['status'], row['status'])}  —  {row['channel']}")
+        lines.append("")
+        lines.append("   ช่องทางที่พร้อมแล้วใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์")
+        lines.append("   ต่อ API ทีหลังได้ที่ future.py (มีช่อง '# >>> ต่อ API ที่นี่' กำกับไว้)")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /ออก ----------------
+    def cmd_exit(self, arg: str = "") -> tuple[str, bool]:
+        self.save_all()
+        return f"บันทึกทุกอย่างเรียบร้อยแล้วครับพี่ 🙏 แล้วเจอกันใหม่ครับ — {C.AI_NAME}", True
+
+    # ===========================================================
+    # งานที่ค้าง (pending): ยืนยัน/ตอบคำถามที่ AI ถามไว้
+    # ===========================================================
+    def _handle_pending_flow(self, text: str) -> str | None:
+        """
+        จัดการ "งานที่ค้าง" อย่างระวัง — ห้ามแย่งข้อความของพี่บอยไปผิดวัตถุประสงค์
+
+        กติกา:
+        - pending kind=update          → จบได้เมื่อพิมพ์คำยืนยัน/ยกเลิกเท่านั้น
+        - pending kind=teach + awaiting_answer=True
+              (พี่พิมพ์ "/สอน X =" แล้วยังไม่ใส่คำตอบ) → ข้อความถัดไปคือคำตอบ
+        - pending kind=teach ที่ไม่ได้รอคำตอบ → ถ้าพี่เปลี่ยนเรื่อง ให้ทิ้ง pending
+          แล้วให้สมองตอบตามปกติ (ไม่จับข้อความมาเป็นคำตอบมั่ว)
+        คืน None ถ้าไม่เกี่ยวกับงานค้าง
+        """
+        pending = self.db["memory"].get("pending")
+        if not pending:
+            return None
+
+        low = text.lower()
+        is_confirm = any(word in low for word in C.CONFIRM_WORDS) and len(text) <= 30
+        is_cancel = any(word in low for word in ("ยกเลิก", "ไม่ต้อง", "ช่างมัน", "ลบทิ้ง", "ไม่เอา"))
+
+        if is_cancel:
+            learner.cancel_pending(self.db)
+            return "ยกเลิกแล้วครับพี่ ไม่ได้บันทึกอะไรเพิ่ม"
+
+        # --- กำลังรอ "คำตอบ" ที่พี่พิมพ์ค้างไว้ (/สอน X =) ---
+        if pending.get("kind") == "teach" and pending.get("awaiting_answer"):
+            if is_confirm:
+                result = learner.confirm_pending(self.db)
+                item = result.get("item") or {}
+                if result.get("ok"):
+                    return f"จำแล้วครับพี่ 🧠 หัวข้อ “{item.get('topic', '')}”"
+                return "ยังไม่มีคำตอบให้บันทึกครับพี่"
+            if len(text) < 3:
+                return None
+
+            # ข้อความนี้คือคำตอบ → ขอยืนยันก่อนบันทึก
+            pending["new_answer"] = text
+            pending["awaiting_answer"] = False
+            pending["confidence"] = 90
+            self.db["memory"]["pending"] = pending
+            storage.save_memory(self.db["memory"])
+            return (
+                "โอเคครับพี่ ผมจะจำว่า:\n"
+                f"   หัวข้อ: {C.one_line(pending.get('topic') or pending.get('question', ''), 60)}\n"
+                f"   คำตอบ: {C.one_line(text, 100)}\n"
+                "   ยืนยันไหมครับ? พิมพ์ /ยืนยัน (หรือ /ยกเลิก)"
+            )
+
+        # --- เสนอแก้ไข (kind=update) ---
+        if pending.get("kind") == "update":
+            if is_confirm:
+                result = learner.confirm_pending(self.db)
+                item = result.get("item") or {}
+                return f"บันทึกแล้วครับพี่ ✅ “{item.get('topic', '')}” อัปเดตเรียบร้อย"
+            if pending.get("new_answer"):
+                # ยังไม่ยืนยัน แต่พี่พิมพ์เรื่องอื่น → ปล่อยให้ตอบปกติ (เก็บ pending ไว้)
+                return None
+            learner.cancel_pending(self.db)
+            return None
+
+        # --- pending แบบอื่นที่ไม่ได้รอคำตอบ: ทิ้งไป ไม่แย่งข้อความ ---
+        self.db["memory"]["pending"] = None
+        storage.save_memory(self.db["memory"])
+        return None
+
+    # ---------------- ตัวช่วย ----------------
+    def _autosave_quiet(self) -> None:
+        """บันทึกข้อมูลหลังแก้ (กลืน error ไว้ ไม่ให้โปรแกรมค้าง)"""
+        try:
+            storage.save_knowledge(self.db["knowledge"])
+            storage.save_skills(self.db["skills"])
+            storage.save_user(self.db["user"])
+        except storage.StorageError as exc:
+            say(Paint.red(f"⚠️ บันทึกไม่สำเร็จ: {exc}"))
+
+
+# ===============================================================
+# ตัวช่วยแยกข้อความคำสั่ง
+# ===============================================================
+def _split_teach(arg: str) -> tuple[str, str]:
+    """
+    แยก '/สอน [หัวข้อ] = [ความรู้]'
+    รองรับ: = , => , : (เฉพาะเมื่อ : อยู่ต้นบรรทัดแรก), ขึ้นบรรทัดใหม่
+    ถ้าไม่มีตัวคั่นเลย → หัวข้อ = ทั้งข้อความ, คำตอบ = ว่าง (ไปขอคำตอบต่อ)
+    """
+    text = str(arg or "").strip()
+    if not text:
+        return "", ""
+
+    # ใช้ตัวคั่นตัวแรกที่เจอ (= ก่อน, แล้วค่อย : )
+    for separator in ("=", "＝", "=>"):
+        if separator in text:
+            topic, _, answer = text.partition(separator)
+            return learner.clean_topic(topic), learner.clean_teach_text(answer)
+
+    # "หัวข้อ : คำตอบ" — ใช้เฉพาะเมื่อมี : ในบรรทัดแรก
+    first_line, _, rest = text.partition("\n")
+    if ":" in first_line or "：" in first_line:
+        topic, _, answer_start = first_line.replace("：", ":").partition(":")
+        answer = (answer_start + ("\n" + rest if rest else "")).strip()
+        return learner.clean_topic(topic), learner.clean_teach_text(answer)
+
+    # ไม่มีตัวคั่น → ถือว่าทั้งก้อนเป็นหัวข้อ
+    return learner.clean_topic(text), ""
+
+
+def _split_skill(rest: str) -> tuple[str, str]:
+    """แยก 'ชื่อสกิล : ขั้นตอน' (ขั้นตอนอาจอยู่บรรทัดถัดไป)"""
+    text = str(rest or "").strip()
+    for separator in (":", "：", "=", "=>"):
+        if separator in text:
+            name, _, steps = text.partition(separator)
+            return learner.clean_topic(name), steps.strip()
+    first_line, _, rest_lines = text.partition("\n")
+    return learner.clean_topic(first_line), rest_lines.strip()
+
+
+def _split_isan_fields(raw: str) -> tuple[str, dict[str, str], str]:
+    """แยกค่าหลักกับ metadata ที่เจ้าของระบุ เช่น พื้นที่/บริบท"""
+    parts = str(raw or "").split("|")
+    value = parts[0].strip()
+    options: dict[str, str] = {}
+    region_keys = {"พื้นที่", "จังหวัด", "ถิ่น", "region"}
+    context_keys = {"บริบท", "context"}
+    for part in parts[1:]:
+        key, separator, item = part.partition("=")
+        if not separator or not key.strip() or not item.strip():
+            return value, {}, "รูปแบบตัวเลือกไม่ถูกต้อง ใช้ `| พื้นที่=...` หรือ `| บริบท=...` ครับ"
+        normalized_key = key.strip().casefold()
+        if normalized_key in region_keys:
+            field = "region"
+        elif normalized_key in context_keys:
+            field = "context"
+        else:
+            return value, {}, f"ไม่รู้จักตัวเลือก `{key.strip()}` — ใช้เฉพาะ พื้นที่ หรือ บริบท ครับ"
+        normalized_value = " ".join(item.split())
+        if field in options and options[field].casefold() != normalized_value.casefold():
+            return value, {}, f"ระบุ {key.strip()} ซ้ำกันคนละค่า — ยังไม่ได้บันทึกครับ"
+        options[field] = normalized_value
+    return value, options, ""
+
+
+def _closest_command(name: str) -> str | None:
+    """เดาคำสั่งที่ใกล้เคียง (พิมพ์ผิด)"""
+    from difflib import SequenceMatcher
+
+    best: tuple[float, str] | None = None
+    for candidate in COMMANDS:
+        ratio = SequenceMatcher(None, name, candidate).ratio()
+        if ratio >= 0.7 and (best is None or ratio > best[0]):
+            best = (ratio, candidate)
+    return best[1] if best else None
+
+
+# ===============================================================
+# ตารางคำสั่ง (ทุกคำสั่งลงทะเบียนที่นี่)
+# ===============================================================
+COMMANDS = {
+    # หลัก
+    "help": App.cmd_help,
+    "ช่วยเหลือ": App.cmd_help,
+    "commands": App.cmd_help,
+    # การเรียนรู้
+    "สอน": App.cmd_teach,
+    "teach": App.cmd_teach,
+    "learn": App.cmd_teach,
+    "อีสาน": App.cmd_isan,
+    "isan": App.cmd_isan,
+    "จำไว้ว่า": App.cmd_remember,
+    "จำไว้": App.cmd_remember,
+    "remember": App.cmd_remember,
+    "เรียนรู้จากไฟล์": App.cmd_learn_file,
+    "เรียนรู้จากโฟลเดอร์": App.cmd_learn_dir,
+    "ingest": App.cmd_learn_file,
+    # ค้นความจำ
+    "ถาม": App.cmd_ask,
+    "ask": App.cmd_ask,
+    "จำอะไรได้บ้าง": App.cmd_list,
+    "list": App.cmd_list,
+    "หัวข้อ": App.cmd_list,
+    "โปรไฟล์": App.cmd_profile,
+    "profile": App.cmd_profile,
+    "รอสอน": App.cmd_pending_questions,
+    "ยังไม่รู้": App.cmd_pending_questions,
+    "unknown": App.cmd_pending_questions,
+    # แก้ไข
+    "แก้": App.cmd_fix,
+    "fix": App.cmd_fix,
+    "ลืม": App.cmd_forget,
+    "forget": App.cmd_forget,
+    "ยืนยัน": App.cmd_confirm,
+    "confirm": App.cmd_confirm,
+    "ยกเลิก": App.cmd_cancel,
+    "cancel": App.cmd_cancel,
+    # สรุป/สำรอง
+    "สรุปวันนี้": App.cmd_summary,
+    "สรุปสิ่งที่เรียนรู้วันนี้": App.cmd_summary,
+    "สรุป": App.cmd_summary,
+    "summary": App.cmd_summary,
+    "ข่าว": App.cmd_finance_news,
+    "ข่าวการเงิน": App.cmd_finance_news,
+    "news": App.cmd_finance_news,
+    "osiris": App.cmd_osiris,
+    "world": App.cmd_osiris,
+    "สถานการณ์": App.cmd_osiris,
+    "status": App.cmd_status,
+    "สถานะ": App.cmd_status,
+    "export": App.cmd_export,
+    "สำรอง": App.cmd_export,
+    # อื่น ๆ
+    "คิด": App.cmd_think,
+    "think": App.cmd_think,
+    "cleanup": App.cmd_cleanup,
+    "ล้างชั่วคราว": App.cmd_cleanup,
+    "shell": App.cmd_shell,
+    "รัน": App.cmd_shell,
+    "นโยบาย": App.cmd_policy,
+    "policy": App.cmd_policy,
+    # ช่องทางอนาคต
+    "วาดรูป": App.cmd_draw,
+    "draw": App.cmd_draw,
+    "แต่งเพลง": App.cmd_music,
+    "music": App.cmd_music,
+    "ช่องทาง": App.cmd_channels,
+    "channels": App.cmd_channels,
+    # คลาวด์
+    "คลาวด์": App.cmd_cloud,
+    "cloud": App.cmd_cloud,
+    "sync": App.cmd_cloud,
+    # คลังข้อมูล (ช่วงสร้างฐานข้อมูล)
+    "คลัง": App.cmd_vault,
+    "vault": App.cmd_vault,
+    "corpus": App.cmd_vault,
+    # แก้ปัญหาเว็บ/แอพ
+    "โค้ด": App.cmd_code,
+    "code": App.cmd_code,
+    "จด": App.cmd_log,
+    "log": App.cmd_log,
+    "เคส": App.cmd_log,
+    # จูน ECU
+    "อีซียู": App.cmd_ecu,
+    "ecu": App.cmd_ecu,
+    "ออก": App.cmd_exit,
+    "exit": App.cmd_exit,
+    "quit": App.cmd_exit,
+}
+
+
+
+
+def _find_path_pair(tokens: list[str]) -> int | None:
+    """
+    หาตำแหน่งที่ไฟล์สองไฟล์ติดกันใน tokens
+
+    หาไฟล์สอง path ที่ติดกัน เพื่อยืนยันคำสั่งบันทึกผลต่างทางเทคนิค
+
+    ตัวอย่าง:
+        ["old.bin", "tuned.bin"] → 0
+
+    ถ้าไม่มีไฟล์ที่มีจริง ให้ถอยไปใช้สองตัวสุดท้าย
+    """
+    if len(tokens) < 2:
+        return None
+    for i in range(len(tokens) - 1):
+        if os.path.isfile(tokens[i]) and os.path.isfile(tokens[i + 1]):
+            return i
+    if len(tokens) >= 2:
+        return len(tokens) - 2
+    return None
+
+
+def _split_paths(text: str) -> list[str]:
+    """
+    แยก argument ที่เป็น path ออกจากกัน
+
+    `/อีซียู เทียบ a.bin b.bin`        → ["a.bin", "b.bin"]
+    `/อีซียู เทียบ "my file.bin" b.bin` → ["my file.bin", "b.bin"]
+    """
+    import shlex
+
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+# ===============================================================
+# ลูปหลัก
+# ===============================================================
+def run_cli(db: dict) -> int:
+    banner(db)
+    say(Paint.gray("🌐 กำลังโหลด OSIRIS briefs และ public map layers สำหรับ session นี้..."))
+    app = App(db)
+    say(Paint.gray("  " + osiris.startup_status(app.osiris_context)))
+    say("")
+
+    try:
+        while True:
+            try:
+                line = input(Paint.green("พี่บอย ▸ "))
+            except EOFError:
+                say("")
+                app.cmd_exit()
+                say(Paint.gray("(จบการทำงาน — บันทึกข้อมูลแล้วครับ)"))
+                return 0
+            except KeyboardInterrupt:
+                say("")
+                ai_say("ปิดโปรแกรมด้วย Ctrl+C ครับ — ผมบันทึกข้อมูลให้แล้ว")
+                app.cmd_exit()
+                return 0
+
+            line = line.strip()
+            if not line:
+                continue
+
+            try:
+                reply, should_exit = app.handle(line)
+            except Exception as exc:  # noqa: BLE001 — CLI ต้องไม่ตายทั้ง session
+                reply, should_exit = (
+                    f"⚠️ ผมเจอข้อผิดพลาดครับพี่: {type(exc).__name__}: {exc}\n"
+                    "   ข้อมูลเดิมยังอยู่ครบ ลองพิมพ์คำสั่งอีกครั้งได้เลย",
+                    False,
+                )
+                if os.environ.get("AI_AGAIN_DEBUG"):
+                    import traceback
+
+                    traceback.print_exc()
+
+            if reply:
+                ai_say(reply)
+            if should_exit:
+                return 0
+            say("")
+    finally:
+        app.save_all()
+
+
+# ===============================================================
+# โหมดไม่โต้ตอบ (ใช้เทส/สคริปต์)
+# ===============================================================
+def run_once(db: dict, text: str) -> int:
+    app = App(db)
+    reply, _ = app.handle(text)
+    ai_say(reply)
+    app.save_all()
+    return 0
+
+
+def run_selftest(db: dict) -> int:
+    """ทดสอบตัวเองทั้งระบบ โดยไม่แตะข้อมูลจริง (ใช้ db ชั่วคราว)"""
+    import selftest
+
+    return selftest.run()
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="AI Again v2 — Self-Learning AI สำหรับ Motorboy Studio",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
+               "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"",
+    )
+    parser.add_argument("--once", metavar="คำถาม", help="ถามครั้งเดียวแล้วจบ")
+    parser.add_argument("--teach", metavar="หัวข้อ=คำตอบ", help="สอนความรู้แล้วจบ")
+    parser.add_argument("--status", action="store_true", help="แสดงสถิติแล้วจบ")
+    parser.add_argument("--export", action="store_true", help="สำรองข้อมูลแล้วจบ")
+    parser.add_argument("--selftest", action="store_true", help="ทดสอบตัวเองทั้งระบบ")
+    parser.add_argument("--memory", metavar="โฟลเดอร์", help="ใช้โฟลเดอร์ข้อมูลอื่น")
+    args = parser.parse_args(argv)
+
+    # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
+    if args.memory:
+        C.MEMORY_DIR = os.path.abspath(os.path.expanduser(args.memory))
+        C.MEMORY_PATH = os.path.join(C.MEMORY_DIR, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(C.MEMORY_DIR, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(C.MEMORY_DIR, "skills.json")
+        C.USER_PATH = os.path.join(C.MEMORY_DIR, "user.json")
+        C.BACKUP_PATH = os.path.join(C.MEMORY_DIR, "knowledge_backup.txt")
+        C.ensure_memory_dir()
+
+    if args.selftest:
+        return run_selftest(None)
+
+    # จอง lock ก่อนโหลดข้อมูลและก่อนทุกโหมดที่อาจเขียนไฟล์
+    if not storage.acquire_lock():
+        print("⚠️ AI Again เปิดอยู่หรือมี lock ค้าง — ไม่เขียนทับข้อมูลครับ", file=sys.stderr)
+        return 2
+
+    db = None
+    try:
+        db = storage.load_all()
+        try:
+            cleanup_report = maintenance.cleanup_stale_artifacts(
+                min_age_seconds=maintenance.STARTUP_MIN_AGE_SECONDS,
+            )
+            if cleanup_report["removed_count"]:
+                say(
+                    f"🧹 ล้างไฟล์ชั่วคราวเก่าของ AI Again "
+                    f"{cleanup_report['removed_count']} ไฟล์ "
+                    f"({maintenance.format_size(cleanup_report['removed_bytes'])})"
+                )
+        except Exception:  # noqa: BLE001 — cleanup is maintenance, not a startup dependency
+            pass
+        db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
+
+        if args.once:
+            return run_once(db, args.once)
+        if args.teach:
+            return run_once(db, "/สอน " + args.teach)
+        if args.status:
+            app = App(db, osiris_context=None)
+            ai_say(app.cmd_status()[0])
+            app.save_all()
+            return 0
+        if args.export:
+            app = App(db, osiris_context=None)
+            ai_say(app.cmd_export()[0])
+            app.save_all()
+            return 0
+        return run_cli(db)
+    except KeyboardInterrupt:
+        say("")
+        say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
+        if db is not None:
+            storage.save_all(db)
+        return 0
+    finally:
+        storage.release_lock()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

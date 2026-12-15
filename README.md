@@ -30,6 +30,7 @@
 
 - 👉 [motorboy-studio-again](https://github.com/sirisakboy/motorboy-studio-again) - บ้านของ AI Again
 - 👉 [AI Again](https://github.com/sirisakboy/motorboy-studio-again) - สมองกลาง AI ของผม
+- 👉 [AI Again v2](ai_again/) - **AI ที่เรียนรู้ได้จริง** รันใน Termux มือถือ สอนได้ทุกวัน จำได้ไม่ลืม ([คู่มือภาษาไทย](ai_again/README.md))
 
 ---
 
