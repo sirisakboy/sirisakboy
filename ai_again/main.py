@@ -33,8 +33,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import brain as brain_mod
 import commands
 import config as C
+import finance_news
 import ingester
+import isan
 import learner
+import maintenance
+import osiris
 import storage
 
 # ---------------------------------------------------------------
@@ -98,12 +102,22 @@ def banner(db: dict) -> None:
 
 
 # ===============================================================
-# ตัวจัดการสถานะ (db + brain + dirty flag)
+# ตัวจัดการสถานะ (db + brain + session context จาก cache/live OSIRIS)
 # ===============================================================
+_LOAD_OSIRIS_CONTEXT = object()
+
+
 class App:
-    def __init__(self, db: dict):
+    def __init__(self, db: dict, osiris_context=_LOAD_OSIRIS_CONTEXT):
         self.db = db
-        self.brain = brain_mod.Brain(db)
+        if osiris_context is _LOAD_OSIRIS_CONTEXT:
+            try:
+                # Load cached/fresh briefs and the selected public map layers once at startup.
+                osiris_context = osiris.fetch_session_snapshot()
+            except Exception:  # noqa: BLE001 — optional live data must not prevent startup
+                osiris_context = osiris.empty_session_context("unavailable")
+        self.osiris_context = osiris_context
+        self.brain = brain_mod.Brain(db, session_context=osiris_context)
 
     # ---------- บันทึก ----------
     def save_all(self) -> None:
@@ -156,6 +170,10 @@ class App:
         # ---------- 5) เข้าสมอง (ULTRATHINK) ----------
         thought = self.brain.think(text)
         reply = thought["reply"]
+
+        # OSIRIS material is a temporary session context, never chat/learner memory.
+        if thought.get("session_context"):
+            return reply, False
 
         # ถ้า AI ถามให้สอน → ตั้ง pending ไว้รอคำตอบของพี่บอย
         if thought["needs_teaching"]:
@@ -211,6 +229,9 @@ class App:
                 ("/สอน [หัวข้อ] = [ความรู้]", "สอนความรู้ใหม่ (หัวข้อซ้ำ = อัปเดตของเดิม)"),
                 ("/สอน สกิล [ชื่อ] : [ขั้นตอน]", "สอนสกิลเป็นขั้น ๆ เช่น 1. 2. 3."),
                 ("/จำไว้ว่า [ข้อความ]", "จำเร็ว ๆ (ถ้ามี = จะแยกหัวข้อ/คำตอบ)"),
+                ("/อีสาน สอน [วลี] = [ความหมายไทย]", "เรียนจากคำที่เจ้าของยืนยัน; ไม่เดาคำแปล"),
+                ("/อีสาน แปล [วลี]", "ค้นคำตรงตัวจาก memory/isan.json"),
+                ("/อีสาน รายการ", "ดูคำที่สอนแล้ว"),
                 ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
                 ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
@@ -226,6 +247,14 @@ class App:
                 ("/จด [อาการ] -> [ที่แก้]", "จดเคสที่ซ่อมแล้ว 1 บรรทัด"),
                 ("/จด เคย [คำ]", "ค้นเคสที่เคยซ่อม"),
             ]),
+            ("📰 ข่าวเศรษฐกิจ/การเงิน", [
+                ("/ข่าว [คำค้น]", "ดึงข่าว RSS ไทย + โลก; คัดคริปโตออก; กรองคำค้นในเครื่อง"),
+                ("/news [คำค้น]", "คำสั่งภาษาอังกฤษแทน /ข่าว; ไม่บันทึกข่าวลงคลังความจำ"),
+            ]),
+            ("🌐 สถานการณ์โลก/ไทย (OSIRIS)", [
+                ("/osiris [global|thailand|layers]", "ดู brief และชั้นข้อมูลที่เลือก; brief cache แยกอายุไม่เกิน 48 ชม.; ไม่บันทึกลงความจำ"),
+                ("/world", "alias สำหรับดู snapshot OSIRIS ทั้งโลก ไทย และ map layers"),
+            ]),
             ("🔎 การค้นความจำ", [
                 ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
                 ("/จำอะไรได้บ้าง", "ดูรายการหัวข้อทั้งหมด"),
@@ -235,6 +264,7 @@ class App:
             ("✏️ แก้ไข/ลบ", [
                 ("/แก้ [หัวข้อ] = [คำตอบใหม่]", "ขอแก้ความรู้ (ต้องยืนยันก่อนทับ)"),
                 ("/ลืม [หัวข้อ]", "ลบความรู้นั้นออกจากสมอง"),
+                ("/ลืม อีสาน [รหัส/วลี]", "ลบคำจากคลังอีสานแบบตรงตัวเท่านั้น"),
                 ("/ยืนยัน", "ยืนยันงานที่ค้าง (เช่น คำตอบที่เพิ่งสอน)"),
                 ("/ยกเลิก", "ยกเลิกงานที่ค้าง ไม่บันทึกอะไร"),
             ]),
@@ -245,7 +275,8 @@ class App:
             ]),
             ("🛡️ อื่น ๆ", [
                 ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
-                ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist"),
+                ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ AI Again สร้างเอง"),
+                ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist; rm ทั่วไปยังถูกบล็อก"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูช่องทางการเรียนรู้ที่พร้อม/รอต่อ API"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
@@ -348,6 +379,137 @@ class App:
             f"   (ความมั่นใจ {item['confidence']}% | ความรู้ทั้งหมด {stats['knowledge']} เรื่อง)",
             False,
         )
+
+    # ---------------- คำสั่ง: /อีสาน ----------------
+    def cmd_isan(self, arg: str = "") -> tuple[str, bool]:
+        """สอน/ค้นคำอีสานจากข้อมูลเจ้าของเท่านั้น; ไม่แปลด้วยการเดาหรือคำใกล้เคียง"""
+        sub, _, rest = arg.partition(" ")
+        sub_key = sub.strip().casefold()
+        rest = rest.strip()
+        help_text = (
+            "คลังภาษาอีสานเรียนจากคำที่พี่สอนเองเท่านั้นครับ — ยังไม่มีคำตั้งต้นและไม่เดา\n"
+            "   /อีสาน สอน [คำ/วลี] = [ความหมายภาษาไทย]\n"
+            "   /อีสาน สอน [คำ/วลี] = [ความหมาย] | พื้นที่=[ถิ่น] | บริบท=[บริบท]\n"
+            "   /อีสาน แปล [คำ/วลี] [| พื้นที่=... | บริบท=...]\n"
+            "   /อีสาน ค้น [คำหรือความหมาย]   |   /อีสาน รายการ\n"
+            "   ลบเฉพาะเมื่อสั่ง: /ลืม อีสาน [รหัส/วลี]"
+        )
+        if sub_key in ("", "help", "ช่วยเหลือ", "วิธีใช้"):
+            return help_text, False
+
+        try:
+            if sub_key in ("สอน", "teach", "learn"):
+                phrase, separator, raw_fields = rest.partition("=")
+                if not separator:
+                    return help_text, False
+                meaning, options, error = _split_isan_fields(raw_fields)
+                if error or not phrase.strip() or not meaning:
+                    return error or help_text, False
+                result = isan.teach(
+                    phrase,
+                    meaning,
+                    region=options.get("region", ""),
+                    context=options.get("context", ""),
+                    memory_dir=C.MEMORY_DIR,
+                )
+                if result["status"] == "created":
+                    entry = result["entry"]
+                    details = []
+                    if entry.get("region"):
+                        details.append(f"พื้นที่: {entry['region']}")
+                    if entry.get("context"):
+                        details.append(f"บริบท: {entry['context']}")
+                    suffix = " | ".join(details)
+                    return (
+                        f"บันทึกตามที่พี่สอนแล้วครับ: {entry['phrase']} = {entry['meaning_th']}\n"
+                        f"   รหัส {entry['id']} · เก็บใน memory/isan.json"
+                        + (f" · {suffix}" if suffix else "")
+                        + "\n   ใช้แปลแบบตรงตัว: /อีสาน แปล [คำ/วลี]",
+                        False,
+                    )
+                if result["status"] == "unchanged":
+                    entry = result["entry"]
+                    return f"มีคู่นี้อยู่แล้วครับพี่ ไม่ได้เขียนทับ: {entry['phrase']} = {entry['meaning_th']}", False
+                if result["status"] == "conflict":
+                    entry = result["entry"]
+                    return (
+                        f"คำนี้มีความหมายเดิมอยู่แล้วครับ: {entry['phrase']} = {entry['meaning_th']}\n"
+                        f"   ผมไม่ทับเงียบ ๆ; ถ้าจะเปลี่ยน ให้สั่ง /ลืม อีสาน {entry['id']} แล้วสอนใหม่",
+                        False,
+                    )
+                if result["status"] == "needs_context":
+                    return (
+                        "มีคำสะกดเดียวกันหลายรายการ จึงยังไม่บันทึกครับ\n"
+                        "   ระบุพื้นที่หรือบริบท เช่น `| พื้นที่=[ถิ่น]` หรือ `| บริบท=[ความหมายเฉพาะ]`",
+                        False,
+                    )
+                return f"บันทึกไม่ได้ครับพี่: {result.get('error', 'ข้อมูลไม่ครบ')}", False
+
+            if sub_key in ("แปล", "translate", "lookup"):
+                phrase, options, error = _split_isan_fields(rest)
+                if error:
+                    return error, False
+                if not phrase:
+                    return "พิมพ์: /อีสาน แปล [คำ/วลี]", False
+                result = isan.lookup(
+                    phrase,
+                    region=options.get("region", ""),
+                    context=options.get("context", ""),
+                    memory_dir=C.MEMORY_DIR,
+                )
+                if result["status"] == "found":
+                    entry = result["entry"]
+                    details = []
+                    if entry.get("region"):
+                        details.append(f"พื้นที่: {entry['region']}")
+                    if entry.get("context"):
+                        details.append(f"บริบท: {entry['context']}")
+                    suffix = f" ({' | '.join(details)})" if details else ""
+                    return f"จากคลังที่พี่สอน: {entry['phrase']} = {entry['meaning_th']}{suffix}", False
+                if result["status"] == "ambiguous":
+                    lines = ["คำนี้มีหลายรายการ ผมไม่เลือกความหมายเองครับ — ระบุพื้นที่/บริบทเพิ่ม:"]
+                    for entry in result["matches"][:10]:
+                        label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                        lines.append(f"   • {entry['id']}: {entry['meaning_th']}" + (f" ({label})" if label else ""))
+                    lines.append("   รูปแบบ: /อีสาน แปล [คำ] | พื้นที่=[ถิ่น] | บริบท=[บริบท]")
+                    return "\n".join(lines), False
+                return (
+                    f"ยังไม่มีคำแปลตรงตัวของ “{phrase}” ในคลังครับ ผมจะไม่เดา\n"
+                    f"   ถ้าพี่ทราบ สอนด้วย: /อีสาน สอน {phrase} = [ความหมายภาษาไทย]",
+                    False,
+                )
+
+            if sub_key in ("ค้น", "search"):
+                if not rest:
+                    return "พิมพ์: /อีสาน ค้น [คำหรือความหมาย]", False
+                entries = isan.search(rest, memory_dir=C.MEMORY_DIR)
+                if not entries:
+                    return "ไม่พบรายการที่ตรงกับข้อความค้นหาครับ (ยังไม่เดาคำใกล้เคียง)", False
+                lines = [f"พบในคลังภาษาอีสาน {len(entries)} รายการ:"]
+                for entry in entries[:15]:
+                    label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                    lines.append(
+                        f"   • {entry['id']}: {entry['phrase']} = {entry['meaning_th']}"
+                        + (f" ({label})" if label else "")
+                    )
+                return "\n".join(lines), False
+
+            if sub_key in ("รายการ", "list"):
+                entries = isan.load(C.MEMORY_DIR)["entries"]
+                if not entries:
+                    return "คลังภาษาอีสานยังว่างครับ — เริ่มสอนด้วย /อีสาน สอน [คำ/วลี] = [ความหมายภาษาไทย]", False
+                lines = [f"คำ/วลีที่พี่สอนแล้ว {len(entries)} รายการ:"]
+                for entry in entries[-20:]:
+                    label = " | ".join(x for x in (entry.get("region"), entry.get("context")) if x)
+                    lines.append(
+                        f"   • {entry['id']}: {entry['phrase']} = {entry['meaning_th']}"
+                        + (f" ({label})" if label else "")
+                    )
+                return "\n".join(lines), False
+
+            return help_text, False
+        except (isan.IsanDataError, storage.StorageError, OSError) as exc:
+            return f"คลังภาษาอีสานอ่าน/บันทึกไม่ได้ครับ: {exc}", False
 
     # ---------------- คำสั่ง: /ถาม ----------------
     def cmd_ask(self, arg: str) -> tuple[str, bool]:
@@ -554,14 +716,104 @@ class App:
         lines.append(f"รวมวันนี้ {summary['total']} รายการครับพี่ 💪")
         return "\n".join(lines), False
 
+    # ---------------- คำสั่ง: /ข่าว ----------------
+    def cmd_finance_news(self, arg: str = "") -> tuple[str, bool]:
+        """ดึงข่าวเศรษฐกิจ/การเงินจาก RSS ที่กำหนดไว้และแสดงแหล่งอ้างอิง"""
+        query = finance_news.sanitize_query(arg)
+        try:
+            result = finance_news.fetch_news(query)
+        except Exception as exc:  # noqa: BLE001 — ข่าวภายนอกต้องไม่ทำให้ CLI ล่ม
+            return (
+                "⚠️ ดึงข่าวไม่สำเร็จครับ: " + C.one_line(f"{type(exc).__name__}: {exc}", 180)
+                + "\n   ลองอีกครั้งภายหลังได้; คำค้นไม่ได้ถูกส่งไปกับ URL ครับ",
+                False,
+            )
+
+        lines = [
+            "📰 ข่าวเศรษฐกิจ/การเงินจาก RSS",
+            "   ขอบเขต: ไทย + โลก | ไม่รวมข่าวคริปโต",
+            "   พาดหัว/คำโปรยคงภาษาต้นทาง; การวิเคราะห์ด้านล่างเป็น keyword ไม่ใช่คำแปลอัตโนมัติ",
+        ]
+        if query:
+            lines.append(f"   คำค้น: {C.one_line(query, 100)} (กรองในเครื่องเท่านั้น)")
+        lines.append(
+            f"   พบ {result.get('matched_count', len(result.get('articles', [])))} รายการ"
+            + (f" จาก {result.get('fetched_count', 0)} ข่าวในฟีด" if result.get("fetched_count") else "")
+        )
+        if result.get("from_cache"):
+            lines.append("   ใช้สำเนาชั่วคราวในหน่วยความจำ (อายุไม่เกิน 5 นาที)")
+        lines.append("   เนื้อหาที่แหล่งข่าวรายงาน (RSS; ยังไม่ยืนยันอิสระ) แยกจากวิเคราะห์ที่จัดหมวดด้วย keyword เท่านั้น")
+
+        if result.get("themes"):
+            lines.append("\n🔎 ภาพรวมคำสำคัญในข่าวที่แสดง:")
+            for theme in result["themes"][:5]:
+                lines.append(f"   • {theme['label']}: {theme['count']} ข่าว")
+                watch = str(theme.get("watch") or "").strip()
+                if watch:
+                    lines.append(f"      จุดติดตาม: {watch}")
+
+        articles = result.get("articles", [])
+        if not articles:
+            lines.append("\n   ไม่พบข่าวที่ตรงกับคำค้นจาก RSS ที่ตั้งไว้ครับ")
+        for index, item in enumerate(articles, 1):
+            lines.append("")
+            lines.append(f"{index}. {C.one_line(item.get('title', 'ไม่มีพาดหัว'), 180)}")
+            source = C.one_line(item.get("source", "ไม่ทราบแหล่ง"), 80)
+            published = C.one_line(item.get("published") or "ไม่ระบุวันที่ใน RSS", 80)
+            lines.append(f"   แหล่งข่าว: {source} | วันที่: {published}")
+            summary = C.one_line(item.get("summary") or "RSS ไม่มีคำโปรยเพิ่มเติม", 240)
+            lines.append(f"   รายงานจาก RSS (ยังไม่ยืนยันอิสระ): {summary}")
+            themes = item.get("themes", [])
+            matched_themes = [theme for theme in themes if theme.get("evidence")]
+            if matched_themes:
+                for theme in matched_themes:
+                    evidence = ", ".join(C.one_line(word, 40) for word in theme["evidence"][:3])
+                    lines.append(f"   วิเคราะห์อัตโนมัติ: จัดเป็น «{theme['label']}» เพราะพบคำ: {evidence}")
+            else:
+                lines.append("   วิเคราะห์อัตโนมัติ: ยังไม่เข้า keyword ที่กำหนดไว้")
+            url = str(item.get("url") or "")
+            if url:
+                lines.append(f"   อ่านต่อ: {url}")
+
+        if result.get("matched_count", len(articles)) > len(articles):
+            lines.append(f"\n   แสดง {len(articles)} ข่าวล่าสุดจาก {result['matched_count']} ข่าวที่ตรงคำค้น")
+        if result.get("issues"):
+            lines.append("\n⚠️ ฟีดบางแหล่งอ่านไม่ได้ในรอบนี้:")
+            for issue in result["issues"][:5]:
+                lines.append(f"   • {issue.get('source', 'แหล่งข่าว')}: {C.one_line(issue.get('error', 'ข้อผิดพลาด'), 100)}")
+        lines.append("\n   ข่าวไม่ถูกบันทึกลงคลังความจำ; ตรวจเนื้อหาฉบับเต็มจากลิงก์ก่อนสรุปผลหรือใช้ตัดสินใจลงทุนครับ")
+        return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /osiris ----------------
+    def cmd_osiris(self, arg: str = "") -> tuple[str, bool]:
+        """แสดง snapshot OSIRIS ที่โหลดไว้แล้วตอนเริ่ม App โดยไม่ยิง API ซ้ำ"""
+        topic = arg.strip().casefold()
+        if topic in ("", "all", "both", "ทั้งหมด"):
+            scope = "both"
+        elif topic in ("global", "world", "โลก", "ทั่วโลก"):
+            scope = "global"
+        elif topic in ("thailand", "ไทย", "ประเทศไทย", "th"):
+            scope = "thailand"
+        elif topic in ("layers", "layer", "ชั้นข้อมูล", "layers only"):
+            scope = "layers"
+        else:
+            return "ใช้ /osiris [global|thailand|layers] ครับพี่ — ไม่ระบุจะแสดง briefs โลก/ไทยพร้อมชั้นข้อมูล", False
+        return osiris.format_session_brief(self.osiris_context, scope=scope), False
+
     # ---------------- คำสั่ง: /status ----------------
     def cmd_status(self, arg: str = "") -> tuple[str, bool]:
         stats = learner.stats(self.db)
         pending = learner.pending_questions(self.db, limit=3)
+        isan_path = os.path.join(C.MEMORY_DIR, "isan.json")
+        try:
+            isan_count = isan.count(C.MEMORY_DIR)
+        except isan.IsanDataError:
+            isan_count = "อ่านไม่ได้"
         lines = [
             "📊 สถานะ AI Again v2",
             f"   🧠 ความรู้        : {stats['knowledge']} เรื่อง (ความมั่นใจเฉลี่ย {stats['avg_confidence']}%)",
             f"   🛠️ สกิล           : {stats['skills']} อย่าง",
+            f"   🗣️ คลังภาษาอีสาน : {isan_count} รายการ (แยกไฟล์; ไม่ซิงค์อัตโนมัติ)",
             f"   💬 ความจำแชท     : {stats['memory']}/{C.MAX_CHAT_MEMORY} ข้อความ (สะสม {stats['total_messages']} ข้อความ)",
             f"   🔁 จำนวน session : {stats['sessions']} ครั้ง (ครั้งนี้เป็นครั้งที่ {self.db['memory'].get('sessions', 0)})",
             f"   📅 เรียนรู้วันนี้   : {stats['learned_today']} รายการ",
@@ -580,10 +832,11 @@ class App:
             f"   {C.SKILLS_PATH}",
             f"   {C.MEMORY_PATH}",
             f"   {C.USER_PATH}",
+            f"   {isan_path}  (คลังภาษาอีสาน; local ไม่ซิงค์)",
         ])
         lines.append(f"   สถานะไฟล์: " + ", ".join(
             f"{os.path.basename(p)}{'✓' if os.path.exists(p) else '✗'}"
-            for p in (C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.MEMORY_PATH, C.USER_PATH)
+            for p in (C.KNOWLEDGE_PATH, C.SKILLS_PATH, C.MEMORY_PATH, C.USER_PATH, isan_path)
         ))
         return "\n".join(lines), False
 
@@ -604,6 +857,23 @@ class App:
     def cmd_forget(self, arg: str) -> tuple[str, bool]:
         if not arg:
             return "จะให้ลืมเรื่องอะไรครับพี่? พิมพ์: /ลืม [หัวข้อ]  (ดูหัวข้อได้ที่ /จำอะไรได้บ้าง)", False
+
+        target_kind, _, target = arg.partition(" ")
+        if target_kind.casefold() in ("อีสาน", "isan"):
+            target = target.strip()
+            if not target:
+                return "พิมพ์: /ลืม อีสาน [รหัส IS-0001 หรือวลีที่ตรงตัว]", False
+            try:
+                result_isan = isan.forget(target, memory_dir=C.MEMORY_DIR)
+            except (isan.IsanDataError, storage.StorageError, OSError) as exc:
+                return f"คลังภาษาอีสานอ่าน/บันทึกไม่ได้ครับ: {exc}", False
+            if result_isan["status"] == "ambiguous":
+                ids = ", ".join(entry["id"] for entry in result_isan["entries"])
+                return f"วลีนี้มีหลายรายการครับ; ไม่ได้ลบอะไร ใช้รหัสที่ต้องการ: /ลืม อีสาน [รหัส] ({ids})", False
+            if not result_isan["ok"]:
+                return "ไม่พบรหัสหรือวลีภาษาอีสานที่ตรงตัวครับ — ไม่ได้ลบอะไร", False
+            entry = result_isan["entry"]
+            return f"ลบรายการภาษาอีสานตามคำสั่ง /ลืม แล้วครับ: {entry['id']} · {entry['phrase']}", False
 
         result = learner.forget(self.db, arg)
         if not result["ok"]:
@@ -705,7 +975,10 @@ class App:
             return commands.policy_text() + "\n\nพิมพ์: /shell [คำสั่ง] เช่น /shell ls -la", False
         result = commands.run(arg)
         if result["blocked"]:
-            return f"🚫 บล็อกครับพี่: {result['reason']}", False
+            message = f"🚫 บล็อกครับพี่: {result['reason']}"
+            if "rm -rf /" in result["reason"]:
+                message += "\n   ถ้าต้องการล้าง temp ที่ AI Again สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ"
+            return message, False
         if result.get("returncode") not in (0, None) and not result["output"]:
             return f"⚠️ คำสั่งจบด้วยรหัส {result['returncode']}: {result['reason']}", False
         output = result["output"] or "(ไม่มีผลลัพธ์)"
@@ -713,6 +986,29 @@ class App:
 
     def cmd_policy(self, arg: str = "") -> tuple[str, bool]:
         return commands.policy_text(), False
+
+    def cmd_cleanup(self, arg: str = "") -> tuple[str, bool]:
+        """Preview or remove only old, allowlisted AI Again temporary artifacts."""
+        mode = str(arg or "").strip().casefold()
+        if not mode or mode in {"ดู", "preview", "dry-run", "dry run"}:
+            return maintenance.preview_text(), False
+        if mode in {"ยืนยัน", "confirm"}:
+            result = maintenance.cleanup_stale_artifacts(
+                min_age_seconds=maintenance.MANUAL_MIN_AGE_SECONDS,
+            )
+            if not result["removed_count"]:
+                return (
+                    "ไม่มีไฟล์ชั่วคราวเก่าที่เข้าเกณฑ์ให้ลบครับพี่ "
+                    "(ต้องเป็นไฟล์ที่รู้จักและเก่ากว่า 1 ชั่วโมง)",
+                    False,
+                )
+            return (
+                f"🧹 ลบไฟล์ชั่วคราวของ AI Again แล้ว {result['removed_count']} ไฟล์ "
+                f"({maintenance.format_size(result['removed_bytes'])}) ครับพี่\n"
+                "   เก็บความรู้ ความจำแชท cache และไฟล์สำรองไว้ครบ",
+                False,
+            )
+        return "ใช้ /cleanup เพื่อดูรายการ หรือ /cleanup ยืนยัน เพื่อลบเฉพาะไฟล์ที่ปลอดภัยครับพี่", False
 
     # ---------------- คำสั่ง: /วาดรูป ----------------
     def cmd_draw(self, arg: str) -> tuple[str, bool]:
@@ -1258,8 +1554,8 @@ class App:
         /อีซียู ตาราง [ไฟล์] 0x20000 16x16   อ่านตารางเป็นตัวเลข
         /อีซียู เทียบ [เก่า] [ใหม่]    เปลี่ยนอะไรไปบ้าง
         /อีซียู ตรวจ [เดิม] [จูน]      ตรวจก่อนแฟลช
-        /อีซียู จด [งาน] [เก่า] [ใหม่] บันทึกงานจูน
-        /อีซียู ประวัติ                 งานจูนที่เคยทำ
+        /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน] บันทึกเฉพาะผลต่างทางเทคนิค
+        /อีซียู ประวัติ                 ดูสรุปผลต่าง (ไม่เก็บ firmware/ECU ID/hash/path)
         """
         import ecutune
 
@@ -1274,7 +1570,7 @@ class App:
                 "   /อีซียู เทียบ [เก่า] [ใหม่]     เปลี่ยนอะไรไปบ้าง\n"
                 "   /อีซียู เทียบ [เก่า] [ใหม่] --xdf [ไฟล์.xdf]  บอกด้วยว่ากระทบตารางไหน\n"
                 "   /อีซียู ตรวจ [เดิม] [จูน]       ตรวจก่อนแฟลช\n"
-                "   /อีซียู จด [งาน] [เก่า] [ใหม่]  บันทึกงานจูน\n"
+                "   /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]  บันทึกเฉพาะผลต่างทางเทคนิค\n"
                 "   /อีซียู ประวัติ                  งานที่เคยทำ\n"
                 "   /อีซียู xdf [ไฟล์.xdf]           อ่านคำจำกัดความตาราง (เลิกเดา!)\n"
                 "   /อีซียู cpu [ไฟล์]              ไฟล์นี้ใช้ CPU อะไร (V850/M16C/H8...)\n"
@@ -1290,11 +1586,11 @@ class App:
         if sub_l in ("ประวัติ", "history", "log"):
             sessions = ecutune.load_sessions(C.MEMORY_DIR)
             if not sessions:
-                return "ยังไม่มีงานจูนที่บันทึกไว้ครับพี่ — ใช้ /อีซียู จด ...", False
-            lines = [f"🔧 งานจูนที่เคยทำ {len(sessions)} ครั้ง", ""]
+                return "ยังไม่มีประวัติเทคนิคครับพี่ — ใช้ /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]", False
+            lines = [f"🔧 ประวัติผลต่างทางเทคนิค {len(sessions)} ครั้ง (ไม่เก็บ firmware/ECU ID/hash/ชื่อลูกค้า/path)", ""]
             for s_ in sessions[-10:]:
                 sm = s_.get("summary", {})
-                lines.append(f"   • {s_.get('job', '-')} — {s_.get('when', '-')}")
+                lines.append(f"   • ECU diff — {s_.get('when', '-')}")
                 if sm.get("identical"):
                     lines.append("      (ไฟล์เหมือนเดิม ไม่ได้แก้อะไร)")
                 else:
@@ -1412,22 +1708,20 @@ class App:
         if sub_l in ("จด", "save", "record"):
             parts = _split_paths(rest)
             split_at = _find_path_pair(parts)
-            if split_at is None:
+            if split_at != 0 or len(parts) != 2:
                 return (
-                    "พิมพ์: /อีซียู จด [ชื่องาน] [ไฟล์เดิม] [ไฟล์จูน] [หมายเหตุ]\n"
-                    "   เช่น /อีซียู จด PCX150 ลูกค้าA old.bin tuned.bin เพิ่มน้ำมันช่วงกลาง",
+                    "พิมพ์: /อีซียู จด [ไฟล์เดิม] [ไฟล์จูน]\n"
+                    "   บันทึกเฉพาะผลต่างทางเทคนิค — ไม่ใส่ชื่อลูกค้า ชื่องาน หรือหมายเหตุ",
                     False,
                 )
-            job = " ".join(parts[:split_at]).strip() or "งานจูน"
-            old_p, new_p = parts[split_at], parts[split_at + 1]
-            note = " ".join(parts[split_at + 2:])
+            old_p, new_p = parts
             try:
-                rec = ecutune.session_record(job, old_p, new_p, note)
+                rec = ecutune.session_record(old_p, new_p)
             except ecutune.EcuFileError as exc:
                 return f"อ่านไฟล์ไม่ได้ครับ: {exc}", False
             path = ecutune.save_session(rec, C.MEMORY_DIR)
             sm = rec["summary"]
-            lines = [f"💾 บันทึกงานจูน “{job}” แล้วครับพี่"]
+            lines = ["💾 บันทึกสรุปทางเทคนิคแล้วครับพี่ (ไม่เก็บ firmware/ECU ID/hash/ชื่อลูกค้า/path)"]
             if sm["identical"]:
                 lines.append("   (ไฟล์เหมือนเดิม — ไม่ได้แก้อะไร)")
             else:
@@ -1834,6 +2128,31 @@ def _split_skill(rest: str) -> tuple[str, str]:
     return learner.clean_topic(first_line), rest_lines.strip()
 
 
+def _split_isan_fields(raw: str) -> tuple[str, dict[str, str], str]:
+    """แยกค่าหลักกับ metadata ที่เจ้าของระบุ เช่น พื้นที่/บริบท"""
+    parts = str(raw or "").split("|")
+    value = parts[0].strip()
+    options: dict[str, str] = {}
+    region_keys = {"พื้นที่", "จังหวัด", "ถิ่น", "region"}
+    context_keys = {"บริบท", "context"}
+    for part in parts[1:]:
+        key, separator, item = part.partition("=")
+        if not separator or not key.strip() or not item.strip():
+            return value, {}, "รูปแบบตัวเลือกไม่ถูกต้อง ใช้ `| พื้นที่=...` หรือ `| บริบท=...` ครับ"
+        normalized_key = key.strip().casefold()
+        if normalized_key in region_keys:
+            field = "region"
+        elif normalized_key in context_keys:
+            field = "context"
+        else:
+            return value, {}, f"ไม่รู้จักตัวเลือก `{key.strip()}` — ใช้เฉพาะ พื้นที่ หรือ บริบท ครับ"
+        normalized_value = " ".join(item.split())
+        if field in options and options[field].casefold() != normalized_value.casefold():
+            return value, {}, f"ระบุ {key.strip()} ซ้ำกันคนละค่า — ยังไม่ได้บันทึกครับ"
+        options[field] = normalized_value
+    return value, options, ""
+
+
 def _closest_command(name: str) -> str | None:
     """เดาคำสั่งที่ใกล้เคียง (พิมพ์ผิด)"""
     from difflib import SequenceMatcher
@@ -1858,6 +2177,8 @@ COMMANDS = {
     "สอน": App.cmd_teach,
     "teach": App.cmd_teach,
     "learn": App.cmd_teach,
+    "อีสาน": App.cmd_isan,
+    "isan": App.cmd_isan,
     "จำไว้ว่า": App.cmd_remember,
     "จำไว้": App.cmd_remember,
     "remember": App.cmd_remember,
@@ -1889,6 +2210,12 @@ COMMANDS = {
     "สรุปสิ่งที่เรียนรู้วันนี้": App.cmd_summary,
     "สรุป": App.cmd_summary,
     "summary": App.cmd_summary,
+    "ข่าว": App.cmd_finance_news,
+    "ข่าวการเงิน": App.cmd_finance_news,
+    "news": App.cmd_finance_news,
+    "osiris": App.cmd_osiris,
+    "world": App.cmd_osiris,
+    "สถานการณ์": App.cmd_osiris,
     "status": App.cmd_status,
     "สถานะ": App.cmd_status,
     "export": App.cmd_export,
@@ -1896,6 +2223,8 @@ COMMANDS = {
     # อื่น ๆ
     "คิด": App.cmd_think,
     "think": App.cmd_think,
+    "cleanup": App.cmd_cleanup,
+    "ล้างชั่วคราว": App.cmd_cleanup,
     "shell": App.cmd_shell,
     "รัน": App.cmd_shell,
     "นโยบาย": App.cmd_policy,
@@ -1936,9 +2265,10 @@ def _find_path_pair(tokens: list[str]) -> int | None:
     """
     หาตำแหน่งที่ไฟล์สองไฟล์ติดกันใน tokens
 
-    จำเป็นเพราะชื่องานมีเว้นวรรคได้:
-        ["PCX150", "ลูกค้าA", "old.bin", "tuned.bin", "เพิ่มน้ำมัน"]
-        → 2  (job = "PCX150 ลูกค้าA")
+    หาไฟล์สอง path ที่ติดกัน เพื่อยืนยันคำสั่งบันทึกผลต่างทางเทคนิค
+
+    ตัวอย่าง:
+        ["old.bin", "tuned.bin"] → 0
 
     ถ้าไม่มีไฟล์ที่มีจริง ให้ถอยไปใช้สองตัวสุดท้าย
     """
@@ -1971,10 +2301,11 @@ def _split_paths(text: str) -> list[str]:
 # ลูปหลัก
 # ===============================================================
 def run_cli(db: dict) -> int:
-    app = App(db)
-    storage.acquire_lock()
-    db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
     banner(db)
+    say(Paint.gray("🌐 กำลังโหลด OSIRIS briefs และ public map layers สำหรับ session นี้..."))
+    app = App(db)
+    say(Paint.gray("  " + osiris.startup_status(app.osiris_context)))
+    say("")
 
     try:
         while True:
@@ -2015,7 +2346,6 @@ def run_cli(db: dict) -> int:
             say("")
     finally:
         app.save_all()
-        storage.release_lock()
 
 
 # ===============================================================
@@ -2064,21 +2394,39 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return run_selftest(None)
 
-    db = storage.load_all()
-    db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
+    # จอง lock ก่อนโหลดข้อมูลและก่อนทุกโหมดที่อาจเขียนไฟล์
+    if not storage.acquire_lock():
+        print("⚠️ AI Again เปิดอยู่หรือมี lock ค้าง — ไม่เขียนทับข้อมูลครับ", file=sys.stderr)
+        return 2
 
+    db = None
     try:
+        db = storage.load_all()
+        try:
+            cleanup_report = maintenance.cleanup_stale_artifacts(
+                min_age_seconds=maintenance.STARTUP_MIN_AGE_SECONDS,
+            )
+            if cleanup_report["removed_count"]:
+                say(
+                    f"🧹 ล้างไฟล์ชั่วคราวเก่าของ AI Again "
+                    f"{cleanup_report['removed_count']} ไฟล์ "
+                    f"({maintenance.format_size(cleanup_report['removed_bytes'])})"
+                )
+        except Exception:  # noqa: BLE001 — cleanup is maintenance, not a startup dependency
+            pass
+        db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
+
         if args.once:
             return run_once(db, args.once)
         if args.teach:
             return run_once(db, "/สอน " + args.teach)
         if args.status:
-            app = App(db)
+            app = App(db, osiris_context=None)
             ai_say(app.cmd_status()[0])
             app.save_all()
             return 0
         if args.export:
-            app = App(db)
+            app = App(db, osiris_context=None)
             ai_say(app.cmd_export()[0])
             app.save_all()
             return 0
@@ -2086,7 +2434,8 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         say("")
         say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
-        storage.save_all(db)
+        if db is not None:
+            storage.save_all(db)
         return 0
     finally:
         storage.release_lock()

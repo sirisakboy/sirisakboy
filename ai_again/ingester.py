@@ -10,10 +10,10 @@ ingester.py — ช่องทางเรียนรู้หลายทา�
 - learn_from_file(filepath)           อ่าน .txt / .md → แตกเป็นหลายความรู้
 - learn_from_chat(question, answer)   เรียนรู้จากบทสนทนา (จำไว้ว่า / อันนี้ถูก)
 
-ช่องทางที่เตรียมไว้ (อนาคต — ต่อ LINE/เพจ/เสียง):
-- learn_from_facebook(message)
-- learn_from_voice(transcript)
-- learn_from_lines(...)  ใช้ร่วมกันทั้งหมด
+ช่องทางที่เตรียมไว้:
+- learn_from_facebook(message)    ปิดตามนโยบาย — ไม่รับข้อความลูกค้า
+- learn_from_voice(transcript)    ยังไม่เปิดใช้งานจริง
+- learn_from_lines(...)           ใช้ร่วมกันกับช่องทางที่อนุญาต
 
 รูปแบบการแตกความรู้ในไฟล์:
 1) หัวข้อขึ้นต้นด้วย # หรือ ## (Markdown)
@@ -529,22 +529,16 @@ def learn_from_chat(
 # ==============================================================
 def learn_from_facebook(db: dict, message: str, sender: str = "ลูกค้าเพจ", autosave: bool = True) -> dict:
     """
-    [อนาคต] เรียนรู้จากข้อความเพจ Facebook
-    ตอนนี้: เก็บเป็นความรู้ source=facebook_page ความมั่นใจ 60
-    (ยังไม่เชื่อเต็มที่ — รอพี่บอยยืนยันด้วย /แก้ หรือ /สอน ทับ)
+    ปิดโดยนโยบายความเป็นส่วนตัว: ห้ามนำข้อความลูกค้าเข้า knowledge.json
+
+    คง signature ไว้เพื่อให้ integration เก่าล้มเหลวแบบชัดเจนและปลอดภัย
+    โดยไม่อ่าน บันทึก หรือส่ง message/sender ไปที่อื่น
     """
-    message = learner.clean_teach_text(message)
-    if not message:
-        return {"ok": False, "status": "empty"}
-    topic = C.one_line(f"ข้อความเพจจาก {sender}", 70)
-    return learner.teach(
-        db,
-        topic=topic,
-        answer=message,
-        source="facebook_page",
-        confidence=C.CONFIDENCE_BY_SOURCE["facebook_page"],
-        autosave=autosave,
-    )
+    return {
+        "ok": False,
+        "status": "disabled",
+        "error": "การรับข้อความลูกค้าถูกปิด — AI Again เก็บเฉพาะความรู้ของเจ้าของ",
+    }
 
 
 def learn_from_voice(db: dict, transcript: str, autosave: bool = True) -> dict:

@@ -4,11 +4,12 @@
 > ภักดี ตลก มั่นใจ จำได้ทุกอย่าง เรียนรู้จากความผิดพลาด พูดไทยกันเองลงท้าย "ครับพี่"
 
 AI ตัวนี้ **ไม่ใช่แชทบอทตอบสำเร็จรูป** แต่เป็น AI ที่ **ถูกสอนไปเรื่อย ๆ** โดยเจ้าของ
-ทุกบทสนทนาคือข้อมูลฝึก ถ้าไม่รู้ — **มันจะถาม ไม่เดา**
+บทสนทนาส่วนตัวกับเจ้าของเก็บในเครื่องไว้เป็นบริบท (จำกัด 20 ข้อความ) — **ไม่รับหรือเก็บข้อความลูกค้า**
+ถ้าไม่รู้ — **มันจะถาม ไม่เดา**
 
 > 🚧 **สถานะ: อยู่ระหว่างพัฒนารุ่นแรก — ยังไม่มีส่วนไหนให้ลูกค้าใช้งาน**
 > งานช่วงนี้คือ **สร้างฐานข้อมูล** ให้แน่นก่อน (สะสมความรู้ + ตรวจคุณภาพ)
-> ทางฝั่งคลาวด์ถูก **ล็อกไว้** ไม่มีข้อมูลใดออกไปให้บุคคลภายนอกอ่าน
+> ความรู้ที่สอนใช้งานออฟไลน์ได้; ตอนเริ่ม session ใช้ OSIRIS world brief ที่ cache แยกและอายุไม่เกิน 48 ชม. (stale จะ retry จนแทนสำเร็จ) และซิงค์ Supabase เป็นทางเลือกที่ต้องตั้งค่าโดยเจ้าของก่อน
 
 ---
 
@@ -82,6 +83,10 @@ python main.py
                     └──────────────┘
 ```
 
+คำสั่ง `/คิด [คำถาม]` และ alias `/think [question]` แสดง trace เดียวกับที่ระบบใช้: **จำแนกเจตนา → ค้น knowledge/skills → เช็กความกำกวมหรือข้อมูลที่ยังไม่รู้ → ตอบพร้อมแหล่งที่มา**. ปัจจุบันเป็น logic แบบ rule-based ใน Python ไม่ใช่ LLM และไม่ได้วนคิดซ้ำ 100 รอบ; คำว่า “ULTRATHINK” เป็นชื่อโหมดอธิบาย ไม่ใช่การรับประกันความฉลาดเพิ่ม 100 เท่า.
+
+ถ้าจะเพิ่มโหมดคิดลึก ควรเพิ่มการตรวจที่วัดผลได้ เช่น ตรวจหลักฐาน/แหล่งที่มา, ระบุข้อมูลที่ขาด, เช็กข้อโต้แย้งและความเสี่ยง แล้วสรุปความมั่นใจ — ไม่ใช่เพิ่มรอบคิดปลอม ๆ. ยังไม่เปิดโหมด x100 เพราะ AI Again รุ่นนี้ไม่มีโมเดล reasoning ภายนอกให้ทำงานเช่นนั้น.
+
 ---
 
 ## 📖 สอน AI ยังไง (สำคัญที่สุด!)
@@ -124,6 +129,23 @@ AI จะตอบ:
 ```
 
 AI จะเอาคำถามที่ค้างอยู่ออกจากรายการ "รอสอน" ให้อัตโนมัติ
+
+### 5) เรียนภาษาอีสานจากเจ้าของ — `/อีสาน`
+
+ยังไม่มีพจนานุกรมตั้งต้น: สอนเฉพาะคำ/วลีและความหมายที่เจ้าของยืนยันเอง
+ค้นหาแบบตรงตัว ไม่เดาคำใกล้เคียง และไม่ข้ามวรรณยุกต์/ตัวสะกดที่ต่างกัน
+
+```
+/อีสาน สอน [คำหรือวลีที่พี่รู้] = [ความหมายภาษาไทยที่พี่ยืนยัน]
+/อีสาน สอน [คำหรือวลี] = [ความหมาย] | พื้นที่=[ถิ่น/จังหวัด] | บริบท=[บริบท]
+/อีสาน แปล [คำหรือวลี]
+/อีสาน ค้น [คำหรือความหมาย]
+/อีสาน รายการ
+/ลืม อีสาน [รหัส IS-0001 หรือวลีตรงตัว]
+```
+
+ถ้ามีหลายความหมายจะถามให้ระบุพื้นที่/บริบท ไม่เลือกเอง
+คลังนี้เก็บใน `memory/isan.json` แยกจาก `knowledge.json`; คำสั่งซิงค์ไม่ส่งไฟล์นี้ขึ้น Supabase อัตโนมัติ
 
 ---
 
@@ -174,6 +196,57 @@ AI     ▸ 1. ถ่ายน้ำมันเก่า
 | `/โปรไฟล์` | ดูสิ่งที่ AI จำเกี่ยวกับพี่บอย |
 | `/รอสอน` | ดูคำถามที่ AI ยังตอบไม่ได้ |
 
+### 📰 ข่าวเศรษฐกิจ/การเงิน
+
+| คำสั่ง | ทำอะไร |
+| :--- | :--- |
+| `/ข่าว` | ดึงข่าวล่าสุดจาก RSS ที่กำหนดไว้: ไทย + โลก; ไม่รวมข่าวคริปโต |
+| `/ข่าว [คำค้น]` | กรองพาดหัว/คำโปรยในเครื่อง เช่น `/ข่าว เงินเฟ้อ` หรือ `/ข่าว interest rate` |
+| `/news [คำค้น]` | alias ภาษาอังกฤษ |
+
+คำค้นไม่ถูกส่งไปกับ URL, ไม่มีการดึง URL ที่ผู้ใช้ป้อน, ข่าวถูกเก็บชั่วคราวในหน่วยความจำไม่เกิน 5 นาที และไม่บันทึกลง `knowledge.json` หรือ chat memory. ผลแสดงพาดหัว/คำโปรยจาก RSS ในภาษาต้นทาง (เป็นสิ่งที่แหล่งข่าวรายงาน ไม่ได้ยืนยันข้อเท็จจริงอย่างอิสระ) แยกจากการวิเคราะห์ที่จัดหมวดด้วย keyword เท่านั้น; ไม่มีการแปลอัตโนมัติ ไม่ทำนายราคา และไม่ใช่คำแนะนำลงทุน. ตรวจลิงก์ต้นฉบับก่อนนำไปใช้อ้างอิง.
+
+แหล่งตั้งต้นที่กำหนดไว้ในโปรแกรม:
+
+| แหล่ง | RSS |
+| :--- | :--- |
+| Bangkok Post · Business | <https://www.bangkokpost.com/rss/data/business.xml> |
+| ธนาคารแห่งประเทศไทย · ข่าว | <https://www.bot.or.th/App/RSSFeed/News.aspx?lang=th> |
+| Federal Reserve · Monetary Policy | <https://www.federalreserve.gov/feeds/press_monetary.xml> |
+| European Central Bank · ข่าว/ประกาศ | <https://www.ecb.europa.eu/rss/pub.html> |
+| Bank of Japan · ข่าวและข้อมูลเศรษฐกิจ | <https://www.boj.or.jp/en/rss/whatsnew.xml> |
+
+หากฟีดใดใช้ไม่ได้ ระบบจะแสดงปัญหาและยังแสดงข่าวจากแหล่งอื่นที่อ่านได้. RSS ของแต่ละแห่งอาจเปลี่ยนแปลงหรือหยุดให้บริการได้; วัน/เวลาแสดงตาม RSS และใช้ UTC.
+
+### 🌐 สถานการณ์โลก/ไทยจาก OSIRIS
+
+เมื่อเริ่ม session ของ AI Again ระบบอ่าน brief โลกและไทยจาก cache แยกกัน หากไม่มี cache หรือ cache ใดเกิน 48 ชั่วโมง จะเชื่อมต่อ MCP แบบ read-only ที่ `https://osirisai.live/api/mcp` แล้วเรียก `osiris_world_brief` เฉพาะ scope ที่ต้องอัปเดต. ขั้นตอนนี้ใช้ JSON-RPC `initialize`/`tools/call` ตาม API จริงของ OSIRIS — **ไม่ได้เรียก URL หน้าแผนที่หรือเดา endpoint จาก `layers`**. แต่ละ feed จำกัดไม่เกิน 20 รายการและมี timeout; scope ที่สดแล้วไม่ต้องดึงซ้ำ.
+
+ข้อมูลถูกคัดเหลือเฉพาะชนิดข่าว/โพสต์สาธารณะ/แผ่นดินไหว/ตลาด พร้อมพาดหัว แหล่ง เวลา พื้นที่ คำโปรย และลิงก์ HTTPS ที่ผ่านการตรวจ; ลบ control/bidi characters และจำกัดความยาวก่อนใช้. Cache โลกกับไทยมีเวลาแยกกันและอายุไม่เกิน 48 ชั่วโมง. ถ้า brief เก่าหรือคำตอบไม่ถูกต้อง ระบบ retry แบบหน่วงเพิ่มจนได้ brief ที่ผ่านการตรวจ; เขียนทับ cache แบบ atomic หลังมี replacement ที่ใช้ได้เท่านั้น จึงเก็บไฟล์เดิมไว้ระหว่าง refresh. Brief เก่าที่เกินกำหนดจะไม่ถูกส่งเป็น context ปัจจุบัน. Cache อยู่ที่ `ai_again/.cache/osiris_briefs.json` (เปลี่ยนได้ด้วย `AI_AGAIN_OSIRIS_CACHE`) แยกจาก `knowledge.json` และ chat memory. ภายใน session ใช้ snapshot ที่โหลดตอนเริ่ม ไม่ดึงตามคำถาม. ดูเองได้ด้วย `/osiris`, `/osiris global`, `/osiris thailand` (alias `/world`). คำถามหรือข้อมูลส่วนตัวของผู้ใช้ไม่ถูกส่งไป OSIRIS.
+
+#### Snapshot ของ public map layers
+
+ตอนเริ่มแอป ระบบอ่านชั้นข้อมูลจาก `https://osirisai.live/` หนึ่งครั้งต่อ session. ถ้า URL ไม่มี `layers`, จะเลือก registry ที่รองรับทั้งหมด **39 keys** (36 keys จาก LayerPanel + `cables`, `sdk_air`, `sdk_naval` ที่ใช้ใน share link); ถ้ามี `?layers=...` จะเลือกเฉพาะ keys ที่ระบุและคงลำดับไว้. เปลี่ยน URL ได้ด้วย `AI_AGAIN_OSIRIS_URL` แต่รับเฉพาะ HTTPS host `osirisai.live`; unknown keys แสดงเป็น unsupported และไม่ถูกนำไปต่อเป็น network path. URL ที่ใช้ยืนยันเป็นกรณี explicit selection คือ:
+
+```text
+https://osirisai.live/?layers=transit,cctv_previews,earthquakes,fires,weather,cables,sdk_air,sdk_naval,live_clouds,wind,rain,wind_controls,rain_controls,wind_particles
+```
+
+reader ใช้เฉพาะ route แบบ read-only ที่กำหนดตายตัวบน OSIRIS และรวม keys ที่แชร์ route ให้โหลด payload เดียวต่อ session. `/api/wind` อ่าน index แล้วเลือก frame ใกล้เวลาเริ่ม session; Cloudflare ทำ probe ก่อนและอ่านข้อมูลจริงเฉพาะเมื่อ server เปิด capability. ผลแผนที่อยู่ใน RAM เท่านั้น—ไม่เข้า brief cache, `knowledge.json`, chat memory หรือ learner; feed failure ถูกแยกเป็นรายแหล่งและไม่เผย exception ดิบ. `/osiris layers` ใช้ดูผลและ caveat; state แยก `loaded`, `partial`, `visual_only`, `derived_only`, `gated` และ `error`.
+
+| กลุ่ม / keys | แหล่งที่อ่านและขอบเขต |
+| :--- | :--- |
+| อากาศ: `live_clouds`, `wind`, `rain`, `*_controls`, `wind_particles` | WMS ของ NOAA/NESDIS เป็นภาพอย่างเดียว; ลม NOAA GFS/NOMADS; ฝนอ่าน manifest ของ RainViewer (ไม่ดาวน์โหลด/ถอดรหัส raster tiles); controls เป็น modifier ไม่ใช่ feed แยก |
+| อากาศยาน: `flights`, `private`, `jets`, `military`, `sdk_air` | ใช้ `/api/flights` ร่วมกัน; provider/category เป็นข้อมูลที่ route รายงาน ไม่ยืนยันตัวตนอิสระ |
+| เรือ/ขนส่ง: `maritime`, `sdk_naval`, `sdk_sea`, `transit` | `/api/maritime` ใช้ AIS เมื่อ server มี `AIS_API_KEY` และมีข้อมูลท่าเรือ/ช่องแคบแบบ static; `sdk_sea` เป็นข้อมูล client-derived; transit ขอเฉพาะ coverage เพราะ share URL ไม่มี viewport `bbox` จึงไม่มี snapshot ตำแหน่งรถทั่วโลก |
+| อวกาศ: `satellites`, `sat_comms`, `sat_military`, `sat_navigation`, `sat_earth`, `sat_science` | ใช้ `/api/satellites` ร่วมกัน; ตำแหน่งคำนวณจาก TLE/SGP4 และหมวดภารกิจเป็นการจัดกลุ่มของ OSIRIS |
+| กล้อง/ถ่ายทอดสด: `cctv`, `cctv_previews`, `live_news` | CCTV อ่านเฉพาะ worldwide camera catalogue; ไม่เปิด URL รูป/วิดีโอ. `cctv_previews` เป็น child display setting. `/api/live-news` เป็น directory ของช่อง ไม่ดึง stream |
+| ภัย/เหตุการณ์: `earthquakes`, `fires`, `weather`, `infrastructure`, `global_incidents`, `alert_pins`, `gdelt_events` | แผ่นดินไหวรวม USGS กับ Mexico SSN (UNAM) และตัดรายการซ้ำตามเวลา/ตำแหน่ง; fires ใช้ NASA FIRMS/EONET; weather ใช้ NASA EONET/NOAA-NWS/GDACS; infrastructure เป็น catalogue สถานที่; `/api/gdelt` คือ GDACS RSS (ชื่อ route เก่า) ส่วน `/api/gdelt-events` คือ GDELT 2.0. `alert_pins` สรุปเฉพาะ `/api/news` reports ที่ resolve สถานที่ได้—พิกัด keyword/place เป็น map anchor ไม่ใช่การยืนยันเหตุ |
+| เครือข่าย: `malware`, `cyber_attacks`, `cf_outages`, `cf_attacks` | malware ใช้ shared-store snapshot (ไม่เปิด SSE); cyber attacks เป็นอีก feed; Cloudflare Radar ถูก gate ด้วย server capability/token |
+| แสดงผล/แผนที่: `day_night`, `terrain_3d`, `terrain_elevation`, `cables` | แสง/อาคาร/ภูมิประเทศเป็น visual layer ที่ไม่แปลง tile เป็นข้อความ; `cables` อ่าน static GeoJSON ไม่ใช่ telemetry |
+
+brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโมงตามย่อหน้าข้างต้น; policy นี้ไม่เปลี่ยนตามการโหลด map layers.
+
 ### ✏️ แก้ไข / ลบ
 
 | คำสั่ง | ทำอะไร |
@@ -195,8 +268,10 @@ AI     ▸ 1. ถ่ายน้ำมันเก่า
 
 | คำสั่ง | ทำอะไร |
 | :--- | :--- |
-| `/คิด [คำถาม]` | โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ |
-| `/shell [คำสั่ง]` | รันคำสั่ง shell ที่อยู่ใน whitelist |
+| `/คิด [คำถาม]` หรือ `/think [question]` | โชว์บันทึกการตัดสินใจ 4 ขั้น |
+| `/cleanup` | preview ไฟล์ชั่วคราวเก่าที่ AI Again รู้จัก |
+| `/cleanup ยืนยัน` | ลบเฉพาะไฟล์ที่ preview ระบุและผ่านกฎอายุ/ชนิดไฟล์ |
+| `/shell [คำสั่ง]` | รันคำสั่งใน whitelist; `rm` ทั่วไปยังถูกบล็อก |
 | `/นโยบาย` | ดูนโยบาย Safe Shell |
 | `/ช่องทาง` | ดูช่องทางการเรียนรู้ที่พร้อม / รอต่อ API |
 | `/วาดรูป [คำอธิบาย]` | เตรียม prompt วาดรูป (รอต่อ API) |
@@ -243,7 +318,7 @@ AI     ▸ 1. ถ่ายน้ำมันเก่า
 | `manual` (พิมพ์ `/สอน` เอง) | 100 | เชื่อถือได้เต็มที่ |
 | `file` (อ่านจากไฟล์) | 80 | ข้อมูลจากโน้ต |
 | `chat` (`จำไว้ว่า`) | 70 | เพิ่งคุยกัน |
-| `facebook_page` | 60 | ข้อความลูกค้า — ควรตรวจก่อนเชื่อ |
+| `facebook_page` | — | ปิดใช้งานตามนโยบาย — ไม่รับ/เก็บข้อความลูกค้า |
 | `voice_note` | 60 | ถอดเสียงอาจผิด |
 
 > 💡 ถ้าพี่บอกว่า **"อันนี้ถูก"** หลัง AI ตอบ — AI จะเพิ่มความมั่นใจให้ความรู้นั้น +10 อัตโนมัติ
@@ -259,6 +334,8 @@ AI     ▸ 1. ถ่ายน้ำมันเก่า
 4. ไม่มีอะไรกันไว้ก่อนแฟลช — ผิดรุ่นทีเดียว ECU ตาย
 
 `ecutune.py` ตอบทั้ง 4 ข้อ และ **ไม่เขียนทับไฟล์ ECU ของพี่เลย**
+
+งานอ่านแหล่งข้อมูล HondaECU-1 แยกเก็บที่ [`research/honda_ecu_source_notes.md`](research/honda_ecu_source_notes.md). เป็นเพียงข้ออ้างจาก README ของ repository สาธารณะ ไม่ใช่การยืนยันกับ ECU จริง; ไม่มี installer, firmware หรือไฟล์ ECU ถูกดาวน์โหลด/รัน และไม่มีการทำ ECU operation.
 
 ### 1. ไฟล์นี้ ECU อะไร
 
@@ -306,7 +383,7 @@ AI     ▸ 🔍 ต่างกัน 64 ไบต์ / 1 ช่วง
             ทิศทาง: ขึ้น 1 ช่วง · ลง 0 ช่วง
 ```
 
-ตอบได้ทั้ง "ชั้นแก้อะไรไปแล้ว" และ "ไฟล์ลูกค้าเอามา เหมือนของเดิมเราไหม"
+ใช้เทียบไฟล์สองชุดได้ โดยไม่บันทึกชื่อไฟล์หรือข้อมูลเจ้าของไฟล์ลงประวัติ
 
 ### 5. ตรวจก่อนแฟลช (กัน ECU ตาย)
 
@@ -318,12 +395,15 @@ AI     ▸ 🛑 ห้ามแฟลชตอนนี้ครับพี่:
 
 ดัก 4 อย่าง: ขนาดไม่เท่า · ECU-ID ไม่ตรง · ไฟล์ว่างเปล่า · ข้อมูลหายเกินครึ่ง
 
-### 6. บันทึกงานจูน
+### 6. บันทึกผลต่างทางเทคนิค (ไม่เก็บชื่องาน/ลูกค้า/หมายเหตุ/path)
 
 ```
-พี่บอย ▸ /อีซียู จด PCX150 ลูกค้าA stock.bin tuned.bin เพิ่มน้ำมันช่วงกลาง
+พี่บอย ▸ /อีซียู จด stock.bin tuned.bin
 พี่บอย ▸ /อีซียู ประวัติ
 ```
+
+ประวัติเก็บเฉพาะจำนวนไบต์/ช่วงและทิศทางใน `ecu_sessions.json` ที่เครื่องเท่านั้น
+ไม่เก็บ firmware, ECU ID, hash, ชื่อไฟล์/path หรือข้อมูลลูกค้า และไม่ส่งขึ้น Supabase
 
 ---
 
@@ -711,23 +791,29 @@ AI อ่านได้ 4 รูปแบบอัตโนมัติ:
 AI รันคำสั่ง shell ได้ แต่ **อนุญาตเฉพาะที่อยู่ในรายการ** (whitelist):
 
 ```
-✅ อนุญาต: ls, pwd, whoami, date, cat, echo, head, tail, wc, ping, curl,
+✅ อนุญาต: ls, pwd, whoami, date, cat, echo, head, tail, wc, ping,
            uname, df, free, ps, git, gh
 
-❌ บล็อก: rm, sudo, su, mkfs, dd, shutdown, reboot, chmod 777,
-          การเขียนทับ /dev/…, fork bomb, การต่อคำสั่งด้วย ; | && ,
-          git push --force, git clean, curl ดาวน์โหลดไฟล์
+❌ บล็อก: curl และคำสั่ง/รูปแบบเขียนทับหรือทำลายระบบ เช่น rm, sudo, dd,
+          การเขียนทับ /dev/…, fork bomb, คำสั่งต่อด้วย ; | && , git push --force,
+          path executable ที่เลียนแบบคำสั่ง และไฟล์ .git/config
 ```
+
+`rm -rf /` ยังถูกบล็อกเสมอ — `/` ไม่ใช่ไฟล์ชั่วคราวของ AI Again. ถ้าต้องการเก็บกวาดไฟล์ที่โปรแกรมสร้างเอง ใช้ `/cleanup` ดูรายการก่อน แล้ว `/cleanup ยืนยัน`:
+
+- ลบได้เฉพาะชื่อไฟล์ `.tmp` ที่โมดูล AI Again ใช้จริง, `.osiris-*.tmp` ในโฟลเดอร์ cache ที่กำหนด และ `.pyc` ใน `ai_again/__pycache__/`.
+- ต้องเป็นไฟล์ปกติ ไม่ตาม symlink, ไม่ลบโฟลเดอร์, และต้องเก่ากว่า 1 ชั่วโมง; ตอนเริ่มโปรแกรมล้างเฉพาะไฟล์ที่เก่ากว่า 24 ชั่วโมง.
+- ไม่แตะความรู้, skills, chat memory, OSIRIS cache, `.bak` หรือ `.broken-*` (ไฟล์หลักฐานกู้คืน).
 
 **7 ชั้นป้องกัน:**
 
-1. Whitelist คำสั่ง (ไม่ใช่ blacklist ที่หลบง่าย)
+1. Whitelist เฉพาะชื่อคำสั่ง (ไม่รับ path executable ที่เลียนแบบชื่อในรายการ)
 2. ห้ามอักขระเชื่อมคำสั่ง `; | & \` $ ( ) { } < > * ? [ ] ! ~`
 3. แบนรูปแบบอันตรายตรง ๆ (fork bomb, `> /dev/sda` ฯลฯ)
-4. ตรวจ **ทุก** ท่อนคำสั่ง ไม่ใช่แค่ท่อนแรก
-5. ตรวจ argument ของ git/gh/curl ด้วย
-6. จำกัด CPU / ขนาดไฟล์ / จำนวนโปรเซส ผ่าน `resource` ของระบบ
-7. Timeout 10 วินาที + จำกัดขนาดผลลัพธ์ + **บันทึกทุกคำสั่งไว้ตรวจย้อนหลัง**
+4. ใช้ subprocess โดยไม่เปิด shell
+5. จำกัด CPU / ขนาดไฟล์ / จำนวนโปรเซส ผ่าน `resource` เมื่อระบบรองรับ
+6. จำกัดเวลาและอ่าน output แบบ stream ไม่สะสมทั้งหมดใน RAM
+7. ประวัติ shell เก็บชื่อคำสั่ง แต่ไม่เก็บ arguments หรือ URL; ไม่มี `curl` ใน whitelist
 
 ลองได้เลย:
 
@@ -742,6 +828,7 @@ drwxr-xr-x ...
 ```
 ```
 🚫 บล็อกครับพี่: ตรวจพบรูปแบบอันตราย: rm -rf /
+   ถ้าต้องการล้าง temp ที่ AI Again สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ
 ```
 
 ---
@@ -752,17 +839,19 @@ drwxr-xr-x ...
 python main.py --selftest
 ```
 
-รันทดสอบ **215 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราว ไม่แตะข้อมูลจริง):
+รันทดสอบ **324 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ RSS/OSIRIS จำลอง ไม่เรียกอินเทอร์เน็ต ไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
-[2] การสอนความรู้           [8] Safe Shell (whitelist)
-[3] สกิล (Skills)           [9] ความจำแชท
-[4] ตอบไม่ได้ → ถามสอน      [10] Export / โปรไฟล์ / สรุป
-[5] ค้นความจำ               [11] การแสดงผล + ช่องทางอนาคต
-[11ข] ซิงค์คลาวด์ Supabase     [12ข] กู้ไฟล์เสีย
+[2] การสอนความรู้           [7ข] ภาษาอีสาน (คลังสอนเอง)
+[3] สกิล (Skills)           [8] Safe Shell (whitelist)
+[4] ตอบไม่ได้ → ถามสอน      [9] ความจำแชท
+[5] ค้นความจำ               [10] Export / โปรไฟล์ / สรุป
+[11] การแสดงผล + ช่องทางอนาคต [11ข] ซิงค์คลาวด์ Supabase
 [11ค] คลังข้อมูล + CSV      [11ง] อ่านโค้ด + เคสซ่อม   [11จ] จูน ECU   [11ฉ] อ่าน .xdf   [11ช] ตรวจ CPU
-[6] แก้ไข/ลบความรู้         [12] บันทึกแล้วโหลดใหม่
+[6] แก้ไข/ลบความรู้         [12] บันทึกแล้วโหลดใหม่   [12ข] กู้ไฟล์เสีย
+[13] ข่าว RSS: parse/filter/จัดหมวด/แคช/allowlist/คำสั่ง (mock, ไม่ออกเน็ต)
+[14] OSIRIS MCP + map layers: 48h brief cache/retry, all 39-key registry, route mocks, SSN/news-derived pins, source isolation (mock)
 ```
 
 ---
@@ -886,7 +975,7 @@ python main.py --help                   # ดูตัวเลือกทั�
 | :--- | :--- | :--- |
 | แชทเทอร์มินัล (Termux) | ✅ พร้อมใช้ | `main.py` |
 | ไฟล์ `.txt` / `.md` | ✅ พร้อมใช้ | `ingester.learn_from_file()` |
-| เพจ Facebook | ⏳ รอ token | `ingester.learn_from_facebook()` |
+| เพจ Facebook | ⛔ ปิดตามนโยบายความเป็นส่วนตัว — ไม่รับข้อความลูกค้า | `future.facebook_readiness()` |
 | ข้อความเสียง | 🟡 รอ ffmpeg + STT | `ingester.learn_from_voice()` |
 | วาดรูป | ⏳ รอ API | `future.draw_image()` |
 | แต่งเพลง | ⏳ รอ API | `future.make_music()` |
@@ -898,7 +987,6 @@ export AI_AGAIN_IMAGE_API="https://..."
 export AI_AGAIN_IMAGE_KEY="..."
 export AI_AGAIN_MUSIC_API="https://..."
 export AI_AGAIN_MUSIC_KEY="..."
-export AI_AGAIN_FB_TOKEN="..."
 ```
 
 ---
@@ -908,14 +996,18 @@ export AI_AGAIN_FB_TOKEN="..."
 ```
 ai_again/
 ├── main.py          จุดเริ่มต้น + CLI + command router
-├── brain.py         สมองกลาง — คิด 4 ขั้น (ULTRATHINK)
+├── finance_news.py  อ่าน RSS ไทย/โลก, กรองคริปโต/คำค้นในเครื่อง, จัดหมวดข่าว
+├── osiris.py        MCP briefs + 39-key public map layer registry; brief cache แยก 48 ชม.
+├── brain.py         สมองกลาง — คิด 4 ขั้น (ULTRATHINK) + OSIRIS context
 ├── learner.py       เครื่องยนต์การเรียนรู้ (สอน/ค้น/แก้/ลบ/สถิติ)
-├── ingester.py      เรียนรู้หลายช่องทาง (ข้อความ/ไฟล์/แชท/เพจ/เสียง)
+├── isan.py          คลังภาษาอีสานแบบตรงตัว (เจ้าของสอนเอง, ไม่เดา)
+├── ingester.py      เรียนรู้จากข้อความเจ้าของ/ไฟล์; ปิดข้อความลูกค้า
 ├── commands.py      Safe Shell (whitelist 7 ชั้น)
+├── maintenance.py   ล้างเฉพาะ temp ที่ AI Again สร้าง (allowlist + อายุไฟล์)
 ├── storage.py       อ่าน/เขียน JSON ปลอดภัย (atomic + .bak + lock)
 ├── schema.py        โครงสร้างข้อมูล 4 ชั้น + normalize
 ├── config.py        ค่าตั้งต้น ตัวตนเจ้าของ ตัวช่วยเวลาไทย
-├── future.py        ช่องทางอนาคต (วาดรูป/เพลง/เพจ/เสียง)
+├── future.py        ช่องทางอนาคต (วาดรูป/เพลง/เสียง; ปิด Facebook ingestion)
 ├── supabase_sync.py ซิงค์ขึ้นคลาวด์ (stdlib, offline-first, มีคิวกันหาย)
 ├── corpus.py        สร้างฐานข้อมูล: สแกน/อ่านทั้งโฟลเดอร์/ทะเบียนไฟล์
 ├── codescan.py      อ่านโค้ด/ค้นในโค้ด/หาปัญหา/จดเคสซ่อม
@@ -923,17 +1015,18 @@ ai_again/
 ├── xdf.py           อ่าน .xdf (คำจำกัดความตาราง TunerPro)
 ├── cpuid.py         ตรวจ CPU ของ firmware (34 ตระกูล)
 ├── data/            ฐานข้อมูล CPU (จาก ECU-ArchID, MIT)
-├── selftest.py      ชุดทดสอบ 215 ข้อ
+├── selftest.py      ชุดทดสอบ 324 ข้อ (รวมข่าว RSS + OSIRIS layers mock ไม่ออกเน็ต)
 ├── ai.sh            ตัวเปิดใช้บน Termux
-├── memory/          ข้อมูลจริง (JSON 4 ไฟล์)
+├── memory/          ข้อมูลจริง (JSON หลัก 4 ไฟล์ + คลังภาษาอีสานแยก)
 │   ├── memory.json
 │   ├── knowledge.json
 │   ├── skills.json
 │   ├── user.json
+│   ├── isan.json           (คำ/วลีอีสานที่เจ้าของสอน; ไม่ซิงค์อัตโนมัติ)
 │   ├── sync_queue.json     (เกิดเมื่อซิงค์ไม่สำเร็จ)
 │   ├── corpus_manifest.json (ทะเบียนไฟล์ที่อ่านแล้ว)
 │   ├── fix_cases.json      (เคสที่ซ่อมแล้ว)
-│   └── ecu_sessions.json   (ประวัติงานจูน)
+│   └── ecu_sessions.json   (ผลต่างเทคนิคในเครื่อง; ไม่เก็บชื่อ/path)
 ├── migrations/
 │   └── 0011_ai_again_sync.sql   ตาราง+RPC บน Supabase
 └── examples/
@@ -968,7 +1061,7 @@ rm -rf memory/          # ล้างสมอง (สำรองก่อน�
 
 **Q: AI ตอบว่า "ไม่รู้" ทั้งที่เคยสอนแล้ว**
 ลองค้นด้วยคำที่ใกล้เคียง: `/ถาม [คำสำคัญ]` หรือดูรายการหัวข้อ `/จำอะไรได้บ้าง`
-ถ้าหัวข้อเขียนต่างกันมาก ให้ `/สอน` หัวข้อใหม่ให้ตรงกับที่ลูกค้าถามจริง
+ถ้าหัวข้อเขียนต่างกันมาก ให้ `/สอน` หัวข้อใหม่ให้ตรงกับคำถามของเจ้าของ
 
 **Q: อยากย้ายข้อมูลไปเครื่องใหม่**
 คัดลอกโฟลเดอร์ `memory/` ทั้งโฟลเดอร์ไปวางในเครื่องใหม่ — จบ

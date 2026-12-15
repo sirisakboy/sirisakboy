@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -837,7 +838,10 @@ def active_bytes(data: bytes) -> tuple[int, dict[int, float]]:
     return active, freq
 
 
-_analysis_cache: dict[int, tuple[int, dict[int, float], bytearray, int]] = {}
+_ANALYSIS_CACHE_LIMIT = 16
+# ใช้ bytes เป็น key และเก็บ reference ไว้ด้วย: id(data) อาจถูกนำกลับมาใช้
+# กับไฟล์คนละไฟล์ที่มีความยาวเท่ากัน แล้วคืนสถิติเก่าจนจัด CPU ผิดได้
+_analysis_cache: OrderedDict[bytes, tuple[int, dict[int, float], bytearray]] = OrderedDict()
 
 
 def analyse(data: bytes) -> tuple[int, dict[int, float], bytearray]:
@@ -845,19 +849,25 @@ def analyse(data: bytes) -> tuple[int, dict[int, float], bytearray]:
     วิเคราะห์ไฟล์ครั้งเดียวแล้วใช้ซ้ำ (active bytes + freq + mask)
 
     สำคัญ: detect() ถูกเรียก 34 ครั้ง (1 ครั้งต่อ arch) ถ้าคำนวณซ้ำทุกครั้ง
-    จะช้า 30 เท่าโดยไม่จำเป็น
+    จะช้า 30 เท่าโดยไม่จำเป็น ใช้เนื้อหา bytes เป็น cache key เพื่อไม่ให้
+    ไฟล์ใหม่ที่มี id/ความยาวซ้ำกับไฟล์ก่อนหน้าได้รับสถิติเก่า
     """
-    key = id(data)
-    cached = _analysis_cache.get(key)
-    if cached is not None and cached[3] == len(data):
-        return cached[0], cached[1], cached[2]
+    cacheable = isinstance(data, bytes) and len(data) <= SAMPLE_BYTES
+    if cacheable:
+        cached = _analysis_cache.get(data)
+        if cached is not None:
+            _analysis_cache.move_to_end(data)
+            return cached
 
     active, freq = active_bytes(data)
     mask = active_mask(data)
-    _analysis_cache[key] = (active, freq, mask, len(data))
-    if len(_analysis_cache) > 16:
-        _analysis_cache.clear()
-    return active, freq, mask
+    result = (active, freq, mask)
+    if cacheable:
+        _analysis_cache[data] = result
+        _analysis_cache.move_to_end(data)
+        while len(_analysis_cache) > _ANALYSIS_CACHE_LIMIT:
+            _analysis_cache.popitem(last=False)
+    return result
 
 
 def active_mask(data: bytes) -> bytearray:

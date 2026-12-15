@@ -16,7 +16,8 @@ Environment variables ที่เตรียมไว้:
   AI_AGAIN_IMAGE_KEY    คีย์ของ API วาดรูป
   AI_AGAIN_MUSIC_API    URL ของ API แต่งเพลง
   AI_AGAIN_MUSIC_KEY    คีย์ของ API แต่งเพลง
-  AI_AGAIN_FB_TOKEN     token เพจ Facebook (สำหรับอ่านข้อความเพจ)
+
+เพจ Facebook ปิดตามนโยบายความเป็นส่วนตัว — ไม่มี token หรือช่อง ingest ข้อความลูกค้า
 """
 
 from __future__ import annotations
@@ -131,23 +132,14 @@ def _rhyme_scaffold(topic: str) -> list[str]:
 
 
 # ---------------------------------------------------------------
-# 3) เพจ Facebook (อ่านข้อความลูกค้า)
+# 3) เพจ Facebook — ปิดรับข้อความลูกค้าตามนโยบายข้อมูล
 # ---------------------------------------------------------------
 def facebook_readiness() -> dict:
-    """
-    [อนาคต] ตรวจความพร้อมของช่องทางเพจ Facebook
-    ใช้ร่วมกับ ingester.learn_from_facebook()
-    """
-    token = os.environ.get("AI_AGAIN_FB_TOKEN")
+    """รายงานสถานะปิดถาวร — ห้ามนำข้อความลูกค้าเข้า AI Again knowledge"""
     return {
         "ok": True,
-        "status": "ready" if token else "not_configured",
-        "message": (
-            "มี token เพจแล้ว — ต่อ webhook ได้เลยครับพี่"
-            if token
-            else "ยังไม่มี token เพจ (ตั้ง AI_AGAIN_FB_TOKEN) "
-                 "แต่ฟังก์ชัน ingester.learn_from_facebook() ใช้งานได้แล้ว"
-        ),
+        "status": "disabled_by_privacy_policy",
+        "message": "ปิดการรับ/เก็บข้อความลูกค้า — AI Again เก็บเฉพาะความรู้ของเจ้าของ",
     }
 
 

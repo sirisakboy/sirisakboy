@@ -5,15 +5,14 @@ commands.py — Safe Shell (รันคำสั่ง shell แบบปลอ
 หลักการ: "อนุญาตเฉพาะที่รู้จัก" (whitelist) ไม่ใช่ "แบนสิ่งที่รู้ว่า bad"
 เพราะการแบน blacklist เอาชนะได้ง่าย (เช่น r''m, $(rm), ../)
 
-ด่านป้องกัน 7 ชั้น:
-1) Whitelist คำสั่ง: ls, pwd, whoami, date, cat, echo, head, tail, wc,
-   ping, curl, uname, df, free, ps, git, gh
+ด่านป้องกัน:
+1) Whitelist คำสั่งอ่าน/สถานะที่กำหนดไว้ — ไม่มี curl เพื่อกันการส่ง/เขียนข้อมูลออก
 2) ห้ามอักขระที่ใช้เชื่อม/ซ่อนคำสั่ง: ; | & ` $ ( ) { } < > * ? [ ] ! ~ \n
 3) แบนรูปแบบอันตรายตรง ๆ: rm -rf /, chmod 777, > /dev/sda, fork bomb :(){ :|:& };:
-4) วิเคราะห์ทุก "ท่อนคำสั่ง" (แยกด้วย ; && ||) ไม่ใช่แค่ท่อนแรก
-5) ตรวจ argument ของ git/gh/curl/cat/echo ด้วย (เช่น git push --force, rm ใน git)
-6) ถ้าเครื่องมี resource module (Linux) → จำกัด CPU, ไฟล์ที่เขียนได้, ห้าม fork bomb
-7) Timeout 10 วินาที + จำกัดขนาด output
+4) รัน subprocess โดยไม่เปิด shell จึงไม่มีการต่อคำสั่ง
+5) ตรวจ argument ของ git/gh/cat/echo ด้วย (เช่น git push --force, rm ใน git)
+6) ถ้าเครื่องมี resource module (Linux) → จำกัด CPU, ขนาดไฟล์ และจำนวนโปรเซส
+7) จำกัดเวลาและเก็บ output แบบ stream ไม่สะสมทั้งหมดใน RAM
 
 ทุกการเรียกจะถูกบันทึกใน memory/shell_history.json (ตรวจย้อนหลังได้)
 """
@@ -22,9 +21,13 @@ from __future__ import annotations
 
 import json
 import os
+import queue
 import re
 import shlex
+import signal
 import subprocess
+import threading
+import time
 
 import config as C
 
@@ -33,7 +36,7 @@ import config as C
 # ---------------------------------------------------------------
 ALLOWED_COMMANDS = {
     "ls", "pwd", "whoami", "date", "cat", "echo", "head", "tail", "wc",
-    "ping", "curl", "uname", "df", "free", "ps", "git", "gh",
+    "ping", "uname", "df", "free", "ps", "git", "gh",
 }
 
 TIMEOUT_SECONDS = 10
@@ -64,6 +67,8 @@ FORBIDDEN_PATTERNS = (
     (re.compile(r"/etc/(passwd|shadow|sudoers|hosts)", re.I), "ไฟล์ระบบสำคัญ"),
     (re.compile(r"(^|\s)\.\.(/|$)", re.I), "path ย้อนขึ้น (../)"),
     # ไฟล์ที่มีรหัสผ่าน/คีย์ — ห้ามเปิดอ่านผ่าน AI
+    (re.compile(r"\.git[\\/](?:config|credentials)(?:[\\/]|$|\s)", re.I),
+     "ไฟล์ตั้งค่า Git ที่อาจมีข้อมูลรับรอง"),
     (re.compile(
         r"(\.ssh|\.netrc|\.git-credentials|\.aws|\.env|\.npmrc|\.pgpass|"
         r"id_rsa|id_ed25519|credentials?|secrets?|tokens?|\.pem|\.key)(?![a-z])",
@@ -78,10 +83,6 @@ GIT_BLOCKED_SUBCOMMANDS = {
     "clean", "reset", "checkout", "restore", "rebase", "filter-branch", "gc",
     "prune", "config", "remote", "submodule", "daemon",
 }
-
-# curl: จำกัดเฉพาะ GET/HEAD ไม่ส่งข้อมูลออก (POST/upload/ดาวน์โหลดไฟล์)
-CURL_BLOCKED_FLAGS = ("-d", "--data", "-F", "--form", "-T", "--upload-file", "-o", "--output", "-O", "-X", "--request")
-
 
 class ShellBlocked(PermissionError):
     """คำสั่งถูกบล็อกโดยนโยบายความปลอดภัย"""
@@ -119,7 +120,12 @@ def check_command(command: str) -> tuple[bool, str]:
     if not parts:
         return False, "คำสั่งว่างเปล่า"
 
-    program = os.path.basename(parts[0]).lower()
+    program_arg = parts[0]
+    program = program_arg.lower()
+    # รับเฉพาะชื่อ executable ที่กำหนดไว้ ไม่ยอมรับ ./ls หรือ /tmp/ls
+    # ซึ่งอาจเป็นโปรแกรมอื่นที่ตั้งชื่อเลียนแบบคำสั่งใน whitelist
+    if os.path.basename(program_arg) != program_arg or program_arg != program:
+        return False, "ต้องใช้ชื่อคำสั่งใน whitelist โดยไม่ระบุ path"
     if program not in ALLOWED_COMMANDS:
         allowed = ", ".join(sorted(ALLOWED_COMMANDS))
         return False, f"'{parts[0]}' ไม่อยู่ในรายการที่อนุญาต\n   อนุญาตเฉพาะ: {allowed}"
@@ -144,10 +150,6 @@ def check_command(command: str) -> tuple[bool, str]:
             return False, "gh ต้องมีคำสั่งย่อย เช่น gh repo list"
         if any(p in ("--force", "-f") for p in parts[2:]):
             return False, "gh --force ไม่อนุญาตครับ"
-    if program == "curl":
-        for flag in CURL_BLOCKED_FLAGS:
-            if flag in parts[1:]:
-                return False, f"curl {flag} ไม่อนุญาต (อนุญาตแค่อ่านข้อมูลด้วย GET/HEAD)"
     if program == "ping" and any(p in ("-f", "-c 100000") for p in parts[1:]):
         return False, "ping โหมดถล่ม (-f) ไม่อนุญาต"
 
@@ -178,9 +180,44 @@ def _sandbox_preexec():
         pass
 
 
+def _read_pipe(stream, chunks: queue.Queue) -> None:
+    """อ่าน stdout ทีละชิ้นโดยมี queue จำกัดขนาด เพื่อคุม RAM"""
+    try:
+        while True:
+            chunk = stream.read(4096)
+            if not chunk:
+                break
+            chunks.put(chunk)
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            chunks.put(None, timeout=0.5)
+        except queue.Full:
+            pass
+
+
+def _stop_process(proc: subprocess.Popen) -> None:
+    """หยุดโปรเซสและลูก ๆ ของมัน (Safe Shell ใช้กลุ่มโปรเซสแยกบน POSIX)"""
+    try:
+        if os.name == "posix":
+            # หยุดทั้งกลุ่ม แม้โปรเซสหลักออกไปแล้วแต่ลูกยังเปิด pipe ค้าง
+            os.killpg(proc.pid, signal.SIGKILL)
+        elif proc.poll() is None:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+
 def run(command: str, cwd: str | None = None, timeout: int = TIMEOUT_SECONDS) -> dict:
     """
-    รันคำสั่งที่ผ่านการตรวจแล้ว
+    รันคำสั่งที่ผ่านการตรวจแล้ว โดยจำกัดเวลาและ RAM ของ output ระหว่างอ่าน
     คืน {"ok", "blocked", "output", "returncode", "reason"}
     ไม่ throw exception ออกไป — ให้ผู้เรียกจัดการข้อความได้ง่าย
     """
@@ -194,40 +231,97 @@ def run(command: str, cwd: str | None = None, timeout: int = TIMEOUT_SECONDS) ->
     except ValueError as exc:
         return {"ok": False, "blocked": True, "output": "", "returncode": None, "reason": str(exc)}
 
+    try:
+        timeout_seconds = min(TIMEOUT_SECONDS, max(0.1, float(timeout)))
+    except (TypeError, ValueError):
+        timeout_seconds = float(TIMEOUT_SECONDS)
+
     kwargs = {
         "stdout": subprocess.PIPE,
         "stderr": subprocess.STDOUT,
         "stdin": subprocess.DEVNULL,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-        "timeout": timeout,
         "cwd": cwd or None,
+        "bufsize": 0,
     }
     if os.name == "posix":
         kwargs["preexec_fn"] = _sandbox_preexec
+        kwargs["start_new_session"] = True
 
+    proc = None
+    reader = None
+    output = bytearray()
+    timed_out = False
+    over_limit = False
     try:
-        completed = subprocess.run(parts, **kwargs)
-        output = (completed.stdout or "")
-        if len(output.encode("utf-8", "ignore")) > MAX_OUTPUT_BYTES:
-            output = output[:MAX_OUTPUT_BYTES] + "\n…(ตัดผลลัพธ์ที่ยาวเกินไป)"
-        _log_history(command, blocked=False, reason="ok", returncode=completed.returncode)
+        proc = subprocess.Popen(parts, **kwargs)
+        chunks: queue.Queue = queue.Queue(maxsize=4)
+        reader = threading.Thread(target=_read_pipe, args=(proc.stdout, chunks), daemon=True)
+        reader.start()
+        deadline = time.monotonic() + timeout_seconds
+        cleanup_deadline = None
+
+        while True:
+            now = time.monotonic()
+            remaining = deadline - now
+            if cleanup_deadline and now >= cleanup_deadline:
+                break
+            if remaining <= 0 and not timed_out and not over_limit:
+                timed_out = True
+                cleanup_deadline = now + 2.0
+                _stop_process(proc)
+
+            try:
+                chunk = chunks.get(timeout=min(0.1, max(0.01, remaining)))
+            except queue.Empty:
+                if cleanup_deadline and time.monotonic() >= cleanup_deadline:
+                    break
+                if proc.poll() is not None and not reader.is_alive():
+                    break
+                continue
+
+            if chunk is None:
+                break
+            if over_limit or timed_out:
+                continue  # ทิ้งส่วนที่เหลือหลังหยุดโปรเซส ไม่สะสมใน RAM
+
+            available = MAX_OUTPUT_BYTES - len(output)
+            if len(chunk) > available:
+                output.extend(chunk[:available])
+                over_limit = True
+                cleanup_deadline = time.monotonic() + 2.0
+                _stop_process(proc)
+            else:
+                output.extend(chunk)
+
+        if timed_out or over_limit:
+            _stop_process(proc)
+        try:
+            returncode = proc.wait(timeout=1.0)
+        except subprocess.TimeoutExpired:
+            _stop_process(proc)
+            returncode = proc.wait(timeout=1.0)
+        if proc.stdout:
+            proc.stdout.close()
+        if reader:
+            reader.join(timeout=0.2)
+
+        text = bytes(output).decode("utf-8", "replace")
+        if over_limit:
+            text += chr(10) + f"…(หยุดคำสั่งเมื่อ output เกิน {MAX_OUTPUT_BYTES} ไบต์)"
+            reason = "output_limit"
+        elif timed_out:
+            text += chr(10) + f"…(หยุดคำสั่งเมื่อครบ {timeout_seconds:g} วินาที)"
+            reason = f"timeout {timeout_seconds:g}s"
+        else:
+            reason = "ok"
+
+        _log_history(command, blocked=False, reason=reason, returncode=returncode)
         return {
-            "ok": completed.returncode == 0,
+            "ok": returncode == 0 and not over_limit and not timed_out,
             "blocked": False,
-            "output": output.rstrip(),
-            "returncode": completed.returncode,
-            "reason": "ok",
-        }
-    except subprocess.TimeoutExpired:
-        _log_history(command, blocked=False, reason=f"timeout {timeout}s")
-        return {
-            "ok": False,
-            "blocked": False,
-            "output": "",
-            "returncode": None,
-            "reason": f"คำสั่งใช้เวลานานเกิน {timeout} วินาที เลยหยุดให้ครับ",
+            "output": text.rstrip(),
+            "returncode": returncode,
+            "reason": reason,
         }
     except FileNotFoundError:
         return {
@@ -237,8 +331,15 @@ def run(command: str, cwd: str | None = None, timeout: int = TIMEOUT_SECONDS) ->
             "returncode": None,
             "reason": f"ไม่พบคำสั่ง '{parts[0]}' ในเครื่องนี้",
         }
-    except OSError as exc:
-        return {"ok": False, "blocked": False, "output": "", "returncode": None, "reason": str(exc)}
+    except (OSError, subprocess.SubprocessError) as exc:
+        if proc is not None:
+            _stop_process(proc)
+            try:
+                proc.wait(timeout=1.0)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        return {"ok": False, "blocked": False, "output": bytes(output).decode("utf-8", "replace"),
+                "returncode": None, "reason": str(exc)}
 
 
 # ---------------------------------------------------------------
@@ -246,6 +347,18 @@ def run(command: str, cwd: str | None = None, timeout: int = TIMEOUT_SECONDS) ->
 # ---------------------------------------------------------------
 def _history_path() -> str:
     return os.path.join(C.MEMORY_DIR, "shell_history.json")
+
+
+def _history_label(command: str) -> str:
+    """บันทึกชื่อคำสั่ง แต่ไม่เก็บ argument ที่อาจมีข้อมูลส่วนตัวหรือ URL"""
+    try:
+        parts = shlex.split(str(command or ""), posix=True)
+    except ValueError:
+        parts = []
+    if not parts:
+        return "[invalid command]"
+    name = os.path.basename(parts[0])
+    return name if len(parts) == 1 else f"{name} [arguments redacted]"
 
 
 def _log_history(command: str, blocked: bool, reason: str, returncode=None) -> None:
@@ -265,7 +378,7 @@ def _log_history(command: str, blocked: bool, reason: str, returncode=None) -> N
         history.append(
             {
                 "time": C.stamp(),
-                "command": command,
+                "command": _history_label(command),
                 "blocked": blocked,
                 "reason": reason,
                 "returncode": returncode,
@@ -297,9 +410,10 @@ def policy_text() -> str:
     return (
         "🛡️ นโยบาย Safe Shell ของผม\n"
         f"   ✅ อนุญาต: {allowed}\n"
-        "   ❌ บล็อก: rm, sudo, su, mkfs, dd, shutdown, reboot, chmod 777,\n"
-        "      การเขียนทับ /dev/…, fork bomb, คำสั่งต่อกันด้วย ; | && , git --force\n"
-        f"   ⏱️ จำกัดเวลา: {TIMEOUT_SECONDS} วินาที/คำสั่ง\n"
+        "   ❌ บล็อก: curl, rm, sudo, su, mkfs, dd, shutdown, reboot, chmod 777,\n"
+        "      การเขียนทับ /dev/…, fork bomb, คำสั่งต่อด้วย ; | && , git --force\n"
+        f"   ⏱️ จำกัดเวลา: {TIMEOUT_SECONDS} วินาที และ output: {MAX_OUTPUT_BYTES} ไบต์\n"
         "   🧪 ใช้ resource limit ของระบบช่วยกำกับ (Linux/Termux)\n"
-        "   📝 ทุกคำสั่งถูกบันทึกไว้ตรวจย้อนหลัง"
+        "   🧹 ล้างไฟล์ temp ของ AI Again ใช้ /cleanup (ดูรายการก่อนยืนยัน) — ไม่เปิด rm ทั่วไป\n"
+        "   📝 เก็บเฉพาะชื่อคำสั่ง ประวัติไม่เก็บ arguments/URL"
     )

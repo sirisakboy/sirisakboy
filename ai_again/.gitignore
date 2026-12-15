@@ -8,6 +8,9 @@
 # ไฟล์ที่เสีย (ถูก quarantine)
 *.broken-*
 
+# cache OSIRIS แยกจากคลังความรู้และความจำแชท
+.cache/
+
 # lock ของ session
 .lock
 

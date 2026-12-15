@@ -816,35 +816,25 @@ def lookup_ecu(part_number: str) -> dict[str, Any] | None:
 
 
 # ================================================================
-# 7. บันทึกงานจูน (ไว้ดูย้อนหลังว่าทำอะไรกับรถคันไหน)
+# 7. บันทึกผลต่างทางเทคนิค (ไม่ผูกกับชื่อลูกค้าหรือชื่อไฟล์)
 # ================================================================
 
 
-def session_record(
-    job: str,
-    old_path: str,
-    new_path: str,
-    notes: str = "",
-) -> dict[str, Any]:
+def session_record(old_path: str, new_path: str) -> dict[str, Any]:
     """
-    สร้างบันทึกงานจูน 1 ครั้ง — เก็บไว้เป็นหลักฐานว่าทำอะไรไป
+    สร้างสรุปผลต่างทางเทคนิคแบบไม่ระบุตัวตน
 
-    ใช้คู่กับ /จด ของ AI Again: เก็บทั้งตัวเลข (diff) และคำอธิบาย
+    เก็บเฉพาะจำนวนไบต์/ช่วงและทิศทางการเปลี่ยน ไม่เก็บ firmware, ECU ID,
+    hash, path, ชื่อไฟล์, ชื่องาน หรือหมายเหตุลูกค้า
     """
     d = diff_files(old_path, new_path)
-    old_fp = fingerprint(old_path)
-    new_fp = fingerprint(new_path)
-
     ups = sum(1 for r in d["regions"] if r["direction"] == "ขึ้น")
     downs = sum(1 for r in d["regions"] if r["direction"] == "ลง")
     mixed = sum(1 for r in d["regions"] if r["direction"] == "ปนกัน")
 
     return {
-        "job": job,
+        "record_type": "technical_ecu_diff_summary",
         "when": _now(),
-        "old": old_fp,
-        "new": new_fp,
-        "diff": d,
         "summary": {
             "identical": d["identical"],
             "regions": len(d["regions"]),
@@ -853,7 +843,6 @@ def session_record(
             "down": downs,
             "mixed": mixed,
         },
-        "notes": notes,
     }
 
 
@@ -864,7 +853,7 @@ def _now() -> str:
 
 
 def save_session(record: dict[str, Any], memory_dir: str | os.PathLike[str]) -> str:
-    """เก็บบันทึกงานจูนลง memory/ecu_sessions.json"""
+    """เก็บผลต่างทางเทคนิคไว้ในเครื่องที่ memory/ecu_sessions.json"""
     p = Path(memory_dir) / "ecu_sessions.json"
     p.parent.mkdir(parents=True, exist_ok=True)
 

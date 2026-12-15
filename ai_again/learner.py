@@ -4,7 +4,7 @@ learner.py — เครื่องยนต์การเรียนรู�
 ======================================================
 หัวใจของ AI Again: "เรียนรู้ ไม่ใช่แค่ตอบ"
 ทุกฟังก์ชันในไฟล์นี้จะไม่พิมพ์ข้อความเอง แต่ "คืนผลลัพธ์" (dict) เพื่อให้
-main.py ตัดสินใจว่าจะพูดอย่างไร — ทำให้อนาคตต่อ LINE/เพจ/Facebook ได้ง่าย
+main.py ตัดสินใจว่าจะพูดอย่างไร — ไม่เปิดช่องเรียนรู้ข้อความลูกค้า
 
 ความสามารถหลัก:
 1. teach()               สอนความรู้ใหม่ (และอัปเดตของเดิมถ้าหัวข้อซ้ำ)
@@ -435,6 +435,13 @@ def teach(
     - ถ้าใหม่ → เพิ่มรายการพร้อม id, เวลา, ความมั่นใจ
     คืน {"ok", "status": "created"|"updated", "item", "knowledge"}
     """
+    if str(source or "").strip().lower() == "facebook_page":
+        return {
+            "ok": False,
+            "status": "disabled",
+            "error": "ปิดรับข้อความลูกค้าตามนโยบายความเป็นส่วนตัว",
+        }
+
     topic = clean_topic(topic)
     answer = clean_teach_text(answer)
     if not topic or not answer:
@@ -756,7 +763,7 @@ def log_unknown(db: dict, question: str, channel: str = "chat", autosave: bool =
     """
     บันทึกคำถามที่ AI ตอบไม่ได้ → เป็น "รายการรอสอน"
     หัวใจของ Ask-When-Unknown: ไม่เดา แต่จดไว้ให้เจ้าของมาสอน
-    ถ้าถามซ้ำจะนับจำนวนครั้งขึ้น (รู้ว่าลูกค้าถามบ่อยอะไร)
+    ถ้าถามซ้ำจะนับจำนวนครั้งขึ้น (รู้ว่าเจ้าของถามเรื่องไหนบ่อย)
     """
     log = db["memory"].setdefault("unknown_log", [])
     key = C.normalize(question)

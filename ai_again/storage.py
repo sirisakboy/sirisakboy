@@ -13,6 +13,7 @@ storage.py — ชั้นอ่าน/เขียนไฟล์ JSON อย�
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import shutil
@@ -29,7 +30,8 @@ _THREAD_LOCK = threading.RLock()
 
 # lock ข้ามโปรเซส (กันสองหน้าต่างเขียนทับกัน)
 _LOCK_NAME = ".lock"
-_LOCK_STALE_SECONDS = 60 * 60 * 6  # 6 ชั่วโมงถือว่า lock ค้าง
+_LOCK_STALE_SECONDS = 60 * 60 * 6  # 6 ชั่วโมงถือว่า lock ค้าง (ตรวจ PID ก่อนลบ)
+_LOCK_OWNED_PATH: str | None = None
 
 
 class StorageError(RuntimeError):
@@ -39,18 +41,57 @@ class StorageError(RuntimeError):
 # ---------------------------------------------------------------
 # 1) lock file ข้ามโปรเซส
 # ---------------------------------------------------------------
+def _lock_pid(path: str) -> int | None:
+    """อ่าน PID จาก lock file; ไฟล์เสีย/เก่าจะคืน None"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            first = fh.readline().strip()
+        return int(first)
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_is_running(pid: int | None) -> bool:
+    """ตรวจว่า PID ยังมีชีวิตอยู่หรือไม่ (POSIX/Termux)"""
+    if not pid or pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
 def acquire_lock() -> bool:
     """จองสิทธิ์เขียนข้อมูล คืน True ถ้าจองได้"""
+    global _LOCK_OWNED_PATH
     C.ensure_memory_dir()
     path = os.path.join(C.MEMORY_DIR, _LOCK_NAME)
+
+    if _LOCK_OWNED_PATH:
+        if _LOCK_OWNED_PATH != path:
+            return False  # ห้ามโปรเซสเดียวถือ lock คนละโฟลเดอร์พร้อมกัน
+        if _lock_pid(path) == os.getpid():
+            return False  # จองซ้ำไม่ได้ แม้โปรเซสนี้จะเป็นเจ้าของอยู่แล้ว
+        # ไฟล์ถูกลบหรือถูกแทนที่โดยโปรเซสอื่น — เลิกอ้างสิทธิ์เดิม
+        _LOCK_OWNED_PATH = None
+
     try:
         if os.path.exists(path):
             age = time.time() - os.path.getmtime(path)
-            if age > _LOCK_STALE_SECONDS:
-                os.remove(path)  # lock ค้างนานเกินไป → เก็บกวาด
-        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            owner_pid = _lock_pid(path)
+            # ห้ามลบ lock ของโปรเซสที่ยังทำงาน แม้เปิดเกิน 6 ชั่วโมง
+            if age > _LOCK_STALE_SECONDS and not _pid_is_running(owner_pid):
+                os.remove(path)
+            else:
+                return False
+
+        fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(f"{os.getpid()}\n{C.stamp()}\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        _LOCK_OWNED_PATH = path
         return True
     except FileExistsError:
         return False
@@ -59,13 +100,18 @@ def acquire_lock() -> bool:
 
 
 def release_lock() -> None:
-    """คืนสิทธิ์เขียนข้อมูล (เรียกตอนออกจากโปรแกรม)"""
-    path = os.path.join(C.MEMORY_DIR, _LOCK_NAME)
+    """ปลดเฉพาะ lock ที่โปรเซสนี้ถืออยู่ ห้ามลบ lock ของโปรเซสอื่น"""
+    global _LOCK_OWNED_PATH
+    path = _LOCK_OWNED_PATH
+    if not path:
+        return
     try:
-        if os.path.exists(path):
+        if _lock_pid(path) == os.getpid():
             os.remove(path)
     except OSError:
         pass
+    finally:
+        _LOCK_OWNED_PATH = None
 
 
 def lock_owner() -> str:
