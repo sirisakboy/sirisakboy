@@ -47,7 +47,7 @@ def _path(memory_dir: str | os.PathLike[str] | None = None) -> str:
 def _new_lexicon() -> dict[str, Any]:
     """สร้างโครง JSON ว่าง — ไม่ใส่คำหรือคำแปลที่ไม่ได้รับการยืนยัน"""
     return {
-        "app": "AI AGAIN v2 — คลังภาษาอีสาน",
+        "app": "RCMB v2.0.0 — คลังภาษาอีสาน",
         "version": SCHEMA_VERSION,
         "created": C.stamp(),
         "updated": C.stamp(),

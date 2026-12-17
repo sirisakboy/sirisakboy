@@ -414,6 +414,6 @@ def policy_text() -> str:
         "      การเขียนทับ /dev/…, fork bomb, คำสั่งต่อด้วย ; | && , git --force\n"
         f"   ⏱️ จำกัดเวลา: {TIMEOUT_SECONDS} วินาที และ output: {MAX_OUTPUT_BYTES} ไบต์\n"
         "   🧪 ใช้ resource limit ของระบบช่วยกำกับ (Linux/Termux)\n"
-        "   🧹 ล้างไฟล์ temp ของ AI Again ใช้ /cleanup (ดูรายการก่อนยืนยัน) — ไม่เปิด rm ทั่วไป\n"
+        "   🧹 ล้างไฟล์ temp ของ RCMB ใช้ /cleanup (ดูรายการก่อนยืนยัน) — ไม่เปิด rm ทั่วไป\n"
         "   📝 เก็บเฉพาะชื่อคำสั่ง ประวัติไม่เก็บ arguments/URL"
     )

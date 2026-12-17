@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
 """
-maintenance.py — ล้างเฉพาะไฟล์ชั่วคราวที่ AI Again สร้างเอง
+maintenance.py — ล้างเฉพาะไฟล์ชั่วคราวที่ RCMB สร้างเอง
 =============================================================
 ไม่เรียก rm/rmtree และไม่รับ path จากผู้ใช้:
-- เฉพาะชื่อ .tmp ที่โมดูล AI Again ใช้เขียน JSON แบบ atomic
+- เฉพาะชื่อ .tmp ที่โมดูล RCMB ใช้เขียน JSON แบบ atomic
 - เฉพาะ .osiris-*.tmp ในโฟลเดอร์ cache ที่ตั้งค่าไว้
-- เฉพาะ .pyc ใน __pycache__ ของ AI Again
+- เฉพาะ .pyc ใน __pycache__ ของ RCMB
 - เฉพาะไฟล์ปกติ ไม่ตาม symlink, ไม่ลบโฟลเดอร์, .bak หรือ .broken-*
 - ต้องเก่ากว่าอย่างน้อยหนึ่งชั่วโมง เพื่อไม่แตะไฟล์ที่กำลังเขียน
 """
@@ -58,7 +58,7 @@ def _osiris_cache_dir() -> str | None:
 
 def _directory_specs() -> list[tuple[str, str]]:
     specs = [
-        (os.path.abspath(os.path.expanduser(C.MEMORY_DIR)), "AI Again JSON temp"),
+        (os.path.abspath(os.path.expanduser(C.MEMORY_DIR)), "RCMB JSON temp"),
         (os.path.join(os.path.abspath(C.BASE_DIR), "__pycache__"), "Python bytecode"),
     ]
     cache_dir = _osiris_cache_dir()
@@ -68,7 +68,7 @@ def _directory_specs() -> list[tuple[str, str]]:
 
 
 def _matches_name(category: str, name: str) -> bool:
-    if category == "AI Again JSON temp":
+    if category == "RCMB JSON temp":
         return name in _MEMORY_TEMP_NAMES
     if category == "OSIRIS atomic temp":
         return _OSIRIS_TEMP_NAME.fullmatch(name) is not None
@@ -216,12 +216,12 @@ def preview_text() -> str:
     minimum_hours = report["min_age_seconds"] // 3600
     if not report["items"]:
         return (
-            f"🧹 ไม่พบไฟล์ชั่วคราวที่ AI Again สร้างและเก่ากว่า {minimum_hours} ชั่วโมงครับพี่\n"
+            f"🧹 ไม่พบไฟล์ชั่วคราวที่ RCMB สร้างและเก่ากว่า {minimum_hours} ชั่วโมงครับพี่\n"
             "   คำสั่งนี้ไม่แตะ knowledge, skills, chat memory, OSIRIS cache, .bak หรือ .broken-*"
         )
 
     lines = [
-        f"🧹 ตรวจพบไฟล์ชั่วคราวของ AI Again {report['count']} ไฟล์ "
+        f"🧹 ตรวจพบไฟล์ชั่วคราวของ RCMB {report['count']} ไฟล์ "
         f"({format_size(report['total_bytes'])}, เก่ากว่า {minimum_hours} ชม.)",
     ]
     for item in report["items"][:20]:

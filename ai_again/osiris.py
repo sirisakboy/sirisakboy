@@ -311,7 +311,7 @@ def _post_jsonrpc(payload: dict, timeout: float = MCP_TIMEOUT_SECONDS) -> dict |
             "Accept": "application/json, text/event-stream",
             "Content-Type": "application/json",
             "MCP-Protocol-Version": MCP_PROTOCOL_VERSION,
-            "User-Agent": "AI-Again/2.0 (public OSIRIS world brief)",
+            "User-Agent": "RCMB/2.0 (public OSIRIS world brief)",
         },
     )
     try:
@@ -454,7 +454,7 @@ def _get_public_json(url: str, timeout: float = PUBLIC_LAYER_TIMEOUT_SECONDS) ->
         headers={
             "Accept": "application/json",
             "Cache-Control": "no-cache",
-            "User-Agent": "AI-Again/2.0 (OSIRIS public layer snapshot)",
+            "User-Agent": "RCMB/2.0 (OSIRIS public layer snapshot)",
         },
     )
     try:
@@ -1537,7 +1537,7 @@ class _MCPClient:
             {
                 "protocolVersion": MCP_PROTOCOL_VERSION,
                 "capabilities": {},
-                "clientInfo": {"name": "ai-again", "version": "2.0"},
+                "clientInfo": {"name": "rcmb", "version": "2.0.0"},
             },
         )
         result = response.get("result")

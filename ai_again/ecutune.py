@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-ecutune.py — ผู้ช่วยจูน ECU สำหรับ AI Again
+ecutune.py — ผู้ช่วยจูน ECU สำหรับ RCMB
 ==========================================
 
 ทำอะไร

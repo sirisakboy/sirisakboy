@@ -1,17 +1,19 @@
 # -*- coding: utf-8 -*-
 """
-brain.py — สมองกลางของ AI Again (Central Brain)
+brain.py — สมองกลางของ RCMB (Central Brain)
 ================================================
-นี่คือ "ULTRATHINK" ของ AI Again — คิดเป็นขั้น ก่อนตอบทุกครั้ง
+นี่คือ "ULTRATHINK" ของ RCMB — คิดเป็นขั้น ก่อนตอบทุกครั้ง
 
-ขั้นตอนการคิด 4 ขั้น (ทุกครั้งที่พี่บอยพิมพ์อะไรมาที่ไม่ใช่คำสั่ง /):
+ขั้นตอนหลัก (ทุกครั้งที่พี่บอยพิมพ์อะไรมาที่ไม่ใช่คำสั่ง /):
   ขั้น 1 เข้าใจเจตนา (understand)   — ทักทาย? ถาม? สั่งงาน? เล่าเรื่อง?
+  ก่อนค้นความจำ                   — วัน/เวลาจากระบบ และ brief ปัจจุบันที่ตรง intent
   ขั้น 2 ค้นความจำ (recall)         — ค้น knowledge + skills (หลายคำ, ให้คะแนน)
-  ขั้น 3 ถ้าไม่เจอ → ถามให้สอน (ask) — ห้ามเดา! จดคำถามไว้ใน unknown_log
-  ขั้น 4 ตอบ + บันทึกการเรียนรู้     — ตอบพร้อมอ้างแหล่งที่มา, เก็บสถิติ/แชท
+  ขั้น 3 ฐานพื้นฐาน / Wikipedia / Google — ตอบจากข้อมูลและ excerpt ที่ผ่านกติกา
+  ขั้น 4 AI สาธารณะเป็น fallback สุดท้าย — ไม่ส่งประวัติ/ความจำ และไม่บันทึกคำตอบ
 
 หลักการที่ต้องยึด:
-- ไม่เดา ถ้าไม่รู้ → บอกตรง ๆ ว่ายังไม่รู้ แล้วขอให้สอน
+- ไม่เดา ถ้าไม่พบ → แจ้งตรง ๆ และจด unknown โดยไม่ถามให้สอนอัตโนมัติ
+- /สอน ยังคงเป็นช่องทาง manual; ความรู้เจ้าของชนะผลค้นสาธารณะอัตโนมัติเสมอ
 - ทุกคำตอบที่มาจากความรู้ที่สอนไว้ → อ้างอิง "จากที่พี่สอนผมเมื่อ..."
 - ถ้าเจอหลายรายการ → ให้เลือกสูงสุด 3 อัน ไม่เดาเอาอันเดียว
 - ถ้าคำตอบใหม่ขัดของเก่า → ไม่ทับทันที เก็บรอเจ้าของยืนยัน (กันข้อมูลเสีย)
@@ -26,8 +28,12 @@ import random
 import re
 
 import config as C
+import fundamentals
+import google_search
 import learner
 import osiris
+import public_ai
+import wikipedia_research
 
 # ---------------------------------------------------------------
 # ประเภทเจตนา (intent)
@@ -64,10 +70,21 @@ class Brain:
     สร้างครั้งเดียวตอนเปิดโปรแกรม แล้วใช้ต่อทั้ง session
     """
 
-    def __init__(self, db: dict, session_context: dict | None = None):
+    def __init__(
+        self,
+        db: dict,
+        session_context: dict | None = None,
+        online_research: bool = False,
+        online_google_search: bool = False,
+        online_public_ai: bool = False,
+    ):
         self.db = db
         # Ephemeral OSIRIS context loaded when App starts; never written to db.
         self.session_context = session_context
+        # Direct Brain users/tests are offline by default. App opts into each research provider explicitly.
+        self.online_research = bool(online_research)
+        self.online_google_search = bool(online_google_search)
+        self.online_public_ai = bool(online_public_ai)
         self.last_thought: dict = {}
 
     # ==========================================================
@@ -110,7 +127,18 @@ class Brain:
         คืน {"knowledge": [...], "skills": [...], "found": bool, "ambiguous": bool}
         """
         knowledge_hits = learner.search_knowledge(self.db, text, limit=limit)
+        # Defensive ranking boundary: owner/file/chat knowledge beats automatic
+        # Google snippets whenever both match, even in older memory files.
+        trusted_hits = [item for item in knowledge_hits if item.get("source") != "google_search"]
+        if trusted_hits:
+            knowledge_hits = trusted_hits
         skill_hits = learner.search_skills(self.db, text, limit=limit)
+        # A taught workflow is also owner knowledge; never let a public snippet
+        # outrank it simply because its generic answer scored slightly higher.
+        if skill_hits and knowledge_hits and all(
+            item.get("source") == "google_search" for item in knowledge_hits
+        ):
+            knowledge_hits = []
 
         found = bool(knowledge_hits or skill_hits)
         ambiguous = False
@@ -135,7 +163,7 @@ class Brain:
         }
 
     # ==========================================================
-    # ชั้นความจำเสริม: ถามเรื่องโปรไฟล์/อารมณ์/เวลา
+    # ชั้นความจำเสริม: ถามเรื่องโปรไฟล์/รสนิยมของเจ้าของ
     # ==========================================================
     def _profile_answer(self, text: str) -> str | None:
         """ตอบคำถามเกี่ยวกับพี่บอย/ตัว AI จาก user.json (ไม่ต้องสอน)"""
@@ -158,13 +186,11 @@ class Brain:
                 "   • ค้นความรู้แล้วตอบพร้อมบอกว่าพี่สอนเมื่อไหร่\n"
                 "   • เรียนรู้จากไฟล์ .txt/.md (/เรียนรู้จากไฟล์)\n"
                 "   • สรุปสิ่งที่เรียนรู้วันนี้, export ข้อมูลสำรอง\n"
-                "   • ถ้าไม่รู้ ผมจะถามพี่แทนการเดาครับ\n"
+                "   • ค้น Google พร้อมอ่านหน้าเว็บผลค้นได้ไม่เกิน 2 หน้าและแสดง citations\n"
+                "   • ใช้ AI สาธารณะแบบไม่ต้องมี API key เป็น fallback โดยไม่บันทึกคำตอบ\n"
+                "   • ถ้ายังไม่พบจะไม่เดา; ถ้าต้องการสอนเองใช้ /สอน\n"
                 "พิมพ์ /help เพื่อดูคำสั่งทั้งหมดครับพี่"
             )
-        # ถามเวลาปัจจุบัน (ไม่ใช่ถามเวลาเปิดร้าน)
-        if any(w in low for w in ("กี่โมงแล้ว", "ตอนนี้กี่โมง", "เวลาเท่าไหร่", "ตอนนี้เวลา",
-                                  "วันนี้วันที่", "วันนี้วันอะไร", "วันอะไรแล้ว")):
-            return f"ตอนนี้ {C.thai_datetime(C.now())} ครับพี่"
         if any(w in low for w in ("ชอบอะไร", "รสนิยม", "สไตล์")):
             likes = user.get("likes") or []
             return f"พี่บอยชอบ {', '.join(likes)} ครับ (จำมาจากที่พี่บอกไว้)" if likes else None
@@ -247,6 +273,28 @@ class Brain:
             self.last_thought = result
             return result
 
+        # --- ข้อเท็จจริงจากนาฬิกา/ปฏิทินของเครื่อง (ต้องมาก่อนการค้นความรู้ที่สอน) ---
+        # คำตอบวันนี้/พรุ่งนี้/เมื่อวานคำนวณสด จึงไม่ถูกคำสั่งคงที่ใน knowledge.json บัง
+        built_in_live = fundamentals.answer_dynamic(text)
+        if built_in_live:
+            steps.append("2) คำถามวัน/เวลาปัจจุบัน → คำนวณจากนาฬิกาเครื่องก่อนค้นความจำ")
+            result["reply"] = built_in_live["reply"]
+            result["sources"] = [{
+                "id": f"builtin:{built_in_live['kind']}",
+                "topic": built_in_live["topic"],
+            }]
+            result["topic_hint"] = built_in_live["topic"]
+            self.last_thought = result
+            return result
+
+        # --- ราคาสด/อากาศ/ผู้ดำรงตำแหน่งต้องใช้แหล่งเฉพาะ ห้ามให้ brief ข่าวเก่ามาแทน ---
+        if wikipedia_research.requires_live_source(text):
+            steps.append("2) คำถามราคา/สภาพอากาศ/ผู้ดำรงตำแหน่ง → ต้องใช้แหล่งสดเฉพาะ; ไม่ใช้ snapshot, cache หรือคำสอนเก่า")
+            result["reply"] = wikipedia_research.format_result({"status": "volatile"}, text)
+            result["topic_hint"] = "ข้อมูลเปลี่ยนเร็ว"
+            self.last_thought = result
+            return result
+
         # --- ข้อมูลสถานการณ์ปัจจุบันจาก OSIRIS ที่โหลดไว้ตอนเริ่ม session ---
         # ใช้เฉพาะคำถามเรื่องข่าว/เหตุการณ์ปัจจุบัน; ไม่ยิง API ตามคำถามและไม่เก็บคำตอบนี้ลง chat memory
         live_reply = osiris.answer_current_query(text, self.session_context)
@@ -264,14 +312,22 @@ class Brain:
             self.last_thought = result
             return result
 
-        # --- ขั้น 2: ค้นความจำก่อนเสมอ (ความรู้ที่สอนไว้สำคัญกว่าคำตอบสำเร็จรูป) ---
+        # --- ข้อมูลเปลี่ยนเร็วห้ามตอบจากสำเนา evergreen หรือคำสอนเก่า ---
+        if wikipedia_research.is_volatile_query(text):
+            steps.append("2) ตรวจพบคำถามข้อมูลเปลี่ยนเร็ว → ไม่ใช้ความจำเก่าหรือ Wikipedia เป็นราคาปัจจุบัน")
+            result["reply"] = wikipedia_research.format_result({"status": "volatile"}, text)
+            result["topic_hint"] = "ข้อมูลเปลี่ยนเร็ว"
+            self.last_thought = result
+            return result
+
+        # --- ขั้น 2: ค้นความรู้ที่พี่สอนก่อนข้อเท็จจริงพื้นฐานแบบคงที่ ---
         recall = self.recall(text, limit=3)
         steps.append(
             f"2) ค้นความจำ: knowledge {len(recall['knowledge'])} รายการ, "
             f"skills {len(recall['skills'])} รายการ"
         )
 
-        # --- ถ้าไม่เจอในความจำ → ลองตอบจากโปรไฟล์ (ชื่อ/เวลา/ความสามารถ) ---
+        # --- ถ้าไม่เจอในความจำ → ลองตอบจากโปรไฟล์ (ชื่อ/ความสามารถ/รสนิยม) ---
         if not recall["found"]:
             profile = self._profile_answer(text)
             if profile:
@@ -280,18 +336,154 @@ class Brain:
                 self.last_thought = result
                 return result
 
-        # --- ขั้น 3: ไม่เจอ → ขอให้สอน (ห้ามเดา) ---
+        # --- ความรู้พื้นฐานที่คัดไว้: ใช้หลังความรู้ที่พี่สอน ก่อน public research ---
         if not recall["found"]:
-            steps.append("3) ไม่พบในความจำ → ห้ามเดา: บันทึกคำถามและขอให้พี่บอยสอน")
-            learner.log_unknown(self.db, text, channel=channel)
-            result["needs_teaching"] = True
-            result["ask_teach_topic"] = C.one_line(text, 50)
-            result["topic_hint"] = result["ask_teach_topic"]
-            result["reply"] = (
-                "อันนี้ผมยังไม่รู้ครับพี่ 🙏 สอนผมหน่อยได้ไหม?\n"
-                f"   พิมพ์: /สอน {C.one_line(text, 40)} = [คำตอบ]\n"
-                "   (ผมจดคำถามนี้ไว้ในรายการรอสอนแล้วครับ — ไม่เดาให้พี่ผิด)"
+            built_in_general = fundamentals.answer_general(text)
+            if built_in_general:
+                steps.append("2ข) ไม่พบความรู้ที่พี่สอน → ตอบจากฐานพื้นฐานในตัวโปรแกรม")
+                result["reply"] = built_in_general["reply"]
+                result["sources"] = [{
+                    "id": f"builtin:{built_in_general['kind']}",
+                    "topic": built_in_general["topic"],
+                }]
+                result["topic_hint"] = built_in_general["topic"]
+                self.last_thought = result
+                return result
+
+        # --- ค้น Wikipedia แบบไม่ใช้ API key เมื่อยังไม่พบคำตอบคงที่ ---
+        wiki_result = None
+        if not recall["found"]:
+            wiki_result = wikipedia_research.research(
+                text,
+                allow_network=self.online_research,
             )
+            wiki_status = wiki_result.get("status") if isinstance(wiki_result, dict) else None
+            if wiki_status in {"saved", "updated", "cached", "stale", "not_saved"}:
+                item = wiki_result.get("item") or wiki_result.get("page") or {}
+                steps.append("2ค) ไม่พบในคลังเจ้าของ/ฐานพื้นฐาน → ตรวจและค้น Wikipedia; เก็บเฉพาะผล evergreen ที่ผ่านกฎ")
+                result["reply"] = wikipedia_research.format_result(wiki_result, text, compact=True)
+                if isinstance(item, dict):
+                    result["sources"] = [{
+                        "id": f"wikipedia:{item.get('language', '')}:{item.get('pageid', '')}",
+                        "topic": item.get("topic") or item.get("title", ""),
+                        "time": item.get("retrieved_at"),
+                        "expires_at": item.get("expires_at"),
+                        "url": item.get("url", ""),
+                        "source": "Wikipedia",
+                    }]
+                    result["topic_hint"] = item.get("topic") or item.get("title", "")
+                self.last_thought = result
+                return result
+            if wiki_status == "ambiguous":
+                steps.append("2ค) Wikipedia พบหลายบทความใกล้เคียง → ยังไม่บันทึก เลือกแหล่งก่อน")
+                result["reply"] = wikipedia_research.format_result(wiki_result, text)
+                result["sources"] = [
+                    {"id": f"wikipedia:{page.get('language', '')}:{page.get('pageid', '')}",
+                     "topic": page.get("title", ""), "url": page.get("url", "")}
+                    for page in wiki_result.get("candidates", [])[:3]
+                ]
+                self.last_thought = result
+                return result
+            if wiki_status == "unsafe_query":
+                steps.append("2ค) คำค้นไม่ปลอดภัย → ไม่ส่งคำค้นออกไปยังผู้ให้บริการ")
+                result["reply"] = wikipedia_research.format_result(wiki_result, text)
+                result["topic_hint"] = C.one_line(text, 50)
+                self.last_thought = result
+                return result
+            if wiki_status == "expired":
+                steps.append("2ค) สำเนา Wikipedia หมดอายุ → ไม่ใช้ข้อมูลเก่า; ลอง Google Search ต่อ")
+            if wiki_status == "offline_miss":
+                steps.append("2ค) Wikipedia ไม่มีสำเนา offline ที่ใช้ได้")
+            if wiki_status in {"unavailable", "not_found"}:
+                steps.append("2ค) Wikipedia ไม่มีผลที่ผ่านเกณฑ์หรือค้นไม่ได้")
+
+        # --- ขั้น 3: Google API แล้วอ่านข้อความจากหน้าเว็บผลค้นได้ไม่เกิน 2 หน้า ---
+        if not recall["found"]:
+            google_result = google_search.search(
+                text,
+                allow_network=self.online_google_search,
+            )
+            if google_result.get("status") == "found":
+                learning = google_search.save_to_knowledge(self.db, google_result)
+                google_result["learning_status"] = learning.get("status")
+                if learning.get("status") == "manual_preserved":
+                    item = learning.get("item") or {}
+                    steps.append("3) Google Search ตรงกับความรู้เดิม → ใช้ความรู้ที่บันทึกไว้ ไม่เขียนทับ")
+                    result["reply"] = str(item.get("answer") or "") + (
+                        f"\n\n   (จากความรู้ที่บันทึกไว้: {item.get('topic', '')}"
+                        f" — {C.SOURCE_LABEL_TH.get(item.get('source', ''), item.get('source', ''))})"
+                    )
+                    result["sources"] = [{
+                        "id": item.get("id", ""),
+                        "topic": item.get("topic", ""),
+                        "time": item.get("time"),
+                        "source": item.get("source", ""),
+                    }]
+                    result["topic_hint"] = item.get("topic") or C.one_line(text, 50)
+                    self.last_thought = result
+                    return result
+                steps.append("3) ไม่พบความรู้เดิม → ตอบจาก Google snippets/ข้อความหน้าเว็บที่อ่านได้ไม่เกิน 2 หน้า พร้อม citations")
+                result["reply"] = google_search.format_result(google_result, text)
+                result["sources"] = [
+                    {
+                        "id": f"google-search:{index}",
+                        "topic": citation.get("title", ""),
+                        "url": citation.get("url", ""),
+                        "search_url": citation.get("search_url", ""),
+                        "snippet": citation.get("snippet", ""),
+                        "content_excerpt": citation.get("content_excerpt", ""),
+                        "page_read_status": citation.get("page_read_status", ""),
+                        "page_fetched_at": citation.get("page_fetched_at", ""),
+                        "content_type": citation.get("content_type", ""),
+                        "source": "Google Search",
+                        "time": google_result.get("fetched_at"),
+                    }
+                    for index, citation in enumerate(google_search._result_sources(google_result), 1)
+                ]
+                result["topic_hint"] = google_result.get("query", C.one_line(text, 50))
+                self.last_thought = result
+                return result
+
+            # Google did not yield a usable source; optionally try a final public model.
+            steps.append("3) Wikipedia/Google ยังไม่พบคำตอบที่ใช้ได้ → ลอง AI สาธารณะเป็น fallback ถ้าเปิดไว้")
+            # Only the current safe query is sent; never send chat history or owner memory.
+            # Generated answers are not persisted as knowledge.
+            public_result = None
+            if self.online_public_ai:
+                public_result = public_ai.ask(text, allow_network=self.online_public_ai)
+                if public_result.get("status") == "found":
+                    steps.append("4) Wikipedia/Google ไม่มีคำตอบที่ใช้ได้ → ใช้ AI สาธารณะเป็น fallback; ไม่บันทึกถาวร")
+                    result["reply"] = public_ai.format_result(public_result)
+                    result["sources"] = [{
+                        "id": "public-ai:ai-horde",
+                        "topic": "AI-generated response (unverified)",
+                        "source": "AI Horde public AI",
+                        "model": public_result.get("model", ""),
+                        "time": public_result.get("fetched_at"),
+                        "evidence_type": "generated_unverified",
+                        "citations": [],
+                    }]
+                    result["topic_hint"] = public_result.get("query", C.one_line(text, 50))
+                    self.last_thought = result
+                    return result
+                if public_result.get("status") == "volatile":
+                    steps.append("4) ข้อมูลเปลี่ยนเร็ว → ข้าม AI ทั่วไปที่ยืนยันแหล่งสดไม่ได้")
+                elif public_result.get("status") not in {"disabled", "unsafe_query"}:
+                    steps.append("4) AI สาธารณะยังตอบไม่ได้ → ไม่เดาและไม่บันทึกคำตอบ")
+
+            # No automatic teaching prompt or pending teach task. Keep a small
+            # unknown log; the owner can still explicitly use /สอน at any time.
+            steps.append("4) ยังไม่มีคำตอบที่ใช้ได้ → ไม่เดาและไม่ถามให้สอนอัตโนมัติ")
+            learner.log_unknown(self.db, text, channel=channel)
+            result["topic_hint"] = C.one_line(text, 50)
+            google_reply = google_search.format_result(google_result, text)
+            fallback_replies = []
+            if wiki_result and wiki_result.get("status") == "expired":
+                fallback_replies.append(wikipedia_research.format_result(wiki_result, text))
+            fallback_replies.append(google_reply)
+            if public_result and public_result.get("status") not in {"disabled", "unsafe_query"}:
+                fallback_replies.append(public_ai.format_result(public_result))
+            result["reply"] = "\n\n".join(part for part in fallback_replies if part)
             self.last_thought = result
             return result
 
@@ -351,15 +543,27 @@ class Brain:
                 return result
 
         source_label = C.SOURCE_LABEL_TH.get(item.get("source", ""), item.get("source", ""))
-        # ใช้ "วันที่สอน" ถ้าสอนวันนี้ใช้ "เมื่อสักครู่" เพื่อให้อ่านเป็นธรรมชาติ
-        when = C.age_text(item.get("time"))
-        cite_when = when if when in ("เมื่อสักครู่", "เมื่อวาน") else f"เมื่อ {C.thai_date(item.get('time'))}"
-        cite = (
-            f"\n\n   (จากที่พี่สอนผม{cite_when} | {source_label}"
-            f" | ความมั่นใจ {item.get('confidence', 0)}%)"
-        )
+        if item.get("source") == "google_search":
+            cite = (
+                f"\n\n   (จากผลค้น Google ที่บันทึกไว้ | ความมั่นใจต่ำ "
+                f"{item.get('confidence', 0)}%)"
+            )
+        else:
+            # ใช้ "วันที่สอน" ถ้าสอนวันนี้ใช้ "เมื่อสักครู่" เพื่อให้อ่านเป็นธรรมชาติ
+            when = C.age_text(item.get("time"))
+            cite_when = when if when in ("เมื่อสักครู่", "เมื่อวาน") else f"เมื่อ {C.thai_date(item.get('time'))}"
+            cite = (
+                f"\n\n   (จากที่พี่สอนผม{cite_when} | {source_label}"
+                f" | ความมั่นใจ {item.get('confidence', 0)}%)"
+            )
         result["reply"] = f"{C.prettify_answer(item['answer'])}{cite}"
-        result["sources"] = [{"id": item["id"], "topic": item["topic"], "time": item.get("time")}]
+        result["sources"] = [{
+            "id": item["id"],
+            "topic": item["topic"],
+            "time": item.get("time"),
+            "source": item.get("source"),
+            "citations": item.get("sources", []) if item.get("source") == "google_search" else [],
+        }]
         result["topic_hint"] = item["topic"]
 
         # อัปเดตสถิติการใช้งาน (ยืนยันว่า ความรู้นี้มีประโยชน์จริง)

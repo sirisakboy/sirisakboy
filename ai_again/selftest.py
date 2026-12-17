@@ -8,8 +8,9 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
   1. ระบบไฟล์: สร้าง/อ่าน/บันทึก/กู้ไฟล์เสีย
   2. การสอนความรู้ + สอนซ้ำ (ต้องอัปเดต ไม่ซ้ำ)
   3. สอนสกิลหลายรูปแบบ (1. 2. 3. / บรรทัดใหม่ / ขีด)
-  4. Ask-when-unknown: ถามเรื่องที่ไม่มี → ต้องไม่เดา + จดคำถาม
+  4. Unknown policy: ค้น snippets แบบ mock, ไม่เดา/ไม่ถามสอนอัตโนมัติ และคง /สอน
   5. ค้นหาความรู้ + คำพ้อง + พิมพ์ผิดเล็กน้อย
+  5ข. ฐานพื้นฐานแยกจากความรู้เจ้าของ + วันเวลาจำลอง + คำนวณเลข
   6. แก้ไข (ต้องยืนยันก่อนทับ) / ลบ
   7. เรียนรู้จากไฟล์ (markdown, Q&A, =, ย่อหน้า)
   8. Safe Shell: คำสั่งปลอดภัยผ่าน / คำสั่งอันตรายถูกบล็อก
@@ -17,26 +18,40 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  10. ภาษาอีสาน: บันทึกเฉพาะคำที่เจ้าของสอนและค้นแบบตรงตัว
  11. export ข้อความสำรอง + forgot ไม่ลบของอื่น
  12. ข่าว RSS: parse/filter/จัดหมวด, ตัดคริปโต, cache, allowlist และคำสั่ง (ไม่ออกเน็ต)
- 13. OSIRIS MCP: initialize/tools/call, สอง briefs, sanitize, partial failure และ cache 48 ชั่วโมง/retry (mock)
+ 14. OSIRIS MCP: initialize/tools/call, สอง briefs, sanitize, partial failure และ cache 48 ชั่วโมง/retry (mock)
+ 15. Wikipedia API: mock search/decode, cache/TTL/offline, ambiguous/volatile, privacy+URL guards และ App wiring (ไม่ออกเน็ต)
+ 16. Google JSON API: official endpoint, page-reading safety/limits, citations, persistence/manual precedence และ App wiring (mock, ไม่ออกเน็ต)
+ 17. Public AI Horde chat: no-key endpoint, model selection, privacy guards, no persistence และ fallback precedence (mock)
+ 18. สื่อ: AI Horde image (opt-in/queue/inline response), lyric draft, local whisper.cpp, command/status/privacy wiring (mock)
 """
 
 from __future__ import annotations
 
+import base64
+import copy
+import datetime as dt
+import io
+import json
 import os
 import shutil
 import tempfile
 import time
 import traceback
+from unittest import mock
 
 import commands
 import config as C
 import finance_news
+import google_search
 import ingester
 import isan
 import learner
 import maintenance
 import osiris
+import public_ai
+import public_image
 import storage
+import wikipedia_research
 
 
 class Report:
@@ -863,6 +878,1482 @@ def _run_osiris_suite(db: dict, report: Report, temp_dir: str) -> None:
                  "/osiris [global|thailand|layers]" in help_reply and "/world" in help_reply)
 
 
+def _run_wikipedia_suite(temp_dir: str, report: Report) -> None:
+    """Exercise Wikipedia search/cache safely with mocks only; never open a real connection."""
+    import main as main_module
+    import wikipedia_research as wiki
+    from urllib.parse import parse_qs, urlsplit
+    from urllib.request import Request
+
+    print("\n[15] Wikipedia public API: filtering, citation, TTL, offline and App wiring")
+    config_names = ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    original_config = {name: getattr(C, name) for name in config_names}
+    cache_dir = os.path.join(temp_dir, "wikipedia_cache_test")
+
+    def sample_page(
+        title: str,
+        page_id: int,
+        *,
+        language: str = "en",
+        extract: str | None = None,
+        url: str | None = None,
+    ) -> dict:
+        safe_title = title.replace(" ", "_")
+        return {
+            "pageid": page_id,
+            "title": title,
+            "extract": extract or (
+                f"{title} is an encyclopedic subject. This test excerpt describes its general "
+                "meaning and context using a static public reference article."
+            ),
+            "url": url or f"https://{language}.wikipedia.org/wiki/{safe_title}",
+            "language": language,
+            "namespace": 0,
+            "revision_id": f"{page_id + 1000}",
+            "page_modified": "2026-12-10T12:00:00Z",
+        }
+
+    try:
+        C.MEMORY_DIR = cache_dir
+        C.MEMORY_PATH = os.path.join(cache_dir, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(cache_dir, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(cache_dir, "skills.json")
+        C.USER_PATH = os.path.join(cache_dir, "user.json")
+        C.BACKUP_PATH = os.path.join(cache_dir, "knowledge_backup.txt")
+        os.makedirs(cache_dir, exist_ok=True)
+
+        clean = wiki.sanitize_query("  What is\t\u202e photosynthesis?\x00 ")
+        report.check("Query: ตัด bidi/control และยุบช่องว่างก่อนค้น",
+                     clean == "What is photosynthesis?" and "\u202e" not in clean)
+        rejected_queries = (
+            "owner@example.com",
+            "my address is 12 Test Road",
+            "phone 08 1234 5678",
+            "https://example.invalid/private/path",
+            "Sirisak Khacha",
+            "x" * (wiki.MAX_QUERY_CHARS + 1),
+        )
+        network_calls: list[str] = []
+        unsafe_results = [
+            wiki.research(query, fetcher=lambda q, lang: network_calls.append(q) or [])
+            for query in rejected_queries
+        ]
+        direct_fetch_blocked = False
+        try:
+            wiki._fetch_pages("owner@example.com", "en")
+        except wiki.WikipediaError as exc:
+            direct_fetch_blocked = str(exc) == "unsafe_query"
+        report.check("Privacy: email/address/phone/URL/owner/คำค้นยาว ถูกบล็อกก่อนเรียก fetcher/API",
+                     all(result.get("status") == "unsafe_query" for result in unsafe_results)
+                     and direct_fetch_blocked
+                     and network_calls == [])
+
+        url_checks = (
+            wiki._allowed_wikipedia_url("https://en.wikipedia.org/wiki/Photosynthesis", "en")
+            and wiki._allowed_wikipedia_url("https://th.wikipedia.org/w/api.php?action=query", "th", api=True)
+            and not wiki._allowed_wikipedia_url("http://en.wikipedia.org/wiki/Photosynthesis", "en")
+            and not wiki._allowed_wikipedia_url("https://en.wikipedia.org.evil.invalid/wiki/Fake", "en")
+            and not wiki._allowed_wikipedia_url("https://user@en.wikipedia.org/wiki/Fake", "en")
+            and not wiki._allowed_wikipedia_url("https://en.wikipedia.org:444/wiki/Fake", "en")
+            and not wiki._allowed_wikipedia_url("https://en.wikipedia.org/wiki/../w/api.php", "en")
+            and not wiki._allowed_wikipedia_url("https://en.wikipedia.org/wiki/Fake#external", "en")
+            and not wiki._allowed_wikipedia_url("https://en.wikipedia.org/wiki/Fake?redirect=https://evil.invalid", "en")
+        )
+        report.check("URL: รับเฉพาะ HTTPS Wikipedia ไทย/อังกฤษและปฏิเสธ host/path ที่ไม่ตรง", url_checks)
+        redirect_blocked = False
+        try:
+            wiki._WikipediaRedirectHandler("en").redirect_request(
+                Request("https://en.wikipedia.org/w/api.php"), None, 302, "Found", {},
+                "https://attacker.invalid/collect",
+            )
+        except wiki.WikipediaError:
+            redirect_blocked = True
+        report.check("Redirect: ปฏิเสธการส่ง API redirect ออกนอก Wikipedia", redirect_blocked)
+
+        api_payload = {
+            "query": {"pages": [{
+                "pageid": 777,
+                "ns": 0,
+                "title": "C++",
+                "index": 1,
+                "fullurl": "https://en.wikipedia.org/wiki/C%2B%2B",
+                "extract": "C++ is a general-purpose programming language with a long static history.",
+                "revisions": [{"revid": 1777, "timestamp": "2026-12-10T12:00:00Z"}],
+            }]}
+        }
+        captured: dict[str, object] = {}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def geturl(self):
+                return "https://en.wikipedia.org/w/api.php"
+
+            def read(self, limit: int):
+                captured["read_limit"] = limit
+                return json.dumps(api_payload).encode("utf-8")
+
+        class FakeOpener:
+            def open(self, request, timeout: float):
+                captured["request"] = request
+                captured["timeout"] = timeout
+                return FakeResponse()
+
+        with mock.patch.object(wiki, "build_opener", return_value=FakeOpener()):
+            decoded_pages = wiki._fetch_pages("C++ & photosynthesis", "en")
+        api_request = captured.get("request")
+        parsed_query = parse_qs(urlsplit(api_request.full_url).query) if api_request else {}
+        report.check("API: encode query safely, cap response, decode namespace/revision/canonical source",
+                     len(decoded_pages) == 1
+                     and decoded_pages[0]["pageid"] == 777
+                     and decoded_pages[0]["revision_id"] == "1777"
+                     and decoded_pages[0]["url"] == "https://en.wikipedia.org/wiki/C%2B%2B"
+                     and parsed_query.get("gsrsearch") == ["C++ & photosynthesis"]
+                     and captured.get("read_limit") == wiki.MAX_RESPONSE_BYTES + 1
+                     and captured.get("timeout") == wiki.REQUEST_TIMEOUT_SECONDS
+                     and api_request.get_header("User-agent") == wiki.USER_AGENT)
+
+        photo_page = sample_page(
+            "Photosynthesis",
+            101,
+            extract=(
+                "Photosynthesis is the process by which plants, algae, and some bacteria convert "
+                "light energy into chemical energy. This is a test excerpt from the article lead."
+            ),
+        )
+        saved = wiki.research("What is photosynthesis?", fetcher=lambda _q, _lang: [photo_page])
+        saved_item = saved.get("item", {})
+        retrieved = C.parse_time(saved_item.get("retrieved_at"))
+        expires = C.parse_time(saved_item.get("expires_at"))
+        report.check("Research: เก็บข้อความนำคงที่พร้อม source/revision/retrieved/TTL 365 วัน",
+                     saved.get("status") == "saved"
+                     and saved_item.get("source") == "wikipedia"
+                     and saved_item.get("url") == photo_page["url"]
+                     and saved_item.get("page_modified") == photo_page["page_modified"]
+                     and saved_item.get("ttl_days") == wiki.EVERGREEN_TTL_DAYS
+                     and retrieved is not None and expires is not None and expires > retrieved
+                     and "freshness_checks" not in saved_item.get("review", ""))
+        formatted = wiki.format_result(saved, "What is photosynthesis?", compact=True)
+        report.check("Citation: คำตอบแสดง URL, เวลา/วันหมดอายุ และแจ้งว่าไม่ใช่ LLM fact-check",
+                     photo_page["url"] in formatted
+                     and "หมดอายุสำเนา" in formatted
+                     and "ไม่ใช่ LLM" in formatted)
+
+        def should_not_fetch(_query: str, _language: str):
+            raise AssertionError("offline/cache test attempted a network fetch")
+
+        cached = wiki.research("Photosynthesis", allow_network=False, fetcher=should_not_fetch)
+        report.check("Cache: คำถามคล้ายเดิมใช้ topic alias แบบ offline โดยไม่เรียก fetcher",
+                     cached.get("status") == "cached"
+                     and cached.get("item", {}).get("pageid") == 101)
+
+        thai_page = sample_page(
+            "เปลี่ยนน้ำมันเครื่อง",
+            202,
+            language="th",
+            extract="การเปลี่ยนน้ำมันเครื่องเป็นหัวข้อความรู้ทั่วไปในบทความทดสอบนี้ เกี่ยวกับเครื่องยนต์และการดูแลรักษารถ",
+        )
+        thai_saved = wiki.research("วิธีเปลี่ยนน้ำมันเครื่อง", fetcher=lambda _q, _lang: [thai_page])
+        thai_cached = wiki.research("เปลี่ยนน้ำมันเครื่องยังไง", allow_network=False, fetcher=should_not_fetch)
+        report.check("Cache ไทย: คำถามต่างสำนวนค้นสำเนาเดิมได้ขณะ offline",
+                     thai_saved.get("status") == "saved"
+                     and thai_cached.get("status") == "cached"
+                     and thai_cached.get("item", {}).get("pageid") == 202)
+
+        cache_before_volatile = len(wiki._load_cache()["items"])
+        volatile_calls: list[str] = []
+        gold_result = wiki.research(
+            "ราคาทองวันนี้เท่าไหร่",
+            fetcher=lambda q, _lang: volatile_calls.append(q) or [photo_page],
+        )
+        office_result = wiki.research(
+            "Who is the Prime Minister of Thailand?",
+            fetcher=lambda q, _lang: volatile_calls.append(q) or [photo_page],
+        )
+        latest_howto = wiki.research(
+            "How to install the latest version",
+            fetcher=lambda q, _lang: volatile_calls.append(q) or [photo_page],
+        )
+        report.check("Volatile: ราคา/ตำแหน่งปัจจุบัน/latest ไม่ fetch; how-to ทั่วไปยังไม่ volatile",
+                     gold_result.get("status") == "volatile"
+                     and office_result.get("status") == "volatile"
+                     and latest_howto.get("status") == "volatile"
+                     and not wiki.is_volatile_query("How to change engine oil")
+                     and not wiki.is_volatile_query("What is snow?")
+                     and not wiki.is_volatile_query("What is current electricity?")
+                     and wiki.is_volatile_query("Bitcoin price")
+                     and wiki.is_volatile_query("ราคา Bitcoin")
+                     and volatile_calls == []
+                     and len(wiki._load_cache()["items"]) == cache_before_volatile)
+        volatile_title = sample_page("Current gold price", 303)
+        report.check("Volatile page title: ปฏิเสธ candidate ที่ระบุข้อมูล current/latest",
+                     wiki._review_candidate("gold price", volatile_title) is None)
+
+        not_found = wiki.research("Uncatalogued Zorple concept", fetcher=lambda _q, _lang: [])
+        offline_miss = wiki.research("Offline-only QXZ concept", allow_network=False, fetcher=should_not_fetch)
+        report.check("Not found/offline: ไม่แต่งคำตอบเมื่อผลว่างหรือไม่มีสำเนา",
+                     not_found.get("status") == "not_found"
+                     and offline_miss.get("status") == "offline_miss")
+
+        mercury_pages = [
+            sample_page(
+                "Mercury (planet)", 401,
+                extract="Mercury is the smallest planet in the Solar System and closest to the Sun. It has a rocky surface.",
+            ),
+            sample_page(
+                "Mercury (element)", 402,
+                extract="Mercury is a chemical element with symbol Hg and atomic number 80. It is a silvery liquid metal.",
+            ),
+        ]
+        before_ambiguous = len(wiki._load_cache()["items"])
+        ambiguous = wiki.research("Mercury", fetcher=lambda _q, _lang: mercury_pages)
+        report.check("Ambiguous: ไม่เลือกหรือบันทึกเองเมื่อบทความหลายอันมีคะแนนใกล้กัน",
+                     ambiguous.get("status") == "ambiguous"
+                     and len(ambiguous.get("candidates", [])) == 2
+                     and len(wiki._load_cache()["items"]) == before_ambiguous)
+
+        bad_candidate = sample_page(
+            "Cobalt", 501, url="https://attacker.invalid/wiki/Cobalt",
+            extract="Cobalt is a chemical element with symbol Co and atomic number 27. It is used in alloys.",
+        )
+        report.check("Candidate URL: ไม่แทน URL ภายนอกด้วยลิงก์ปลอมแบบ canonical",
+                     wiki._review_candidate("Cobalt", bad_candidate) is None)
+        wrong_disambiguation = sample_page(
+            "Mercury (planet)", 502,
+            extract="Mercury is the smallest planet in the Solar System and closest to the Sun. It has a rocky surface.",
+        )
+        report.check("Relevance: reject article that misses a meaningful English query term",
+                     wiki._review_candidate("Mercury element", wrong_disambiguation) is None)
+
+        failure_result = wiki.research(
+            "Photosynthesis",
+            force_refresh=True,
+            fetcher=lambda _q, _lang: (_ for _ in ()).throw(wiki.WikipediaError("unavailable")),
+        )
+        report.check("Refresh failure: ใช้เฉพาะสำเนาที่ยังไม่หมดอายุและแจ้งว่า refresh ไม่สำเร็จ",
+                     failure_result.get("status") == "stale"
+                     and "ยังไม่หมดอายุ" in wiki.format_result(failure_result))
+        disabled_refresh = wiki.research(
+            "Photosynthesis", force_refresh=True, allow_network=False, fetcher=should_not_fetch
+        )
+        report.check("Refresh offline: cache ยังใช้ได้แต่บอกชัดว่าการค้นออนไลน์ถูกปิด",
+                     disabled_refresh.get("status") == "refresh_disabled"
+                     and "ปิดการค้นออนไลน์" in wiki.format_result(disabled_refresh))
+
+        cache_data = wiki._load_cache()
+        photo_cached = next(item for item in cache_data["items"] if item.get("pageid") == 101)
+        photo_cached["expires_at"] = (C.now() - dt.timedelta(days=1)).replace(microsecond=0).isoformat()
+        storage.save_json(wiki.cache_path(), cache_data)
+        expired = wiki.research("What is photosynthesis?", allow_network=False, fetcher=should_not_fetch)
+        expired_status = wiki.cache_status()
+        expired_text = wiki.format_result(expired)
+        report.check("TTL: สำเนาหมดอายุไม่ถูกใช้ offline และระบบบอกให้ค้นใหม่",
+                     expired.get("status") == "expired"
+                     and "item" not in expired
+                     and "หมดอายุแล้ว" in expired_text
+                     and expired_status["expired_count"] == 1)
+        expired_db = storage.load_all()
+        expired_thought = main_module.brain_mod.Brain(expired_db, online_research=False).think(
+            "What is photosynthesis?"
+        )
+        report.check("Brain: ไม่แสดงเนื้อหาจาก Wikipedia ที่หมดอายุเป็นคำตอบ",
+                     "หมดอายุแล้ว" in expired_thought["reply"]
+                     and "convert light energy" not in expired_thought["reply"])
+
+        refreshed = wiki.research(
+            "What is photosynthesis?",
+            fetcher=lambda _q, _lang: [sample_page(
+                "Photosynthesis", 101,
+                extract="Photosynthesis is the process by which plants convert light into chemical energy; this refreshed test extract is static.",
+            )],
+        )
+        report.check("TTL refresh: online lookup can replace expired cache and restart its expiry",
+                     refreshed.get("status") == "updated"
+                     and not wiki._item_expired(refreshed.get("item", {})))
+
+        capacity_cache = {"items": []}
+        capacity_pages = [
+            wiki._review_candidate("Photosynthesis", photo_page),
+            wiki._review_candidate("วิธีเปลี่ยนน้ำมันเครื่อง", thai_page),
+            wiki._review_candidate("Cobalt", sample_page("Cobalt", 703)),
+        ]
+        with mock.patch.object(wiki, "MAX_CACHE_ITEMS", 2):
+            first_capacity_item, _ = wiki._store_item(capacity_cache, "Photosynthesis", capacity_pages[0])
+            wiki._store_item(capacity_cache, "วิธีเปลี่ยนน้ำมันเครื่อง", capacity_pages[1])
+            first_capacity_item["expires_at"] = (C.now() - dt.timedelta(days=1)).isoformat()
+            third_capacity_item, third_capacity_status = wiki._store_item(
+                capacity_cache, "Cobalt", capacity_pages[2]
+            )
+        report.check("Capacity: ล้างรายการหมดอายุเพื่อเปิดที่ว่างก่อนปฏิเสธ cache เต็ม",
+                     third_capacity_status == "saved"
+                     and len(capacity_cache["items"]) == 2
+                     and all(item.get("pageid") != 101 for item in capacity_cache["items"])
+                     and third_capacity_item.get("pageid") == 703)
+
+        # Test the public API through Brain/App and assert it never writes into the owner's manual DB.
+        integration_dir = os.path.join(temp_dir, "wikipedia_app_test")
+        db = _fresh_db(integration_dir)
+        fetch_calls: list[tuple[str, str]] = []
+
+        def fake_fetch(query: str, language: str):
+            fetch_calls.append((query, language))
+            return [sample_page(
+                "Photosynthesis", 601,
+                extract="Photosynthesis describes how plants and some organisms use light to make chemical energy in this static test article.",
+            )]
+
+        with mock.patch.object(wiki, "_fetch_pages", side_effect=fake_fetch):
+            online_app = main_module.App(db, osiris_context=None, online_research=True)
+            online_reply, _ = online_app.handle("What is photosynthesis?")
+            offline_app = main_module.App(db, osiris_context=None, online_research=False)
+            offline_reply, _ = offline_app.handle("Photosynthesis")
+        report.check("Wiring: App ส่ง online_research เข้า Brain; ค้นออนไลน์หนึ่งครั้งแล้วใช้ cache offline",
+                     online_app.brain.online_research is True
+                     and offline_app.brain.online_research is False
+                     and len(fetch_calls) == 1
+                     and "https://en.wikipedia.org/wiki/Photosynthesis" in online_reply
+                     and "https://en.wikipedia.org/wiki/Photosynthesis" in offline_reply
+                     and len(db["knowledge"]["items"]) == 0
+                     and os.path.exists(wiki.cache_path()))
+
+        manual_db = copy.deepcopy(db)
+        learner.teach(manual_db, "Photosynthesis", "คำตอบที่เจ้าของสอน", autosave=False)
+        manual_thought = main_module.brain_mod.Brain(manual_db, online_research=False).think("Photosynthesis")
+        report.check("Manual precedence: cache สาธารณะไม่ทับและไม่แย่งความรู้ที่เจ้าของสอน",
+                     "คำตอบที่เจ้าของสอน" in manual_thought["reply"]
+                     and "Wikipedia" not in manual_thought["reply"])
+        stale_price_db = copy.deepcopy(db)
+        learner.teach(stale_price_db, "ราคาทองวันนี้", "สมมติข้อมูลเก่า 9999 บาท", autosave=False)
+        stale_price_thought = main_module.brain_mod.Brain(
+            stale_price_db,
+            session_context={
+                "fetched_at": "2026-12-15T00:00:00Z",
+                "global": {"ok": True, "items": [{"kind": "market", "title": "Gold price market snapshot"}]},
+                "thailand": {"ok": True, "items": [{"kind": "market", "title": "Thailand gold market snapshot"}]},
+            },
+            online_research=False,
+        ).think("ราคาทองวันนี้ในประเทศไทยเท่าไหร่")
+        report.check("Volatile Brain guard: ไม่ใช้แม้แต่คำสอนเก่าตอบราคาปัจจุบัน",
+                     "เปลี่ยนเร็ว" in stale_price_thought["reply"]
+                     and "9999" not in stale_price_thought["reply"])
+
+        with mock.patch.dict(os.environ, {"AI_AGAIN_WIKIPEDIA": "off"}):
+            env_disabled = main_module.App(db, osiris_context=None)
+        with mock.patch.dict(os.environ, {"AI_AGAIN_WIKIPEDIA": "1"}):
+            env_enabled = main_module.App(db, osiris_context=None)
+        report.check("Config: env ปิด/เปิด Wikipedia และ App/Brain ใช้ค่าเดียวกัน",
+                     not env_disabled.online_research
+                     and not env_disabled.brain.online_research
+                     and env_enabled.online_research
+                     and env_enabled.brain.online_research)
+
+        command_app = main_module.App(db, osiris_context=None, online_research=False)
+        with mock.patch.object(wiki, "research", return_value={"status": "offline_miss"}) as research_mock:
+            command_app.handle("/wiki sample subject")
+            command_app.handle("/wiki refresh sample subject")
+        calls = research_mock.call_args_list
+        help_reply, _ = command_app.handle("/help")
+        report.check("Commands: /wiki และ /wiki refresh ใช้งานได้, ตั้ง force_refresh ถูกและ help บอกคำสั่ง",
+                     len(calls) == 2
+                     and calls[0].args[0] == "sample subject"
+                     and calls[0].kwargs == {"force_refresh": False, "allow_network": False}
+                     and calls[1].args[0] == "sample subject"
+                     and calls[1].kwargs == {"force_refresh": True, "allow_network": False}
+                     and "/wiki [question]" in help_reply)
+        wiki_status_reply, _ = command_app.handle("/วิกิ สถานะ")
+        report.check("Commands: /วิกิ สถานะ แสดง active/expired และ path ของ cache",
+                     "ยังไม่หมดอายุ" in wiki_status_reply
+                     and "หมดอายุแล้ว" in wiki_status_reply
+                     and wiki.cache_path() in wiki_status_reply)
+    finally:
+        for name, value in original_config.items():
+            setattr(C, name, value)
+
+
+def _run_google_search_suite(temp_dir: str, report: Report) -> None:
+    """Exercise official Google JSON API handling with fixtures only; never open the network."""
+    import main as main_module
+    import schema
+    from urllib.parse import parse_qs, urlsplit
+    from urllib.request import Request
+
+    print("\n[16] Google Programmable Search JSON API: bounded page reading, citations and persistence")
+
+    query = "What is photosynthesis?"
+    source_payload = {
+        "items": [
+            {
+                "title": "A &amp; B",
+                "snippet": "<b>Only snippet</b> &amp; source.",
+                "link": "https://example.test/a",
+                "displayLink": "example.test",
+                "htmlSnippet": "HTML_ONLY_MUST_NOT_SURVIVE",
+                "pagemap": {"metatags": [{"body": "PAGE_BODY_MUST_NOT_SURVIVE"}]},
+            },
+            {"title": "bad scheme", "snippet": "drop", "link": "javascript:alert(1)"},
+            {"title": "duplicate", "snippet": "drop duplicate", "link": "https://example.test/a"},
+            {"title": "non-HTTPS", "snippet": "drop", "link": "http://insecure.test/a"},
+            {"title": "Second result", "snippet": "Another short snippet.", "link": "https://second.test/page"},
+            {"title": "Third result", "snippet": "A third result is retained but not page-read.", "link": "https://third.test/page"},
+        ],
+    }
+    decoded = google_search._decode_results(source_payload)
+    report.check(
+        "Decoder: เก็บเฉพาะ title/snippet/HTTPS link, escape HTML และตัด field เนื้อหาหน้าเว็บ",
+        len(decoded) == 3
+        and decoded[0]["title"] == "A & B"
+        and decoded[0]["snippet"] == "Only snippet & source."
+        and set(decoded[0]) == {"title", "snippet", "url"}
+        and "PAGE_BODY_MUST_NOT_SURVIVE" not in repr(decoded)
+        and "HTML_ONLY_MUST_NOT_SURVIVE" not in repr(decoded),
+    )
+    rejected_error_payload = False
+    try:
+        google_search._decode_results({"error": {"message": "fixture"}})
+    except google_search.GoogleSearchError:
+        rejected_error_payload = True
+    report.check("Decoder: ปฏิเสธ response ที่มี error แทนผลค้น", rejected_error_payload)
+
+    report.check(
+        "Privacy: ปฏิเสธ email, URL, คำถามส่วนตัว และ query ยาวเกินกำหนด",
+        not wikipedia_research.is_safe_query("contact boy@example.com")
+        and not wikipedia_research.is_safe_query("https://example.test")
+        and not wikipedia_research.is_safe_query("my password reset")
+        and not wikipedia_research.is_safe_query("x" * (google_search.MAX_QUERY_CHARS + 1)),
+    )
+
+    # Fake the official JSON API endpoint; page text below also uses mock responses only.
+    request_capture: dict = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def geturl(self):
+            return google_search.API_ENDPOINT
+
+        def read(self, limit):
+            request_capture["read_limit"] = limit
+            return json.dumps(source_payload).encode("utf-8")
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            request_capture["url"] = request.full_url
+            request_capture["timeout"] = timeout
+            request_capture["method"] = request.get_method()
+            return FakeResponse()
+
+    with mock.patch.object(google_search, "build_opener", return_value=FakeOpener()):
+        fetched_payload = google_search._fetch_payload(query, "test-key", "test-engine")
+    parsed_request = urlsplit(request_capture["url"])
+    params = parse_qs(parsed_request.query)
+    report.check(
+        "Transport: GET ไป official customsearch.googleapis.com endpoint โดยจำกัด fields/bytes/time",
+        parsed_request.scheme == "https"
+        and parsed_request.netloc == "customsearch.googleapis.com"
+        and parsed_request.path == "/customsearch/v1"
+        and params.get("key") == ["test-key"]
+        and params.get("cx") == ["test-engine"]
+        and params.get("q") == [query]
+        and params.get("fields") == ["items(title,snippet,link)"]
+        and params.get("num") == [str(google_search.MAX_RESULTS)]
+        and request_capture.get("method") == "GET"
+        and request_capture.get("timeout") == google_search.REQUEST_TIMEOUT_SECONDS
+        and request_capture.get("read_limit") == google_search.MAX_RESPONSE_BYTES + 1
+        and fetched_payload == source_payload,
+    )
+    redirect_blocked = False
+    try:
+        google_search._GoogleRedirectHandler().redirect_request(
+            Request(google_search.API_ENDPOINT), None, 302, "Found", {}, "https://outside.test/article"
+        )
+    except google_search.GoogleSearchError as exc:
+        redirect_blocked = str(exc) == "redirect_rejected"
+    report.check("Transport: บล็อก redirect ออกจาก official API ไป URL ผลค้น", redirect_blocked)
+
+    page_html = b"""<!doctype html><html><head>
+    <title>HEAD_TEXT_MUST_NOT_SURVIVE</title><script>RUN_SCRIPT_MUST_NOT_SURVIVE</script>
+    <style>.x { color: red; } CSS_TEXT_MUST_NOT_SURVIVE</style></head><body>
+    <nav>NAV_TEXT_MUST_NOT_SURVIVE</nav><header>HEADER_TEXT_MUST_NOT_SURVIVE</header>
+    <footer>FOOTER_TEXT_MUST_NOT_SURVIVE</footer>
+    <div hidden>HIDDEN_TEXT_MUST_NOT_SURVIVE</div>
+    <div aria-hidden="true">ARIA_HIDDEN_MUST_NOT_SURVIVE</div>
+    <div style="display:none">CSS_HIDDEN_MUST_NOT_SURVIVE</div>
+    <img hidden src="/ignored.png"><main><h1>Photosynthesis in Plants</h1>
+    <p>Photosynthesis captures sunlight and converts it into chemical energy stored in sugars.
+    Chlorophyll in plant cells plays an essential role in absorbing red and blue light.</p>
+    <p>Plants use this energy to grow and release oxygen into the surrounding atmosphere.</p>
+    </main></body></html>"""
+    page_calls: list[str] = []
+
+    def page_response(status: int = 200, *, content_type: str = "text/html; charset=utf-8",
+                      body: bytes = page_html, headers: dict | None = None) -> dict:
+        response_headers = {"Content-Type": content_type, "Content-Length": str(len(body))}
+        response_headers.update(headers or {})
+        return {"status": status, "headers": response_headers, "body": body}
+
+    def page_requester(url: str) -> dict:
+        page_calls.append(url)
+        return page_response()
+
+    page_result = google_search.fetch_page_content(
+        "https://example.test/article", "photosynthesis plants", requester=page_requester,
+    )
+    report.check(
+        "Page reader: อ่าน HTML เป็น excerpt ที่เกี่ยวข้อง; ตัด script/style/nav/header/footer และ hidden text",
+        page_result.get("status") == "found"
+        and "sunlight" in page_result.get("excerpt", "")
+        and "oxygen" in page_result.get("excerpt", "")
+        and all(secret not in page_result.get("excerpt", "") for secret in (
+            "HEAD_TEXT_MUST_NOT_SURVIVE", "RUN_SCRIPT_MUST_NOT_SURVIVE",
+            "CSS_TEXT_MUST_NOT_SURVIVE", "NAV_TEXT_MUST_NOT_SURVIVE",
+            "HEADER_TEXT_MUST_NOT_SURVIVE", "FOOTER_TEXT_MUST_NOT_SURVIVE",
+            "HIDDEN_TEXT_MUST_NOT_SURVIVE", "ARIA_HIDDEN_MUST_NOT_SURVIVE",
+            "CSS_HIDDEN_MUST_NOT_SURVIVE",
+        ))
+        and len(page_calls) == 1
+        and page_result.get("final_url") == "https://example.test/article"
+        and len(page_result.get("excerpt", "")) <= google_search.MAX_PAGE_EXCERPT_CHARS,
+    )
+    blocked_url_calls: list[str] = []
+    bad_start = google_search.fetch_page_content(
+        "https://example.test/start", query,
+        requester=lambda url: blocked_url_calls.append(url) or {
+            "status": 302, "headers": {"Location": "http://127.0.0.1/private"}, "body": b"",
+        },
+    )
+    report.check(
+        "Page safety: ปฏิเสธ URL ที่ไม่ใช่ HTTPS และ redirect ออกจาก HTTPS โดยไม่เรียกปลายทาง",
+        google_search.fetch_page_content("http://example.test/article", query, requester=page_requester).get("status") == "unsafe_url"
+        and bad_start.get("status") == "redirect_rejected"
+        and blocked_url_calls == ["https://example.test/start"],
+    )
+    redirect_calls: list[str] = []
+
+    def relative_redirect_requester(url: str) -> dict:
+        redirect_calls.append(url)
+        if url.endswith("/start"):
+            return {"status": 302, "headers": {"Location": "/article"}, "body": b""}
+        return page_response(content_type="text/plain; charset=utf-8", body=(
+            b"Photosynthesis is the process by which plants convert sunlight into chemical energy. "
+            b"It supports growth and releases oxygen into the air."
+        ))
+
+    redirected_page = google_search.fetch_page_content(
+        "https://example.test/start", "photosynthesis plants", requester=relative_redirect_requester,
+    )
+    too_large = google_search.fetch_page_content(
+        "https://example.test/large", query,
+        requester=lambda _url: {
+            "status": 200,
+            "headers": {"Content-Type": "text/plain", "Content-Length": str(google_search.MAX_PAGE_BYTES + 1)},
+            "body": b"",
+        },
+    )
+    unsupported = google_search.fetch_page_content(
+        "https://example.test/file", query,
+        requester=lambda _url: page_response(content_type="application/pdf", body=b"%PDF"),
+    )
+    redirect_limit_calls: list[str] = []
+
+    def unlimited_redirect_requester(url: str) -> dict:
+        redirect_limit_calls.append(url)
+        suffix = int(url.rsplit("/", 1)[-1])
+        return {"status": 302, "headers": {"Location": f"/{suffix + 1}"}, "body": b""}
+
+    redirect_limit = google_search.fetch_page_content(
+        "https://example.test/0", query, requester=unlimited_redirect_requester,
+    )
+    report.check(
+        "Page limits: อนุญาต relative HTTPS redirect แบบจำกัด; ปฏิเสธไฟล์ที่ใหญ่หรือชนิดไม่รองรับ",
+        redirected_page.get("status") == "found"
+        and redirected_page.get("final_url") == "https://example.test/article"
+        and redirect_calls == ["https://example.test/start", "https://example.test/article"]
+        and too_large.get("status") == "page_too_large"
+        and unsupported.get("status") == "unsupported_content"
+        and redirect_limit.get("status") == "redirect_limit"
+        and len(redirect_limit_calls) == google_search.MAX_PAGE_REDIRECTS + 1,
+    )
+    public_record = (google_search.socket.AF_INET, google_search.socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))
+    private_record = (google_search.socket.AF_INET, google_search.socket.SOCK_STREAM, 6, "", ("10.0.0.8", 443))
+    with mock.patch.object(google_search.socket, "getaddrinfo", return_value=[public_record]):
+        public_host = google_search._resolve_public_host("safe.example.org")
+    with mock.patch.object(google_search.socket, "getaddrinfo", return_value=[public_record, private_record]):
+        mixed_host = google_search._resolve_public_host("mixed.example.org")
+    report.check(
+        "SSRF guard: ปัก public IP ได้ แต่ fail-closed เมื่อ DNS มี private IP ปน",
+        public_host == "8.8.8.8" and mixed_host is None
+        and google_search._resolve_public_host("127.0.0.1") is None
+        and google_search._resolve_public_host("service.local") is None,
+    )
+    pin_capture: dict = {}
+    raw_socket = object()
+
+    class FakeTLSContext:
+        verify_mode = google_search.ssl.CERT_REQUIRED
+        check_hostname = True
+
+        def wrap_socket(self, sock, *, server_hostname):
+            pin_capture["raw_socket"] = sock
+            pin_capture["tls_hostname"] = server_hostname
+            return object()
+
+    with mock.patch.object(google_search.ssl, "create_default_context", return_value=FakeTLSContext()):
+        with mock.patch.object(google_search.socket, "create_connection", return_value=raw_socket) as socket_connect:
+            pinned_connection = google_search._PinnedHTTPSConnection(
+                "source.example.org", "8.8.8.8", google_search.REQUEST_TIMEOUT_SECONDS,
+            )
+            pinned_connection.connect()
+    report.check(
+        "Pinned HTTPS: เชื่อมต่อ IP ที่ตรวจแล้วโดยยังตรวจ TLS hostname เดิม",
+        socket_connect.call_args.args[0] == ("8.8.8.8", 443)
+        and pin_capture == {"raw_socket": raw_socket, "tls_hostname": "source.example.org"},
+    )
+
+    fetch_calls: list[tuple[str, str, str]] = []
+    page_fetch_calls: list[tuple[str, str]] = []
+
+    def fake_page_fetch(url: str, page_query: str) -> dict:
+        page_fetch_calls.append((url, page_query))
+        return {
+            "status": "found",
+            "excerpt": "Photosynthesis captures light energy and converts it into chemical energy inside plants. "
+                       "The expanded page explains chlorophyll and the oxygen released during this process.",
+            "content_type": "text/html",
+            "final_url": url,
+            "fetched_at": "2026-12-12T00:00:01+00:00",
+        }
+
+    def fake_fetch(search_query: str, api_key: str, engine_id: str) -> dict:
+        fetch_calls.append((search_query, api_key, engine_id))
+        return source_payload
+
+    credentials = {
+        "AI_AGAIN_GOOGLE_SEARCH": "1",
+        "AI_AGAIN_GOOGLE_DEEP_SEARCH": "1",
+        "GOOGLE_API_KEY": "test-key",
+        "GOOGLE_CSE_ID": "test-engine",
+    }
+    with mock.patch.dict(os.environ, credentials):
+        result = google_search.search(query, fetcher=fake_fetch, page_fetcher=fake_page_fetch)
+    report.check(
+        "Search: ใช้เฉพาะคำถามปัจจุบันและ credentials จาก environment; mock สำเร็จ",
+        result.get("status") == "found"
+        and result.get("query") == query
+        and len(result.get("results", [])) == 3
+        and len(page_fetch_calls) == google_search.MAX_PAGE_FETCHES
+        and page_fetch_calls == [
+            ("https://example.test/a", query),
+            ("https://second.test/page", query),
+        ]
+        and result["results"][0].get("page_read_status") == "found"
+        and result["results"][0].get("content_excerpt", "").startswith("Photosynthesis captures")
+        and "page_read_status" not in result["results"][2]
+        and fetch_calls == [(query, "test-key", "test-engine")],
+    )
+    before_unsafe_calls = len(fetch_calls)
+    before_page_calls = len(page_fetch_calls)
+    with mock.patch.dict(os.environ, credentials):
+        unsafe = google_search.search(
+            "my password reset", fetcher=fake_fetch, page_fetcher=fake_page_fetch,
+        )
+    with mock.patch.dict(os.environ, {
+        **credentials,
+        "AI_AGAIN_GOOGLE_DEEP_SEARCH": "0",
+    }):
+        snippets_only = google_search.search(
+            query, fetcher=fake_fetch, page_fetcher=fake_page_fetch,
+        )
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_GOOGLE_SEARCH": "0",
+        "GOOGLE_API_KEY": "test-key",
+        "GOOGLE_CSE_ID": "test-engine",
+    }):
+        disabled = google_search.search(query, fetcher=fake_fetch)
+    with mock.patch.dict(os.environ, {"AI_AGAIN_GOOGLE_SEARCH": "1"}, clear=True):
+        not_configured = google_search.search(query, fetcher=fake_fetch)
+    report.check(
+        "Search: privacy guard ทำงานก่อน fetch; ปิด feature/ไม่มี credentials ก็ไม่เรียก fetcher",
+        unsafe.get("status") == "unsafe_query"
+        and disabled.get("status") == "disabled"
+        and not_configured.get("status") == "not_configured"
+        and snippets_only.get("status") == "found"
+        and snippets_only["results"][0].get("page_read_status") == "disabled"
+        and len(page_fetch_calls) == before_page_calls
+        and len(fetch_calls) == before_unsafe_calls + 1,
+    )
+
+    original_memory_config = {
+        name: getattr(C, name)
+        for name in ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    }
+    google_memory_dir = os.path.join(temp_dir, "google_search_memory")
+    try:
+        C.MEMORY_DIR = google_memory_dir
+        C.MEMORY_PATH = os.path.join(google_memory_dir, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(google_memory_dir, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(google_memory_dir, "skills.json")
+        C.USER_PATH = os.path.join(google_memory_dir, "user.json")
+        C.BACKUP_PATH = os.path.join(google_memory_dir, "knowledge_backup.txt")
+        db = storage.load_all()
+
+        saved = google_search.save_to_knowledge(db, result)
+        saved_item = saved.get("item") or {}
+        report.check(
+            "Persistence: เก็บ page excerpt/snippet พร้อม citations/query/time และ confidence ต่ำ",
+            saved.get("status") == "saved"
+            and saved_item.get("source") == "google_search"
+            and saved_item.get("confidence") == google_search.GOOGLE_CONFIDENCE
+            and saved_item.get("evidence_type") == "google_search_page_excerpt"
+            and saved_item.get("auto_learned") is True
+            and saved_item.get("search_query") == query
+            and saved_item.get("sources", [{}])[0].get("url") == "https://example.test/a"
+            and saved_item.get("sources", [{}])[0].get("search_url") == "https://example.test/a"
+            and "Photosynthesis captures light energy" in saved_item.get("sources", [{}])[0].get("content_excerpt", "")
+            and "Photosynthesis captures light energy" in saved_item.get("answer", ""),
+        )
+
+        updated_result = copy.deepcopy(result)
+        updated_result["fetched_at"] = "2026-12-12T00:00:00+00:00"
+        updated_result["results"][0]["snippet"] = "Updated snippet, still API-provided."
+        updated_result["results"][0]["content_excerpt"] = "Updated page passage with more detailed evidence."
+        updated = google_search.save_to_knowledge(db, updated_result)
+        restored = storage.load_all()
+        restored_item = restored["knowledge"]["items"][0]
+        report.check(
+            "Persistence: query เดิมอัปเดต record เดิมและ metadata ผ่าน JSON reload",
+            updated.get("status") == "updated"
+            and len(restored["knowledge"]["items"]) == 1
+            and restored_item.get("sources", [{}])[0].get("snippet") == "Updated snippet, still API-provided."
+            and restored_item.get("sources", [{}])[0].get("content_excerpt") == "Updated page passage with more detailed evidence."
+            and restored_item.get("evidence_type") == "google_search_page_excerpt"
+            and restored_item.get("search_fetched_at") == updated_result["fetched_at"],
+        )
+
+        volatile_result = {
+            "status": "found",
+            "query": "ราคาทองวันนี้",
+            "fetched_at": C.stamp(),
+            "results": [{
+                "title": "Gold price today",
+                "snippet": "Example price snippet.",
+                "url": "https://gold.example.test/",
+            }],
+        }
+        volatile_saved = google_search.save_to_knowledge(db, volatile_result)
+        report.check("Persistence: ปฏิเสธการเก็บ query ราคา/ข้อมูลเปลี่ยนเร็วเป็นความรู้ถาวร",
+                     volatile_saved.get("status") == "not_saved_volatile"
+                     and len(db["knowledge"]["items"]) == 1)
+
+        taught = learner.teach(db, query, "คำตอบที่เจ้าของสอนเอง", autosave=False)
+        preserved = google_search.save_to_knowledge(db, updated_result)
+        manual_hits = learner.search_knowledge(db, query)
+        report.check(
+            "Manual precedence: /สอน ยกระดับ record เดิมเป็น manual และ Google ไม่เขียนทับ",
+            taught.get("ok") is True
+            and taught["item"].get("source") == "manual"
+            and taught["item"].get("manual_override") is True
+            and preserved.get("status") == "manual_preserved"
+            and taught["item"].get("answer") == "คำตอบที่เจ้าของสอนเอง"
+            and manual_hits and manual_hits[0].get("source") == "manual",
+        )
+
+        # A legacy/duplicated automatic row must not outrank a matching owner row.
+        shadow = schema.new_knowledge_item(
+            topic=query, answer="Google duplicate should lose", source="google_search",
+            taught_by="Google Search", confidence=google_search.GOOGLE_CONFIDENCE, item_id="K-9999",
+        )
+        shadow.update({"search_query": query, "auto_learned": True, "sources": result["results"][:1]})
+        db["knowledge"]["items"].append(shadow)
+        brain = main_module.brain_mod.Brain(db, online_research=False, online_google_search=False)
+        thought = brain.think(query)
+        report.check("Recall precedence: ความรู้ manual ที่ตรงกันชนะ duplicate Google snippet",
+                     "คำตอบที่เจ้าของสอนเอง" in thought["reply"]
+                     and "Google duplicate should lose" not in thought["reply"])
+        skill_db = copy.deepcopy(db)
+        learner.teach_skill(skill_db, "ตั้งไฟหน้า Zorblax", "1. ตรวจตำแหน่ง 2. ปรับตามคู่มือ", autosave=False)
+        google_skill_shadow = schema.new_knowledge_item(
+            topic="ตั้งไฟหน้า Zorblax", answer="Google snippet must not replace taught steps",
+            source="google_search", confidence=google_search.GOOGLE_CONFIDENCE, item_id="K-10000",
+        )
+        skill_db["knowledge"]["items"].append(google_skill_shadow)
+        skill_thought = main_module.brain_mod.Brain(
+            skill_db, online_research=False, online_google_search=False,
+        ).think("ตั้งไฟหน้า Zorblax")
+        report.check("Recall precedence: สกิลที่เจ้าของสอนชนะ Google snippet ที่หัวข้อตรงกัน",
+                     "ตรวจตำแหน่ง" in skill_thought["reply"]
+                     and "Google snippet must not replace" not in skill_thought["reply"])
+
+        # End-to-end App fallback with search mocked; Wikipedia remains offline in this test.
+        app_query = "What causes an aurora?"
+        app_result = {
+            "status": "found",
+            "query": app_query,
+            "fetched_at": C.stamp(),
+            "results": [{
+                "title": "Aurora",
+                "snippet": "A short search-result excerpt about auroras.",
+                "url": "https://science.example.test/aurora",
+                "final_url": "https://science.example.test/aurora-guide",
+                "page_read_status": "found",
+                "content_excerpt": "Auroras form when charged particles from the Sun interact with gases in Earth's upper atmosphere. The collisions produce colorful light displays near the poles.",
+                "page_fetched_at": "2026-12-12T00:00:02+00:00",
+            }],
+        }
+        app_db = storage.load_all()
+        app = main_module.App(
+            app_db, osiris_context=None, online_research=False, online_google_search=True,
+        )
+        with mock.patch.object(google_search, "search", return_value=app_result) as search_mock:
+            app_reply, _ = app.handle(app_query)
+        app_item = next((
+            item for item in app_db["knowledge"]["items"]
+            if item.get("source") == "google_search" and item.get("search_query") == app_query
+        ), None)
+        report.check(
+            "App wiring: fallback ตอบจากข้อความหน้าเว็บพร้อม citation และบันทึก excerpt โดยใช้ผลค้น mock",
+            search_mock.call_args is not None
+            and search_mock.call_args.args == (app_query,)
+            and search_mock.call_args.kwargs == {"allow_network": True}
+            and "Auroras form when charged particles" in app_reply
+            and "https://science.example.test/aurora-guide" in app_reply
+            and app_item is not None
+            and app_item.get("source") == "google_search"
+            and app_item.get("evidence_type") == "google_search_page_excerpt"
+            and "Auroras form when charged particles" in app_item.get("sources", [{}])[0].get("content_excerpt", ""),
+        )
+
+        unknown_query = "Who invented the fictional Zorblax engine?"
+        unknown_db = storage.load_all()
+        unknown_app = main_module.App(
+            unknown_db, osiris_context=None, online_research=False, online_google_search=False,
+        )
+        unknown_reply, _ = unknown_app.handle(unknown_query)
+        manual_reply, _ = unknown_app.handle("/สอน Zorblax engine = คำตอบที่เจ้าของเพิ่มเอง")
+        manual_added = learner.find_by_topic(unknown_db, "Zorblax engine")
+        report.check(
+            "Unknown policy: ไม่ตั้ง pending/ไม่ขอให้สอน; คำสั่ง /สอน ยังใช้งานได้เอง",
+            unknown_db["memory"].get("pending") is None
+            and "สอนผมหน่อย" not in unknown_reply
+            and manual_added is not None
+            and manual_added.get("source") == "manual"
+            and "จำแล้ว" in manual_reply,
+        )
+    finally:
+        for name, value in original_memory_config.items():
+            setattr(C, name, value)
+
+
+def _run_public_ai_suite(temp_dir: str, report: Report) -> None:
+    """Test AI Horde anonymous chat with fixtures only; never contact the provider."""
+    import io
+    import main as main_module
+    from urllib.error import HTTPError
+    from urllib.parse import urlsplit
+
+    print("\n[17] AI Horde public AI: no key, explicit opt-in, privacy guards and no persistence")
+    query = "Why does a prism split white light?"
+    models_payload = {
+        "data": [
+            {"id": "stale/model", "x_horde": {"workers": 0, "queued": 0}},
+            {"id": "koboldcpp/slow-model", "x_horde": {"workers": 1, "queued": 8}},
+            {"id": "koboldcpp/fast-model", "x_horde": {"workers": 4, "queued": 1}},
+            {"id": "koboldcpp/second-model", "x_horde": {"workers": 2, "queued": 1}},
+            {"id": "invalid:model-variant", "x_horde": {"workers": 8, "queued": 0}},
+            {"id": "koboldcpp/third-model", "x_horde": {"workers": 1, "queued": 4}},
+        ],
+    }
+    selected_models = public_ai._select_models(models_payload)
+    report.check(
+        "Models: เลือกเฉพาะ model ID ที่ active, เรียงตามคิวต่อ worker และจำกัดไม่เกิน 5",
+        selected_models[:2] == ["koboldcpp/fast-model", "koboldcpp/second-model"]
+        and "stale/model" not in selected_models
+        and "invalid:model-variant" not in selected_models
+        and len(selected_models) <= public_ai.MAX_MODEL_CHOICES,
+    )
+
+    captures: list[dict] = []
+
+    class FakeResponse:
+        def __init__(self, payload: dict, url: str):
+            self.raw = json.dumps(payload).encode("utf-8")
+            self.url = url
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def geturl(self):
+            return self.url
+
+        def read(self, limit):
+            captures[-1]["read_limit"] = limit
+            return self.raw
+
+    class FakeOpener:
+        def open(self, request, timeout):
+            parsed = urlsplit(request.full_url)
+            capture = {
+                "method": request.get_method(),
+                "url": request.full_url,
+                "timeout": timeout,
+                "authorization": request.get_header("Authorization"),
+                "x_title": request.get_header("X-title"),
+                "body": request.data,
+            }
+            captures.append(capture)
+            if parsed.path == public_ai.MODELS_PATH:
+                payload = models_payload
+            else:
+                payload = {
+                    "model": "koboldcpp/fast-model",
+                    "choices": [{"message": {"content": "A prism separates colors because each wavelength refracts by a different amount."}}],
+                }
+            return FakeResponse(payload, request.full_url)
+
+    with mock.patch.object(public_ai, "build_opener", return_value=FakeOpener()):
+        models = public_ai._fetch_models()
+        chat_payload = public_ai._fetch_completion(models, query)
+        decoded_answer = public_ai._decode_completion(chat_payload)
+    sent_body = json.loads(captures[1]["body"].decode("utf-8"))
+    report.check(
+        "Transport: official HTTPS AI Horde endpoint, no Authorization/key, static title and only current question",
+        len(captures) == 2
+        and captures[0]["method"] == "GET"
+        and captures[0]["url"] == public_ai.BASE_URL + "/models"
+        and captures[1]["method"] == "POST"
+        and captures[1]["url"] == public_ai.BASE_URL + "/chat/completions"
+        and all(urlsplit(row["url"]).scheme == "https" and urlsplit(row["url"]).hostname == public_ai.API_HOST for row in captures)
+        and all(row["authorization"] is None for row in captures)
+        and captures[1]["x_title"] == "RCMB v2.0.0"
+        and sent_body["models"] == models
+        and sent_body["messages"][-1] == {"role": "user", "content": query}
+        and all(item["role"] != "assistant" for item in sent_body["messages"])
+        and sent_body["max_tokens"] <= 512
+        and decoded_answer.get("status") == "found"
+        and "different amount" in decoded_answer.get("answer", ""),
+    )
+
+    no_network_calls: list[str] = []
+
+    def forbidden_model_fetch() -> dict:
+        no_network_calls.append("models")
+        return models_payload
+
+    def fake_completion(_models: list[str], sent_query: str) -> dict:
+        no_network_calls.append(sent_query)
+        return {
+            "model": "koboldcpp/fast-model",
+            "choices": [{"message": {"content": "Clear answer.\x1b[31m terminal-safe \u202e hidden"}}],
+        }
+
+    def forbidden_completion(_models: list[str], sent_query: str) -> dict:
+        no_network_calls.append(f"completion:{sent_query}")
+        return {
+            "model": "koboldcpp/fast-model",
+            "choices": [{"message": {"content": "Unexpected default-enabled completion."}}],
+        }
+
+    with mock.patch.dict(os.environ, {}, clear=True):
+        default_disabled = (
+            not public_ai.is_enabled()
+            and public_ai.ask(
+                query,
+                model_fetcher=forbidden_model_fetch,
+                completion_fetcher=forbidden_completion,
+            ).get("status") == "disabled"
+        )
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "1"}):
+        generated = public_ai.ask(
+            query,
+            model_fetcher=lambda: models_payload,
+            completion_fetcher=fake_completion,
+        )
+    unsafe = public_ai.ask("email owner@example.com", model_fetcher=forbidden_model_fetch)
+    volatile = public_ai.ask("What is the Bitcoin price today?", model_fetcher=forbidden_model_fetch)
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "0"}):
+        disabled = public_ai.ask(query, model_fetcher=forbidden_model_fetch)
+    report.check(
+        "Config: public AI ปิดโดยค่าเริ่มต้นและต้อง opt-in อย่างชัดเจน",
+        default_disabled,
+    )
+    report.check(
+        "Policy: ปฏิเสธคำค้นส่วนตัว/ข้อมูลสดและเคารพ toggle ก่อนเรียก provider",
+        generated.get("status") == "found"
+        and "\x1b" not in generated.get("answer", "")
+        and "\u202e" not in generated.get("answer", "")
+        and unsafe.get("status") == "unsafe_query"
+        and volatile.get("status") == "volatile"
+        and disabled.get("status") == "disabled"
+        and no_network_calls == [query],
+    )
+
+    class ErrorOpener:
+        def __init__(self, status_code: int):
+            self.status_code = status_code
+
+        def open(self, request, timeout):
+            raise HTTPError(
+                request.full_url,
+                self.status_code,
+                "fixture provider failure",
+                None,
+                io.BytesIO(b"private provider response must not leak"),
+            )
+
+    failure_statuses = {}
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "1"}):
+        for status_code in (429, 503, 403):
+            with mock.patch.object(public_ai, "build_opener", return_value=ErrorOpener(status_code)):
+                failure_statuses[status_code] = public_ai.ask(query).get("status")
+    failure_messages = [public_ai.format_result({"status": status}) for status in failure_statuses.values()]
+    report.check(
+        "Failures: rate limit/queue/restriction ตอบอย่างปลอดภัยและไม่เผย response body",
+        failure_statuses == {429: "rate_limited", 503: "busy", 403: "service_restricted"}
+        and all("private provider response" not in message for message in failure_messages),
+    )
+
+    original_memory_config = {
+        name: getattr(C, name)
+        for name in ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    }
+    public_memory_dir = os.path.join(temp_dir, "public_ai_memory")
+    try:
+        C.MEMORY_DIR = public_memory_dir
+        C.MEMORY_PATH = os.path.join(public_memory_dir, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(public_memory_dir, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(public_memory_dir, "skills.json")
+        C.USER_PATH = os.path.join(public_memory_dir, "user.json")
+        C.BACKUP_PATH = os.path.join(public_memory_dir, "knowledge_backup.txt")
+        db = storage.load_all()
+        app_query = "What makes a rainbow appear?"
+        app_result = {
+            "status": "found",
+            "query": app_query,
+            "answer": "Rainbows form when water droplets refract, reflect, and disperse sunlight into colors.",
+            "model": "koboldcpp/fast-model",
+            "fetched_at": "2026-12-12T00:00:00+00:00",
+        }
+        app = main_module.App(
+            db,
+            osiris_context=None,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=True,
+        )
+        with mock.patch.object(wikipedia_research, "research", return_value={"status": "not_found"}):
+            with mock.patch.object(google_search, "search", return_value={"status": "not_configured"}):
+                with mock.patch.object(public_ai, "ask", return_value=app_result) as ai_mock:
+                    answer, _ = app.handle(app_query)
+        report.check(
+            "Brain fallback: AI ตอบหลัง Wikipedia/Google ไม่พบ, แสดงคำเตือน และไม่ auto-save/auto-teach",
+            ai_mock.call_args is not None
+            and ai_mock.call_args.args == (app_query,)
+            and ai_mock.call_args.kwargs == {"allow_network": True}
+            and "Rainbows form when water droplets" in answer
+            and "ไม่มีแหล่งอ้างอิงอิสระ" in answer
+            and "ไม่บันทึกคำตอบนี้เป็นความรู้ถาวร" in answer
+            and not db["knowledge"]["items"]
+            and db["memory"].get("pending") is None
+            and app.brain.last_thought.get("needs_teaching") is False
+            and app.brain.last_thought.get("sources", [{}])[0].get("evidence_type") == "generated_unverified",
+        )
+
+        manual_query = "How do I configure the imaginary Zorblax clock?"
+        manual_db = storage.load_all()
+        learner.teach(manual_db, manual_query, "คำตอบที่เจ้าของสอนเอง", autosave=False)
+        manual_app = main_module.App(
+            manual_db,
+            osiris_context=None,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=True,
+        )
+        with mock.patch.object(public_ai, "ask", return_value=app_result) as ai_mock:
+            manual_answer, _ = manual_app.handle(manual_query)
+        report.check(
+            "Precedence: ความรู้เจ้าของมาก่อน public AI และไม่มีการเรียก provider",
+            "คำตอบที่เจ้าของสอนเอง" in manual_answer and ai_mock.call_count == 0,
+        )
+    finally:
+        for name, value in original_memory_config.items():
+            setattr(C, name, value)
+
+
+def _run_future_media_suite(temp_dir: str, report: Report) -> None:
+    """Exercise image, lyric and local voice features with fixtures only."""
+    import main as main_module
+    import future
+    from urllib.parse import urlsplit
+
+    print("\n[18] สื่อ: AI Horde image, เนื้อเพลง, local whisper.cpp และ command/status wiring")
+    request_id = "123e4567-e89b-12d3-a456-426614174000"
+    image_calls: list[dict] = []
+    with mock.patch.dict(os.environ, {}, clear=True):
+        disabled = public_image.generate(
+            "red motorcycle outside a repair shop",
+            submitter=lambda payload: image_calls.append(payload) or {"id": request_id},
+        )
+    unsafe = public_image.generate(
+        "Please send customer email owner@example.com",
+        allow_network=True,
+        submitter=lambda payload: image_calls.append(payload) or {"id": request_id},
+    )
+    report.check(
+        "Image: ค่าเริ่มต้นปิดและไม่เรียก submitter; prompt ส่วนตัวถูกปฏิเสธก่อนส่ง",
+        disabled.get("status") == "disabled"
+        and unsafe.get("status") == "unsafe_prompt"
+        and image_calls == [],
+    )
+
+    captured_payloads: list[dict] = []
+    checked_ids: list[str] = []
+    status_ids: list[str] = []
+
+    def submit_image(payload: dict) -> dict:
+        captured_payloads.append(copy.deepcopy(payload))
+        return {"id": request_id, "is_possible": True}
+
+    def check_image(job_id: str) -> dict:
+        checked_ids.append(job_id)
+        return {"done": True, "faulted": False}
+
+    def fetch_image_status(job_id: str) -> dict:
+        status_ids.append(job_id)
+        return {
+            "done": True,
+            "generations": [{
+                "img": "https://images.example.test/generated.webp",
+                "model": "fixture-model",
+                "seed": 12345,
+            }],
+        }
+
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_IMAGE": "1"}):
+        image_result = public_image.generate(
+            "red motorcycle outside a repair shop",
+            style="illustration",
+            submitter=submit_image,
+            checker=check_image,
+            status_fetcher=fetch_image_status,
+            sleeper=lambda _seconds: None,
+        )
+        cancelled_ids: list[str] = []
+        timeout_result = public_image.generate(
+            "a blue flower on a table",
+            submitter=lambda _payload: {"id": request_id},
+            checker=lambda _job_id: {"done": False},
+            canceler=cancelled_ids.append,
+            sleeper=lambda _seconds: None,
+            max_polls=1,
+        )
+    payload = captured_payloads[0] if captured_payloads else {}
+    report.check(
+        "Image: anonymous async job, SFW parameters, bounded polling and returned HTTPS URL",
+        image_result.get("status") == "done"
+        and image_result.get("image_url") == "https://images.example.test/generated.webp"
+        and image_result.get("request_id") == request_id
+        and image_result.get("style") == "illustration"
+        and checked_ids == [request_id]
+        and status_ids == [request_id]
+        and timeout_result.get("status") == "timeout"
+        and cancelled_ids == [request_id]
+        and payload.get("params", {}).get("width") == 512
+        and payload.get("params", {}).get("height") == 512
+        and payload.get("params", {}).get("n") == 1
+        and payload.get("nsfw") is False
+        and payload.get("censor_nsfw") is True
+        and payload.get("validated_backends") is True,
+    )
+
+    # The status response may contain base64 image data larger than the metadata cap.
+    large_encoded = "A" * (public_image.MAX_RESPONSE_BYTES + 64)
+    inline_status = {"generations": [{"img": large_encoded}]}
+    inline_json = json.dumps(inline_status).encode("utf-8")
+    transport_seen: dict = {}
+
+    class FakeResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def geturl(self):
+            return public_image.API_BASE + f"/v2/generate/status/{request_id}"
+
+        def read(self, limit: int) -> bytes:
+            transport_seen["read_limit"] = limit
+            return inline_json
+
+    class FakeOpener:
+        def open(self, request, timeout: float):
+            transport_seen["url"] = request.full_url
+            transport_seen["headers"] = {key.casefold(): value for key, value in request.header_items()}
+            transport_seen["timeout"] = timeout
+            return FakeResponse()
+
+    with mock.patch.object(public_image, "build_opener", return_value=FakeOpener()):
+        decoded_status = public_image._request_json(
+            f"/v2/generate/status/{request_id}", method="GET"
+        )
+    report.check(
+        "Image transport: status response gets a separate bounded inline-image limit and anonymous header",
+        len(decoded_status.get("generations", [])) == 1
+        and transport_seen.get("read_limit") == public_image.MAX_IMAGE_RESPONSE_BYTES + 1
+        and transport_seen.get("headers", {}).get("apikey") == public_image.ANONYMOUS_KEY
+        and urlsplit(transport_seen.get("url", "")).scheme == "https"
+        and urlsplit(transport_seen.get("url", "")).hostname == public_image.API_HOST,
+    )
+
+    saved_config = {
+        name: getattr(C, name)
+        for name in ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    }
+    media_memory = os.path.join(temp_dir, "future_media_memory")
+    try:
+        C.MEMORY_DIR = media_memory
+        C.MEMORY_PATH = os.path.join(media_memory, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(media_memory, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(media_memory, "skills.json")
+        C.USER_PATH = os.path.join(media_memory, "user.json")
+        C.BACKUP_PATH = os.path.join(media_memory, "knowledge_backup.txt")
+        raw_webp = b"RIFF" + (11).to_bytes(4, "little") + b"WEBP" + b"fixture"
+        encoded_webp = base64.b64encode(raw_webp).decode("ascii")
+        with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_IMAGE": "1"}):
+            inline_result = public_image.generate(
+                "a blue flower on a table",
+                submitter=lambda _payload: {"id": request_id},
+                checker=lambda _job_id: {"done": True},
+                status_fetcher=lambda _job_id: {
+                    "generations": [{"img": f"data:image/webp;base64,{encoded_webp}"}]
+                },
+                sleeper=lambda _seconds: None,
+            )
+        saved_path = inline_result.get("image_path", "")
+        inline_saved = (
+            inline_result.get("status") == "done"
+            and saved_path.startswith(os.path.join(media_memory, "generated_images") + os.sep)
+            and os.path.isfile(saved_path)
+            and open(saved_path, "rb").read() == raw_webp
+        )
+    finally:
+        for name, value in saved_config.items():
+            setattr(C, name, value)
+    report.check("Image: base64 response ถูกบันทึกเฉพาะใน memory/generated_images", inline_saved)
+
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "1"}):
+        lyric_requests: list[str] = []
+
+        def fake_lyric_ai(request: str) -> dict:
+            lyric_requests.append(request)
+            return {
+                "status": "found",
+                "answer": "[Verse 1]\\nช่างฝันถึงทางไกล\\n[Chorus]\\nเดินไปด้วยหัวใจ",
+                "model": "fixture-lyric-model",
+            }
+
+        with mock.patch.object(future.public_ai, "ask", side_effect=fake_lyric_ai):
+            lyric_result = future.make_music("รักที่ร้านซ่อม")
+    with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "0"}):
+        local_lyrics = future.make_music("รักที่ร้านซ่อม")
+    report.check(
+        "Lyrics: public AI ส่งเฉพาะ prompt ปัจจุบัน; ค่าเริ่มต้นเป็นเนื้อเพลง offline ไม่สร้าง audio",
+        lyric_result.get("status") == "generated"
+        and "รักที่ร้านซ่อม" in lyric_requests[0]
+        and "owner memory" not in lyric_requests[0].casefold()
+        and "[Verse 1]" in lyric_result.get("lyrics", "")
+        and local_lyrics.get("status") == "local_draft"
+        and "[Chorus]" in local_lyrics.get("lyrics", "")
+        and local_lyrics.get("saved") is False
+        and not local_lyrics.get("audio_path"),
+    )
+
+    # Whisper config, subprocess arguments and transcript file handling are fully mocked.
+    voice_dir = os.path.join(temp_dir, "voice_fixtures")
+    os.makedirs(voice_dir, exist_ok=True)
+    whisper_bin = os.path.join(voice_dir, "whisper-cli")
+    model_path = os.path.join(voice_dir, "ggml-base.bin")
+    wav_path = os.path.join(voice_dir, "note.wav")
+    m4a_path = os.path.join(voice_dir, "meeting.m4a")
+    for path in (whisper_bin, model_path, wav_path, m4a_path):
+        with open(path, "wb") as fh:
+            fh.write(b"fixture")
+    os.chmod(whisper_bin, 0o755)
+
+    with mock.patch.dict(os.environ, {}, clear=True):
+        unavailable = future.voice_readiness()
+    transcribe_calls: list[tuple[list[str], dict]] = []
+
+    def fake_process(args: list[str], **kwargs):
+        transcribe_calls.append((list(args), kwargs))
+        if args[0] == whisper_bin:
+            output_prefix = args[args.index("-of") + 1]
+            with open(output_prefix + ".txt", "w", encoding="utf-8") as fh:
+                fh.write("ถอดเสียงจากไฟล์ทดสอบ")
+        elif args[0] == "/fixture/ffmpeg":
+            with open(args[-1], "wb") as fh:
+                fh.write(b"wav fixture")
+        return mock.Mock(returncode=0, stdout="", stderr="")
+
+    voice_env = {
+        future.WHISPER_BIN_ENV: whisper_bin,
+        future.WHISPER_MODEL_ENV: model_path,
+    }
+    with mock.patch.dict(os.environ, voice_env, clear=True):
+        with mock.patch.object(future.shutil, "which", return_value=None):
+            partial_readiness = future.voice_readiness()
+            with mock.patch.object(future.subprocess, "run", side_effect=fake_process):
+                wav_result = future.transcribe_audio(wav_path)
+        with mock.patch.object(
+            future.shutil,
+            "which",
+            side_effect=lambda name: "/fixture/ffmpeg" if name == "ffmpeg" else None,
+        ):
+            readiness = future.voice_readiness()
+    report.check(
+        "Voice: missing config ชัด; WAV ถอด local และแสดง partial เมื่อขาด ffmpeg",
+        unavailable.get("status") == "not_configured"
+        and readiness.get("status") == "ready"
+        and partial_readiness.get("status") == "partial"
+        and "WAV" in partial_readiness.get("message", "")
+        and wav_result.get("ok") is True
+        and wav_result.get("local_only") is True
+        and wav_result.get("transcript") == "ถอดเสียงจากไฟล์ทดสอบ"
+        and len(transcribe_calls) == 1
+        and transcribe_calls[0][0][0] == whisper_bin
+        and transcribe_calls[0][0][transcribe_calls[0][0].index("-m") + 1] == model_path
+        and transcribe_calls[0][0][transcribe_calls[0][0].index("-l") + 1] == "auto"
+        and transcribe_calls[0][1].get("timeout") == 1200,
+    )
+
+    # Compressed input is normalized with ffmpeg before whisper; no subprocess uses a shell.
+    transcribe_calls.clear()
+    with mock.patch.dict(os.environ, voice_env, clear=True):
+        with mock.patch.object(
+            future.shutil,
+            "which",
+            side_effect=lambda name: "/fixture/ffmpeg" if name == "ffmpeg" else None,
+        ):
+            with mock.patch.object(future.subprocess, "run", side_effect=fake_process):
+                compressed_result = future.transcribe_audio(m4a_path)
+    ffmpeg_call = transcribe_calls[0] if transcribe_calls else ([], {})
+    report.check(
+        "Voice: M4A ใช้ ffmpeg จำกัด 30 นาที/mono/16 kHz แล้วถอด local; ไม่ใช้ shell",
+        compressed_result.get("ok") is True
+        and len(transcribe_calls) == 2
+        and ffmpeg_call[0][0] == "/fixture/ffmpeg"
+        and "-nostdin" in ffmpeg_call[0]
+        and "1800" in ffmpeg_call[0]
+        and "-ac" in ffmpeg_call[0]
+        and ffmpeg_call[1].get("timeout") == 180
+        and ffmpeg_call[1].get("shell") is not True,
+    )
+
+    missing_audio = os.path.join(voice_dir, "missing.wav")
+    too_large_audio = os.path.join(voice_dir, "too-large.wav")
+    with open(too_large_audio, "wb") as fh:
+        fh.truncate(future.MAX_AUDIO_BYTES + 1)
+    with mock.patch.dict(os.environ, voice_env, clear=True):
+        with mock.patch.object(future.shutil, "which", return_value=None):
+            with mock.patch.object(future.subprocess, "run") as process_mock:
+                too_large = future.transcribe_audio(too_large_audio)
+                missing = future.transcribe_audio(missing_audio)
+                no_ffmpeg = future.transcribe_audio(m4a_path)
+    report.check(
+        "Voice: จำกัด 50 MiB; WAV ยังพร้อมแบบ partial แต่ M4A ต้องมี ffmpeg",
+        too_large.get("status") == "too_large"
+        and missing.get("status") == "not_found"
+        and no_ffmpeg.get("status") == "missing_ffmpeg"
+        and process_mock.call_count == 0,
+    )
+
+    original_memory_config = {
+        name: getattr(C, name)
+        for name in ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    }
+    app_memory = os.path.join(temp_dir, "media_app_memory")
+    try:
+        C.MEMORY_DIR = app_memory
+        C.MEMORY_PATH = os.path.join(app_memory, "memory.json")
+        C.KNOWLEDGE_PATH = os.path.join(app_memory, "knowledge.json")
+        C.SKILLS_PATH = os.path.join(app_memory, "skills.json")
+        C.USER_PATH = os.path.join(app_memory, "user.json")
+        C.BACKUP_PATH = os.path.join(app_memory, "knowledge_backup.txt")
+        app_db = storage.load_all()
+        app = main_module.App(
+            app_db,
+            osiris_context=None,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=False,
+        )
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_PUBLIC_IMAGE": "0",
+            "AI_AGAIN_PUBLIC_AI": "0",
+            "AI_AGAIN_GOOGLE_SEARCH": "0",
+            future.WHISPER_BIN_ENV: "",
+            future.WHISPER_MODEL_ENV: "",
+        }):
+            disabled_reply, _ = app.handle("/วาดรูป red motorcycle")
+            channels_reply, _ = app.handle("/channels")
+            help_reply, _ = app.handle("/help")
+        with mock.patch.object(public_image, "generate", return_value={
+            "status": "done",
+            "prompt": "red motorcycle, detailed digital illustration",
+            "style": "illustration",
+            "image_url": "https://images.example.test/result.webp",
+            "model": "fixture-model",
+            "seed": "12345",
+        }) as app_image:
+            image_reply, _ = app.handle("/draw red motorcycle")
+        music_reply, _ = app.handle("/music test topic")
+
+        preview_calls: list[str] = []
+
+        def fake_transcription(path: str) -> dict:
+            preview_calls.append(path)
+            return {"ok": True, "transcript": "โน้ตประชุมเรื่องตั้งโซ่"}
+
+        with mock.patch.object(future, "transcribe_audio", side_effect=fake_transcription):
+            with mock.patch.object(ingester, "learn_from_voice") as learn_mock:
+                voice_reply, _ = app.handle('/เสียง "notes/meeting one.wav"')
+                learn_mock.assert_not_called()
+            teach_reply, _ = app.handle('/voice teach "notes/meeting one.wav"')
+        learned = [item for item in app_db["knowledge"]["items"] if item.get("source") == "voice_note"]
+    finally:
+        for name, value in original_memory_config.items():
+            setattr(C, name, value)
+    report.check(
+        "Commands: /draw opt-in warning, English/Thai aliases, /help and /channels report implemented status",
+        "AI Horde" in disabled_reply
+        and "opt-in" in disabled_reply
+        and "https://images.example.test/result.webp" in image_reply
+        and "[Verse 1]" in music_reply
+        and "/เสียง <ไฟล์>" in help_reply
+        and "opt-in" in channels_reply
+        and app_image.call_count == 1,
+    )
+    report.check(
+        "Commands: /เสียง previews without saving; /voice teach explicitly stores source=voice_note",
+        preview_calls == ["notes/meeting one.wav", "notes/meeting one.wav"]
+        and "ยังไม่บันทึก" in voice_reply
+        and "บันทึกตามคำสั่ง" in teach_reply
+        and len(learned) == 1
+        and learned[0].get("answer") == "โน้ตประชุมเรื่องตั้งโซ่"
+        and learned[0].get("confidence") == C.CONFIDENCE_BY_SOURCE["voice_note"],
+    )
+
+
 def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     import brain as brain_mod
 
@@ -898,12 +2389,13 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     parsed = learner.split_steps("- ถอดฝา - เปิดวาล์ว - เติมน้ำ")
     report.check("แยกขั้นตอนด้วยขีด (-) ได้", len(parsed) == 3, str(parsed))
 
-    # ---------------- 4) Ask when unknown ----------------
-    print("\n[4] ตอบไม่ได้ → ถามให้สอน (ไม่เดา)")
+    # ---------------- 4) Unknown / manual teach policy ----------------
+    print("\n[4] ไม่รู้ → ไม่เดาและไม่ถามให้สอนอัตโนมัติ")
     b = brain_mod.Brain(db)
     unknown = b.think("วิธีตั้งไฟหน้าสปอร์ต台湾")
-    report.check("ไม่รู้ → needs_teaching = True", unknown["needs_teaching"] is True)
-    report.check("ข้อความขอให้สอนมีคำว่า /สอน", "/สอน" in unknown["reply"])
+    report.check("ไม่รู้ → needs_teaching = False", unknown["needs_teaching"] is False)
+    report.check("คำตอบไม่ถามให้สอนอัตโนมัติ", "สอนผมหน่อย" not in unknown["reply"]
+                 and "พิมพ์: /สอน" not in unknown["reply"])
     report.check("จดคำถามไว้ใน unknown_log", len(db["memory"]["unknown_log"]) == 1)
 
     same = b.think("วิธีตั้งไฟหน้าสปอร์ต台湾")
@@ -923,6 +2415,65 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     answered = b.think("เปลี่ยนน้ำมันเครื่องยังไง")
     report.check("ถามแล้วตอบได้ + อ้างอิงเวลา",
                  "/สอน" not in answered["reply"] and "จากที่พี่สอนผมเมื่อ" in answered["reply"])
+
+    # ---------------- 5ข) ความรู้พื้นฐานที่ติดมากับโปรแกรม ----------------
+    print("\n[5ข] ฐานพื้นฐานแยกจากความรู้ที่พี่สอน")
+    calendar_db = copy.deepcopy(db)
+    fixed_instruction = learner.teach(
+        calendar_db,
+        "วันนี้วันอะไร",
+        "ให้ตรวจสอบวันที่ปัจจุบันแล้วตอบตามความเป็นจริง",
+        autosave=False,
+    )
+    fixed_clock = dt.datetime(
+        2026, 12, 12, 23, 30,
+        tzinfo=dt.timezone(dt.timedelta(hours=7)),
+    )
+    calendar_brain = brain_mod.Brain(calendar_db)
+    with mock.patch.object(C, "now", return_value=fixed_clock):
+        today_answer = calendar_brain.think("วันนี้วันอะไร")
+        tomorrow_answer = calendar_brain.think("พรุ่งนี้วันอะไร")
+        yesterday_answer = calendar_brain.think("เมื่อวานวันอะไร")
+        current_time_answer = calendar_brain.think("ตอนนี้กี่โมง")
+    year_boundary_answer = brain_mod.fundamentals.answer_dynamic(
+        "พรุ่งนี้วันอะไร",
+        dt.datetime(2026, 12, 31, 23, 50, tzinfo=dt.timezone(dt.timedelta(hours=7))),
+    )
+    shop_hours_answer = brain_mod.fundamentals.answer_dynamic("ร้านเปิดเวลาเท่าไร", fixed_clock)
+    report.check("สอนคำสั่งคงที่เรื่องวันที่ได้ใน fixture",
+                 fixed_instruction["ok"]
+                 and fixed_instruction["item"]["answer"] == "ให้ตรวจสอบวันที่ปัจจุบันแล้วตอบตามความเป็นจริง")
+    report.check("วันนี้คำนวณวันไทยและวันที่จากนาฬิกาจำลอง",
+                 today_answer["reply"] == "วันนี้คือวันเสาร์ที่ 12 ธ.ค. 2569 ครับพี่"
+                 and today_answer["sources"][0]["id"] == "builtin:calendar")
+    report.check("พรุ่งนี้เลื่อนไปหนึ่งวัน ไม่ทวนคำสอนคงที่",
+                 tomorrow_answer["reply"] == "พรุ่งนี้คือวันอาทิตย์ที่ 13 ธ.ค. 2569 ครับพี่"
+                 and "ตรวจสอบวันที่" not in tomorrow_answer["reply"])
+    report.check("เมื่อวานเลื่อนย้อนหลังหนึ่งวัน",
+                 yesterday_answer["reply"] == "เมื่อวานคือวันศุกร์ที่ 11 ธ.ค. 2569 ครับพี่")
+    report.check("ถามเวลาได้เวลาจากนาฬิกาจำลอง",
+                 current_time_answer["reply"] == "ตอนนี้วันเสาร์ที่ 12 ธ.ค. 2569 เวลา 23:30 น. ครับพี่")
+    report.check("คำนวณวันพรุ่งนี้ข้ามปีและเปลี่ยน พ.ศ. ถูก",
+                 year_boundary_answer is not None
+                 and year_boundary_answer["reply"] == "พรุ่งนี้คือวันศุกร์ที่ 1 ม.ค. 2570 ครับพี่")
+    report.check("คำถามเวลาเปิดร้านไม่ถูกสับสนเป็นเวลาปัจจุบัน",
+                 shop_hours_answer is None)
+
+    knowledge_count_before_basics = len(db["knowledge"]["items"])
+    week_answer = b.think("หนึ่งสัปดาห์มีกี่วัน")
+    water_answer = b.think("น้ำเดือดกี่องศา")
+    math_answer = b.think("คำนวณ 12 + 3 * 2")
+    report.check("ข้อเท็จจริงพื้นฐานตอบได้โดยไม่สอน",
+                 "7 วัน" in week_answer["reply"]
+                 and week_answer["sources"][0]["id"] == "builtin:fact")
+    report.check("ข้อเท็จจริงวิทยาศาสตร์ระบุเงื่อนไขความดัน",
+                 "100 °C" in water_answer["reply"]
+                 and "1 บรรยากาศ" in water_answer["reply"])
+    report.check("คำนวณเลขพื้นฐานตามลำดับเครื่องหมาย",
+                 "คำตอบคือ 18" in math_answer["reply"]
+                 and math_answer["sources"][0]["id"] == "builtin:math")
+    report.check("คำตอบพื้นฐานไม่ถูกเขียนปะปนใน knowledge.json",
+                 len(db["knowledge"]["items"]) == knowledge_count_before_basics)
 
     # ---------------- 6) แก้ไข / ลบ ----------------
     print("\n[6] แก้ไข/ลบความรู้")
@@ -1191,7 +2742,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         report.check("/cleanup แสดง preview และอยู่ใน help",
                      "knowledge.json.tmp" in cleanup_preview_text and "/cleanup" in cleanup_help)
         cleanup_reply = cleanup_app.handle("/cleanup ยืนยัน")[0]
-        report.check("ยืนยันแล้วลบเฉพาะ temp เก่าของ AI Again และเก็บหลักฐานไว้",
+        report.check("ยืนยันแล้วลบเฉพาะ temp เก่าของ RCMB และเก็บหลักฐานไว้",
                      "ลบไฟล์ชั่วคราว" in cleanup_reply
                      and not os.path.exists(stale_temp)
                      and os.path.isfile(recent_temp)
@@ -1264,8 +2815,8 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     stats = learner.stats(db)
     report.check("สถิตินับความรู้ถูก", stats["knowledge"] == len(db["knowledge"]["items"]))
 
-    # ---------------- 11) การแสดงผล + ช่องทางอนาคต ----------------
-    print("\n[11] การแสดงผล และช่องทางอนาคต")
+    # ---------------- 11) การแสดงผล + ช่องทางที่จำกัด/opt-in ----------------
+    print("\n[11] การแสดงผล และช่องทางที่จำกัด/opt-in")
     pretty = C.prettify_answer("1.ถ่ายน้ำมันเก่า 2.เปลี่ยนกรอง 3.เติมใหม่")
     report.check("แยกขั้นตอนแบบ 1. 2. 3. ให้อ่านง่าย", pretty.count("\n") == 2, repr(pretty))
     report.check("ข้อความธรรมดาไม่ถูกจัดใหม่",
@@ -1273,12 +2824,26 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
 
     import future
 
-    draw = future.draw_image("มอเตอร์ไซค์คลาสสิก")
-    report.check("draw_image คืนสถานะพร้อมต่อ API",
-                 draw["ok"] and draw["status"] == "not_configured")
-    music = future.make_music("รักที่ร้านซ่อม")
-    report.check("make_music คืนโครงเพลง", music["ok"] and len(music["structure"]) >= 5)
-    report.check("channel_status ทำงาน", len(future.channel_status()) >= 4)
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_PUBLIC_IMAGE": "0",
+        "AI_AGAIN_PUBLIC_AI": "0",
+        future.WHISPER_BIN_ENV: "",
+        future.WHISPER_MODEL_ENV: "",
+    }):
+        draw = future.draw_image("มอเตอร์ไซค์คลาสสิก")
+        music = future.make_music("รักที่ร้านซ่อม")
+        channels = future.channel_status()
+        facebook = future.facebook_readiness()
+    report.check("วาดรูปปิดโดยค่าเริ่มต้น ไม่ส่ง request", draw.get("status") == "disabled")
+    report.check("แต่งเพลง offline สร้างเนื้อเพลงครบโดยไม่สร้างไฟล์เสียง",
+                 music.get("ok") and music.get("status") == "local_draft"
+                 and "[Verse 1]" in music.get("lyrics", "")
+                 and "[Chorus]" in music.get("lyrics", "")
+                 and "[Bridge]" in music.get("lyrics", ""))
+    report.check("ช่องทางแสดงภาพ opt-in/เสียงยังไม่ตั้งค่า/Facebook ปิด",
+                 {row["channel"]: row["status"] for row in channels}.get("วาดรูป (AI Horde)") == "opt_in_required"
+                 and {row["channel"]: row["status"] for row in channels}.get("ข้อความเสียง (local whisper.cpp)") == "not_configured"
+                 and facebook.get("status") == "disabled_by_privacy_policy")
 
     # ---------------- 11ข) ซิงค์คลาวด์ (จำลองเครือข่าย) ----------------
     print("\n[11ข] ซิงค์คลาวด์ Supabase (ทดสอบด้วย transport จำลอง)")
@@ -1607,8 +3172,16 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         learner.teach(rdb, "ความรู้ที่สอง", "ข้อมูลอีกอัน")
         with open(C.KNOWLEDGE_PATH, "w", encoding="utf-8") as fh:
             fh.write('{"items": [')  # JSON พัง
-        recovered = storage.load_all()
-        report.check("ไฟล์เสีย → กู้คืนได้", isinstance(recovered["knowledge"], dict))
+        from contextlib import redirect_stderr
+
+        recovery_notice = io.StringIO()
+        with redirect_stderr(recovery_notice):
+            recovered = storage.load_all()
+        report.check(
+            "ไฟล์เสียใน temp fixture → แจ้งและกู้คืนได้",
+            isinstance(recovered["knowledge"], dict)
+            and "กู้คืน" in recovery_notice.getvalue(),
+        )
         report.check("ไฟล์เสียถูกเก็บไว้เป็นหลักฐาน (ไม่ลบเงียบ)",
                      any(".broken-" in name for name in os.listdir(recovery_dir)))
         report.check("กู้ข้อมูลรอบก่อนหน้าจาก .bak ได้",
@@ -1994,7 +3567,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         report.check("ไฟล์เล็กเกินไป → ตอบไม่ทราบ", not r_small["ok"])
 
         # ไฟล์ที่ไม่มี: detect() คืน "ไม่ทราบ" พร้อมเหตุผล (ไม่โยน exception)
-        # — AI Again ต้องไม่พังเมื่อผู้ใช้พิมพ์ path ผิด
+        # — RCMB ต้องไม่พังเมื่อผู้ใช้พิมพ์ path ผิด
         r_missing = cpuidmod.detect("/nonexistent/path.bin")
         report.check("ไฟล์ที่ไม่มี → ตอบไม่ทราบ ไม่พัง", not r_missing["ok"])
         report.check("ไฟล์ที่ไม่มี → บอกว่าไม่พบไฟล์",
@@ -2048,14 +3621,37 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
 
     _run_finance_news_suite(db, report)
     _run_osiris_suite(db, report, temp_dir)
+    _run_wikipedia_suite(temp_dir, report)
+    _run_google_search_suite(temp_dir, report)
+    _run_public_ai_suite(temp_dir, report)
+    _run_future_media_suite(temp_dir, report)
 
 
 def run() -> int:
     """รันชุดทดสอบทั้งหมดในโฟลเดอร์ชั่วคราว คืน exit code"""
     original_dir = C.MEMORY_DIR
+    had_wikipedia_setting = "AI_AGAIN_WIKIPEDIA" in os.environ
+    original_wikipedia_setting = os.environ.get("AI_AGAIN_WIKIPEDIA")
+    had_google_setting = "AI_AGAIN_GOOGLE_SEARCH" in os.environ
+    original_google_setting = os.environ.get("AI_AGAIN_GOOGLE_SEARCH")
+    had_public_ai_setting = "AI_AGAIN_PUBLIC_AI" in os.environ
+    original_public_ai_setting = os.environ.get("AI_AGAIN_PUBLIC_AI")
+    had_public_image_setting = "AI_AGAIN_PUBLIC_IMAGE" in os.environ
+    original_public_image_setting = os.environ.get("AI_AGAIN_PUBLIC_IMAGE")
+    had_whisper_bin_setting = "AI_AGAIN_WHISPER_BIN" in os.environ
+    original_whisper_bin_setting = os.environ.get("AI_AGAIN_WHISPER_BIN")
+    had_whisper_model_setting = "AI_AGAIN_WHISPER_MODEL" in os.environ
+    original_whisper_model_setting = os.environ.get("AI_AGAIN_WHISPER_MODEL")
+    # All normal App tests stay offline; provider-specific suites inject fixtures instead.
+    os.environ["AI_AGAIN_WIKIPEDIA"] = "0"
+    os.environ["AI_AGAIN_GOOGLE_SEARCH"] = "0"
+    os.environ["AI_AGAIN_PUBLIC_AI"] = "0"
+    os.environ["AI_AGAIN_PUBLIC_IMAGE"] = "0"
+    os.environ["AI_AGAIN_WHISPER_BIN"] = ""
+    os.environ["AI_AGAIN_WHISPER_MODEL"] = ""
     temp_dir = tempfile.mkdtemp(prefix="ai_again_selftest_")
     print("=" * 58)
-    print("  AI AGAIN v2 — SELF TEST")
+    print("  RCMB v2.0.0 — SELF TEST")
     print("=" * 58)
     print(f"  โฟลเดอร์ทดสอบ: {temp_dir}")
 
@@ -2075,6 +3671,30 @@ def run() -> int:
         C.SKILLS_PATH = os.path.join(original_dir, "skills.json")
         C.USER_PATH = os.path.join(original_dir, "user.json")
         C.BACKUP_PATH = os.path.join(original_dir, "knowledge_backup.txt")
+        if had_wikipedia_setting:
+            os.environ["AI_AGAIN_WIKIPEDIA"] = original_wikipedia_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_WIKIPEDIA", None)
+        if had_google_setting:
+            os.environ["AI_AGAIN_GOOGLE_SEARCH"] = original_google_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_GOOGLE_SEARCH", None)
+        if had_public_ai_setting:
+            os.environ["AI_AGAIN_PUBLIC_AI"] = original_public_ai_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_PUBLIC_AI", None)
+        if had_public_image_setting:
+            os.environ["AI_AGAIN_PUBLIC_IMAGE"] = original_public_image_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_PUBLIC_IMAGE", None)
+        if had_whisper_bin_setting:
+            os.environ["AI_AGAIN_WHISPER_BIN"] = original_whisper_bin_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_WHISPER_BIN", None)
+        if had_whisper_model_setting:
+            os.environ["AI_AGAIN_WHISPER_MODEL"] = original_whisper_model_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_WHISPER_MODEL", None)
 
     print("\n" + "=" * 58)
     total = report.passed + len(report.failed)

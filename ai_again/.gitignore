@@ -4,12 +4,19 @@
 # ไฟล์ชั่วคราวจากการเขียนแบบ atomic
 *.json.tmp
 *.json.bak
+*.json.bak2
 
 # ไฟล์ที่เสีย (ถูก quarantine)
 *.broken-*
 
+# Cache สาธารณะ: แยกจาก knowledge.json และอาจมีคำค้นของผู้ใช้ จึงเก็บเฉพาะในเครื่อง
+public_knowledge.json
+
 # cache OSIRIS แยกจากคลังความรู้และความจำแชท
 .cache/
+
+# ภาพที่สร้างเป็นผลลัพธ์บนเครื่อง ไม่ใส่ Git
+memory/generated_images/
 
 # lock ของ session
 .lock

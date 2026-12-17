@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-main.py — จุดเริ่มต้นของ AI Again v2 (Entry + CLI + Command Router)
+main.py — จุดเริ่มต้นของ RCMB v2.0.0 (Entry + CLI + Command Router)
 ==================================================================
 วิธีรันใน Termux:
     cd ~/sirisakboy/ai_again
@@ -34,12 +34,15 @@ import brain as brain_mod
 import commands
 import config as C
 import finance_news
+import google_search
 import ingester
 import isan
 import learner
 import maintenance
 import osiris
+import public_ai
 import storage
+import wikipedia_research
 
 # ---------------------------------------------------------------
 # สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
@@ -73,14 +76,14 @@ def say(text: str = "") -> None:
 def ai_say(text: str) -> None:
     """พิมพ์ข้อความของ AI พร้อมชื่อนำหน้า (ตัดบรรทัดให้อ่านง่ายบนมือถือ)"""
     lines = str(text).split("\n")
-    prefix = Paint.cyan("AI Again ▸ ")
+    prefix = Paint.cyan("RCMB ▸ ")
     say(prefix + lines[0])
     for line in lines[1:]:
         say("           " + line)
 
 
 def banner(db: dict) -> None:
-    """หน้าจอต้อนรับ + สถิติ (ตามสเปก: ต้องมีบรรทัด === AI AGAIN v2 ... ===)"""
+    """หน้าจอต้อนรับ + สถิติ (ตามสเปก: ต้องมีบรรทัด === RCMB v2.0.0 ... ===)"""
     stats = learner.stats(db)
     width = 56
     say("")
@@ -108,8 +111,26 @@ _LOAD_OSIRIS_CONTEXT = object()
 
 
 class App:
-    def __init__(self, db: dict, osiris_context=_LOAD_OSIRIS_CONTEXT):
+    def __init__(
+        self,
+        db: dict,
+        osiris_context=_LOAD_OSIRIS_CONTEXT,
+        online_research: bool | None = None,
+        online_google_search: bool | None = None,
+        online_public_ai: bool | None = None,
+    ):
         self.db = db
+        if online_research is None:
+            online_research = os.environ.get("AI_AGAIN_WIKIPEDIA", "1").strip().casefold() not in {
+                "0", "false", "off", "no",
+            }
+        if online_google_search is None:
+            online_google_search = google_search.is_enabled()
+        if online_public_ai is None:
+            online_public_ai = public_ai.is_enabled()
+        self.online_research = bool(online_research)
+        self.online_google_search = bool(online_google_search)
+        self.online_public_ai = bool(online_public_ai)
         if osiris_context is _LOAD_OSIRIS_CONTEXT:
             try:
                 # Load cached/fresh briefs and the selected public map layers once at startup.
@@ -117,7 +138,13 @@ class App:
             except Exception:  # noqa: BLE001 — optional live data must not prevent startup
                 osiris_context = osiris.empty_session_context("unavailable")
         self.osiris_context = osiris_context
-        self.brain = brain_mod.Brain(db, session_context=osiris_context)
+        self.brain = brain_mod.Brain(
+            db,
+            session_context=osiris_context,
+            online_research=self.online_research,
+            online_google_search=self.online_google_search,
+            online_public_ai=self.online_public_ai,
+        )
 
     # ---------- บันทึก ----------
     def save_all(self) -> None:
@@ -175,21 +202,8 @@ class App:
         if thought.get("session_context"):
             return reply, False
 
-        # ถ้า AI ถามให้สอน → ตั้ง pending ไว้รอคำตอบของพี่บอย
-        if thought["needs_teaching"]:
-            # จดเป็น "คำถามรอสอน" แต่ไม่ดักข้อความถัดไปของพี่บอย
-            # (พี่อาจเปลี่ยนเรื่องคุย ถ้าไปดักจะตอบผิดวัตถุประสงค์)
-            self.db["memory"]["pending"] = {
-                "kind": "teach",
-                "question": text,
-                "topic": "",
-                "new_answer": "",
-                "awaiting_answer": False,
-                "source": "chat",
-                "created": C.stamp(),
-            }
-            storage.save_memory(self.db["memory"])
-
+        # No unknown question is turned into an automatic teaching task.
+        # Explicit /สอน commands still use the manual pending flow below.
         self.remember_turn(text, reply)
         return reply, False
 
@@ -234,6 +248,12 @@ class App:
                 ("/อีสาน รายการ", "ดูคำที่สอนแล้ว"),
                 ("/เรียนรู้จากไฟล์ [path]", "อ่าน .txt/.md แล้วเรียนรู้ทั้งไฟล์"),
                 ("/เรียนรู้จากโฟลเดอร์ [path]", "อ่านทุกไฟล์ในโฟลเดอร์"),
+                ("/วิกิ [คำถาม]", "ค้น Wikipedia โดยไม่ใช้ API key; ตรวจและเก็บสำเนาคงที่แยกจาก knowledge.json"),
+                ("/วิกิ รีเฟรช [คำถาม]", "ค้นแหล่งออนไลน์ใหม่แทน/อัปเดตสำเนา offline"),
+                ("/wiki [question]", "alias ภาษาอังกฤษสำหรับค้น Wikipedia"),
+                ("/วิกิ สถานะ", "ดูจำนวนสำเนา offline ที่ใช้ได้/หมดอายุ"),
+                ("Google Search", "อ่าน title/snippet และข้อความจากหน้า HTTPS ผลค้นไม่เกิน 2 หน้า พร้อม citations; บันทึกผล evergreen อัตโนมัติเมื่อเปิดใช้"),
+                ("AI สาธารณะ (opt-in)", "แชต/เนื้อเพลงผ่าน AI Horde; ปิดเป็นค่าเริ่มต้น, ส่งข้อความไปบริการ/worker ภายนอก และไม่บันทึกคำตอบ"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
                 ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
                 ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
@@ -259,7 +279,7 @@ class App:
                 ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
                 ("/จำอะไรได้บ้าง", "ดูรายการหัวข้อทั้งหมด"),
                 ("/โปรไฟล์", "ดูสิ่งที่ผมจำเกี่ยวกับพี่บอย"),
-                ("/รอสอน", "ดูคำถามที่ผมยังตอบไม่ได้ (รอสอน)"),
+                ("/รอสอน", "ดูคำถามที่ยังไม่มีคำตอบ (ไม่ใช่คำสั่งสอนอัตโนมัติ)"),
             ]),
             ("✏️ แก้ไข/ลบ", [
                 ("/แก้ [หัวข้อ] = [คำตอบใหม่]", "ขอแก้ความรู้ (ต้องยืนยันก่อนทับ)"),
@@ -275,18 +295,19 @@ class App:
             ]),
             ("🛡️ อื่น ๆ", [
                 ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
-                ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ AI Again สร้างเอง"),
+                ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ RCMB สร้างเอง"),
                 ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist; rm ทั่วไปยังถูกบล็อก"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
-                ("/ช่องทาง", "ดูช่องทางการเรียนรู้ที่พร้อม/รอต่อ API"),
+                ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
-                ("/วาดรูป [คำอธิบาย]", "เตรียม prompt วาดรูป (รอต่อ API)"),
-                ("/แต่งเพลง [เรื่อง]", "ร่างโครงเพลง/ชื่อเพลง (รอต่อ API)"),
+                ("/วาดรูป [คำอธิบาย]", "สร้างภาพ SFW จริงผ่าน AI Horde เมื่อ opt-in; ค่าเริ่มต้นปิด"),
+                ("/แต่งเพลง [เรื่อง]", "สร้างเนื้อเพลงเต็มแบบ offline; ใช้ AI Horde เพิ่มได้เมื่อ opt-in (ไม่สร้างเสียงร้อง)"),
+                ("/เสียง <ไฟล์> หรือ /เสียง สอน <ไฟล์>", "ถอดเสียงในเครื่องด้วย whisper.cpp; ไฟล์บีบอัดต้องมี ffmpeg; สอนเข้าคลังเฉพาะเมื่อใช้ สอน"),
                 ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
                 ("/ออก", "บันทึกแล้วออกจากโปรแกรม"),
             ]),
         ]
-        lines = ["=== คำสั่งทั้งหมดของ AI Again v2 ==="]
+        lines = ["=== คำสั่งทั้งหมดของ RCMB v2.0.0 ==="]
         for title, rows in groups:
             lines.append("")
             lines.append(title)
@@ -294,7 +315,7 @@ class App:
                 lines.append(f"   {command}")
                 lines.append(f"      → {desc}")
         lines.append("")
-        lines.append("💡 พิมพ์ข้อความธรรมดาได้เลยครับ ผมจะค้นความจำก่อนตอบ — ถ้าไม่รู้ผมจะถามพี่")
+        lines.append("💡 ถ้าไม่พบในความจำ/แหล่งค้น ผมจะไม่เดา; พี่สอนได้เองด้วย /สอน")
         return "\n".join(lines), False
 
     # ---------------- คำสั่ง: /สอน ----------------
@@ -523,8 +544,8 @@ class App:
             learner.log_unknown(self.db, arg, channel="ask")
             self._autosave_quiet()
             return (
-                f"ผมค้นในสมองแล้ว ไม่เจอเรื่อง “{arg}” ครับพี่\n"
-                f"   สอนผมหน่อยนะ: /สอน {C.one_line(arg, 40)} = [คำตอบ]",
+                f"ไม่พบ “{arg}” ในคลังความรู้ครับพี่ ผมจะไม่เดา\n"
+                f"   หากต้องการบันทึกไว้เอง ใช้ /สอน {C.one_line(arg, 40)} = [คำตอบ]",
                 False,
             )
 
@@ -690,8 +711,8 @@ class App:
         summary = learner.summary_today(self.db)
         if summary["total"] == 0 and not summary["unknown"]:
             return (
-                f"วันนี้ ({C.thai_date(summary['day'])}) ยังไม่มีอะไรใหม่เลยครับพี่\n"
-                "   ชวนสอนผมสักเรื่องไหม: /สอน [หัวข้อ] = [ความรู้]",
+                f"วันนี้ ({C.thai_date(summary['day'])}) ยังไม่มีข้อมูลใหม่ครับพี่\n"
+                "   พิมพ์ /help ดูคำสั่ง หรือใช้ /สอน เพื่อเพิ่มความรู้เองได้",
                 False,
             )
         lines = [f"📅 สรุปสิ่งที่ผมเรียนรู้วันนี้ ({C.thai_date(summary['day'])})", ""]
@@ -784,6 +805,44 @@ class App:
         lines.append("\n   ข่าวไม่ถูกบันทึกลงคลังความจำ; ตรวจเนื้อหาฉบับเต็มจากลิงก์ก่อนสรุปผลหรือใช้ตัดสินใจลงทุนครับ")
         return "\n".join(lines), False
 
+    # ---------------- คำสั่ง: /วิกิ ----------------
+    def cmd_wikipedia(self, arg: str = "") -> tuple[str, bool]:
+        """ค้น Wikipedia แบบไม่ใช้ API key; เก็บเฉพาะข้อมูลคงที่ที่ผ่าน review แยกจาก knowledge.json"""
+        raw = str(arg or "").strip()
+        if not raw:
+            return (
+                "ใช้แบบนี้ครับพี่:\n"
+                "   /วิกิ [คำถาม]          ค้น Wikipedia และเก็บเฉพาะสำเนาความรู้คงที่ที่ผ่านกฎ\n"
+                "   /วิกิ รีเฟรช [คำถาม]   ตรวจแหล่งออนไลน์อีกครั้ง\n"
+                "   /วิกิ สถานะ            ดูจำนวนสำเนา offline\n"
+                "ข้อมูลเปลี่ยนเร็ว เช่น ราคาทอง จะไม่ถูกเก็บเป็นความรู้ถาวรครับ",
+                False,
+            )
+
+        action, separator, rest = raw.partition(" ")
+        action_key = action.casefold()
+        if action_key in {"สถานะ", "status"}:
+            status = wikipedia_research.cache_status()
+            return (
+                f"คลัง Wikipedia offline: {status['count']} รายการยังไม่หมดอายุ"
+                f" · หมดอายุแล้ว {status['expired_count']} รายการ\n"
+                f"อัปเดตคลังล่าสุด: {C.thai_datetime(status.get('last_updated'))}\n"
+                f"ไฟล์: {status['path']}\n"
+                "ราคาหรือข้อมูลเปลี่ยนเร็วไม่ถูกนับ/เก็บในคลังนี้ครับพี่",
+                False,
+            )
+
+        force_refresh = action_key in {"รีเฟรช", "refresh"}
+        query = rest.strip() if force_refresh and separator else raw
+        if not query:
+            return "ใส่คำถามหลัง /วิกิ รีเฟรช ด้วยครับพี่", False
+        result = wikipedia_research.research(
+            query,
+            force_refresh=force_refresh,
+            allow_network=self.online_research,
+        )
+        return wikipedia_research.format_result(result, query), False
+
     # ---------------- คำสั่ง: /osiris ----------------
     def cmd_osiris(self, arg: str = "") -> tuple[str, bool]:
         """แสดง snapshot OSIRIS ที่โหลดไว้แล้วตอนเริ่ม App โดยไม่ยิง API ซ้ำ"""
@@ -810,14 +869,14 @@ class App:
         except isan.IsanDataError:
             isan_count = "อ่านไม่ได้"
         lines = [
-            "📊 สถานะ AI Again v2",
+            "📊 สถานะ RCMB v2.0.0",
             f"   🧠 ความรู้        : {stats['knowledge']} เรื่อง (ความมั่นใจเฉลี่ย {stats['avg_confidence']}%)",
             f"   🛠️ สกิล           : {stats['skills']} อย่าง",
             f"   🗣️ คลังภาษาอีสาน : {isan_count} รายการ (แยกไฟล์; ไม่ซิงค์อัตโนมัติ)",
             f"   💬 ความจำแชท     : {stats['memory']}/{C.MAX_CHAT_MEMORY} ข้อความ (สะสม {stats['total_messages']} ข้อความ)",
             f"   🔁 จำนวน session : {stats['sessions']} ครั้ง (ครั้งนี้เป็นครั้งที่ {self.db['memory'].get('sessions', 0)})",
             f"   📅 เรียนรู้วันนี้   : {stats['learned_today']} รายการ",
-            f"   ❓ รอสอน          : {len(pending)} ข้อ",
+            f"   ❓ ยังไม่พบคำตอบ  : {len(pending)} ข้อ",
         ]
         if stats["by_source"]:
             parts = [
@@ -946,15 +1005,15 @@ class App:
     def cmd_pending_questions(self, arg: str = "") -> tuple[str, bool]:
         entries = learner.pending_questions(self.db, limit=20)
         if not entries:
-            return "ไม่มีคำถามค้างครับพี่ — ตอบได้หมดทุกข้อที่สอนไว้ 🎉", False
-        lines = [f"❓ คำถามที่ผมยังตอบไม่ได้ ({len(entries)} ข้อ) — สอนผมได้เลยครับ", ""]
+            return "ยังไม่มีคำถามที่ค้างคำตอบครับพี่", False
+        lines = [f"❓ คำถามที่ยังไม่มีคำตอบ ({len(entries)} ข้อ)", ""]
         for index, entry in enumerate(entries, 1):
             lines.append(
                 f"{index:>2}. {C.one_line(entry['question'], 46)}"
                 f"  (ถาม {entry.get('count', 1)} ครั้ง, {C.age_text(entry.get('time'))})"
             )
         lines.append("")
-        lines.append("สอนด้วย: /สอน [คำถามนั้น] = [คำตอบ]")
+        lines.append("หากต้องการบันทึกความรู้เอง: /สอน [หัวข้อ] = [คำตอบ]")
         return "\n".join(lines), False
 
     # ---------------- คำสั่ง: /โปรไฟล์ ----------------
@@ -977,7 +1036,7 @@ class App:
         if result["blocked"]:
             message = f"🚫 บล็อกครับพี่: {result['reason']}"
             if "rm -rf /" in result["reason"]:
-                message += "\n   ถ้าต้องการล้าง temp ที่ AI Again สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ"
+                message += "\n   ถ้าต้องการล้าง temp ที่ RCMB สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ"
             return message, False
         if result.get("returncode") not in (0, None) and not result["output"]:
             return f"⚠️ คำสั่งจบด้วยรหัส {result['returncode']}: {result['reason']}", False
@@ -988,7 +1047,7 @@ class App:
         return commands.policy_text(), False
 
     def cmd_cleanup(self, arg: str = "") -> tuple[str, bool]:
-        """Preview or remove only old, allowlisted AI Again temporary artifacts."""
+        """Preview or remove only old, allowlisted RCMB temporary artifacts."""
         mode = str(arg or "").strip().casefold()
         if not mode or mode in {"ดู", "preview", "dry-run", "dry run"}:
             return maintenance.preview_text(), False
@@ -1003,7 +1062,7 @@ class App:
                     False,
                 )
             return (
-                f"🧹 ลบไฟล์ชั่วคราวของ AI Again แล้ว {result['removed_count']} ไฟล์ "
+                f"🧹 ลบไฟล์ชั่วคราวของ RCMB แล้ว {result['removed_count']} ไฟล์ "
                 f"({maintenance.format_size(result['removed_bytes'])}) ครับพี่\n"
                 "   เก็บความรู้ ความจำแชท cache และไฟล์สำรองไว้ครบ",
                 False,
@@ -1017,15 +1076,25 @@ class App:
         if not arg:
             return "บอกผมว่าจะวาดอะไรครับพี่ เช่น: /วาดรูป มอเตอร์ไซค์คลาสสิกข้างร้านซ่อม", False
         result = future.draw_image(arg)
-        if not result.get("ok"):
-            return f"ยังวาดไม่ได้ครับ: {result.get('message')}", False
+        if result.get("status") != "done":
+            message = future.public_image.format_result(result)
+            if result.get("status") == "disabled":
+                message += "\n   อ่านข้อควรทราบก่อน แล้วตั้ง AI_AGAIN_PUBLIC_IMAGE=1 เพื่อ opt-in ครับ"
+            return message, False
         lines = [
-            "🎨 " + result["message"],
-            f"   prompt ที่จัดเตรียมไว้: {result['prompt']}",
+            "🎨 สร้างภาพเสร็จแล้วครับ (ภาพจาก AI สาธารณะ; ตรวจเนื้อหาก่อนนำไปใช้)",
+            f"   prompt: {result.get('prompt', arg)}",
             f"   สไตล์: {result.get('style', '-')}",
         ]
-        if result.get("hint"):
-            lines.append("   " + result["hint"])
+        if result.get("image_url"):
+            lines.append(f"   เปิด/ดาวน์โหลดภาพ: {result['image_url']}")
+        if result.get("image_path"):
+            lines.append(f"   บันทึกภาพไว้ในเครื่อง: {result['image_path']}")
+        if result.get("model"):
+            lines.append(f"   โมเดล: {result['model']}")
+        if result.get("seed"):
+            lines.append(f"   seed: {result['seed']}")
+        lines.append("   RCMB ไม่บันทึก prompt หรือภาพเข้าคลังความรู้")
         return "\n".join(lines), False
 
     # ---------------- คำสั่ง: /แต่งเพลง ----------------
@@ -1044,13 +1113,46 @@ class App:
             "   ชื่อเพลงที่น่าลอง:",
         ]
         lines.extend(f"     • {title}" for title in result["title_ideas"])
-        lines.append("")
-        lines.append("   โครงเพลง:")
-        lines.extend(f"     {item['section']} → {item['hint']}" for item in result["structure"])
-        lines.append("")
-        lines.append("   ตัวอย่างบาทเปิด (ปรับได้ตามใจพี่):")
-        lines.extend(result["sample_lines"])
+        lines.extend(["", result.get("lyrics", "")])
+        if result.get("model"):
+            lines.append(f"\n   โมเดล: {result['model']} (แก้เนื้อก่อนเผยแพร่; ไม่บันทึกลงคลัง)")
         return "\n".join(lines), False
+
+    # ---------------- คำสั่ง: /เสียง ----------------
+    def cmd_voice(self, arg: str) -> tuple[str, bool]:
+        import shlex
+        import future
+
+        try:
+            parts = shlex.split(str(arg or ""))
+        except ValueError:
+            return "รูปแบบไฟล์ไม่ถูกครับพี่ — ใส่ path ที่มีช่องว่างไว้ในอัญประกาศ", False
+        if not parts:
+            return (
+                "ใช้ /เสียง <path> เพื่อถอดเสียงในเครื่อง หรือ /เสียง สอน <path> เพื่อบันทึก transcript เป็นความรู้\n"
+                "   ต้องติดตั้ง whisper.cpp + ตั้ง AI_AGAIN_WHISPER_MODEL; ไฟล์ที่ไม่ใช่ WAV ต้องมี ffmpeg",
+                False,
+            )
+        teach_mode = parts[0].casefold() in {"สอน", "teach"}
+        audio_parts = parts[1:] if teach_mode else parts
+        if not audio_parts:
+            return "ระบุ path ของไฟล์เสียงด้วยครับพี่", False
+        audio_path = " ".join(audio_parts)
+        result = future.transcribe_audio(audio_path)
+        if not result.get("ok"):
+            return f"ถอดเสียงไม่ได้ครับ: {result.get('message', result.get('status', 'error'))}", False
+        transcript = result["transcript"]
+        if teach_mode:
+            taught = ingester.learn_from_voice(self.db, transcript)
+            if not taught.get("ok"):
+                return f"ถอดเสียงแล้วแต่บันทึกความรู้ไม่ได้ครับ: {taught.get('error', taught.get('status'))}\n{transcript}", False
+            item = taught.get("item", {})
+            return (
+                f"ถอดเสียงในเครื่องและบันทึกตามคำสั่งแล้วครับพี่ — {item.get('id', '')} "
+                f"(ความมั่นใจ {item.get('confidence', 60)}%; ตรวจคำถอดเสียงด้วย)\n{transcript}",
+                False,
+            )
+        return f"ถอดเสียงในเครื่องสำเร็จ (ยังไม่บันทึกเข้าคลัง):\n{transcript}\n\nถ้าต้องการสอน ใช้ /เสียง สอน \"{audio_path}\"", False
 
     # ---------------- คำสั่ง: /คลาวด์ (ซิงค์ Supabase) ----------------
     def cmd_cloud(self, arg: str = "") -> tuple[str, bool]:
@@ -1995,12 +2097,38 @@ class App:
 
         rows = future.channel_status()
         lines = ["📡 ช่องทางการเรียนรู้ของผมตอนนี้", ""]
-        label = {"ready": "✅ พร้อม", "not_configured": "⏳ รอต่อ API", "partial": "🟡 ต่อได้บางส่วน"}
+        label = {
+            "ready": "✅ พร้อม",
+            "not_configured": "⏳ ยังไม่ได้ติดตั้ง/ตั้งค่า",
+            "partial": "🟡 ต่อได้บางส่วน",
+            "opt_in_required": "🔒 ปิดไว้ — ต้อง opt-in",
+            "opted_in": "🟡 opt-in แล้ว; รอตรวจคิวตอนใช้งาน",
+            "disabled_by_privacy_policy": "⛔ ปิดตามนโยบายข้อมูลลูกค้า",
+        }
         for row in rows:
-            lines.append(f"   {label.get(row['status'], row['status'])}  —  {row['channel']}")
+            detail = f" — {row['detail']}" if row.get("detail") else ""
+            lines.append(f"   {label.get(row['status'], row['status'])}  —  {row['channel']}{detail}")
+        google_status = google_search.config_status()
+        if not google_status["enabled"]:
+            lines.append("   ⏸️ ปิดอยู่ — Google Search (AI_AGAIN_GOOGLE_SEARCH=0)")
+        elif google_status["configured"] and google_status.get("deep_search_enabled", True):
+            lines.append("   ✅ พร้อม — Google Search + อ่านข้อความหน้าเว็บผลค้นไม่เกิน 2 หน้า")
+        elif google_status["configured"]:
+            lines.append("   ✅ พร้อม — Google Search snippets (ปิดการอ่านหน้าเว็บผลค้น)")
+        else:
+            lines.append("   ⏳ ยังไม่ตั้ง GOOGLE_API_KEY / GOOGLE_CSE_ID — Google Search")
+        public_status = public_ai.config_status()
+        if public_status["enabled"]:
+            lines.append("   🟡 opt-in แล้ว — AI Horde สาธารณะ (ตรวจโมเดล/คิวเมื่อใช้; fallback สุดท้าย)")
+        else:
+            lines.append("   ⏸️ ปิดอยู่ — AI สาธารณะ (ค่าเริ่มต้น; ตั้ง AI_AGAIN_PUBLIC_AI=1 เพื่อ opt-in)")
         lines.append("")
-        lines.append("   ช่องทางที่พร้อมแล้วใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์")
-        lines.append("   ต่อ API ทีหลังได้ที่ future.py (มีช่อง '# >>> ต่อ API ที่นี่' กำกับไว้)")
+        lines.append("   ใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์, /แต่งเพลง (offline)")
+        lines.append("   /เสียง เป็น local-only เมื่อมี whisper.cpp + model; /วาดรูป ต้อง opt-in แยก")
+        lines.append("   ตั้งค่า Google Search ด้วย environment ของเครื่องเท่านั้น; ห้ามส่ง API key ในแชต")
+        lines.append("   AI สาธารณะจะส่งคำถามปัจจุบันไปยังบริการภายนอกและ worker ชุมชน; อย่าส่งข้อมูลลับ")
+        lines.append("   นโยบาย privacy ที่ตรวจพบยังไม่ระบุ retention ชัดเจนสำหรับ text/chat prompts; ดู README ก่อน opt-in")
+        lines.append("   ภาพ anonymous อาจถูกแชร์เพื่อปรับปรุงชุดข้อมูลตาม API ของ Horde; อย่าส่ง prompt ลับ")
         return "\n".join(lines), False
 
     # ---------------- คำสั่ง: /ออก ----------------
@@ -2185,6 +2313,9 @@ COMMANDS = {
     "เรียนรู้จากไฟล์": App.cmd_learn_file,
     "เรียนรู้จากโฟลเดอร์": App.cmd_learn_dir,
     "ingest": App.cmd_learn_file,
+    "วิกิ": App.cmd_wikipedia,
+    "wiki": App.cmd_wikipedia,
+    "wikipedia": App.cmd_wikipedia,
     # ค้นความจำ
     "ถาม": App.cmd_ask,
     "ask": App.cmd_ask,
@@ -2229,11 +2360,13 @@ COMMANDS = {
     "รัน": App.cmd_shell,
     "นโยบาย": App.cmd_policy,
     "policy": App.cmd_policy,
-    # ช่องทางอนาคต
+    # สื่อ/เสียง: image opt-in, lyrics offline/public, voice local-only
     "วาดรูป": App.cmd_draw,
     "draw": App.cmd_draw,
     "แต่งเพลง": App.cmd_music,
     "music": App.cmd_music,
+    "เสียง": App.cmd_voice,
+    "voice": App.cmd_voice,
     "ช่องทาง": App.cmd_channels,
     "channels": App.cmd_channels,
     # คลาวด์
@@ -2368,7 +2501,7 @@ def run_selftest(db: dict) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="AI Again v2 — Self-Learning AI สำหรับ Motorboy Studio",
+        description="RCMB v2.0.0 — Self-Learning AI สำหรับ Motorboy Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
                "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"",
@@ -2396,7 +2529,7 @@ def main(argv: list[str] | None = None) -> int:
 
     # จอง lock ก่อนโหลดข้อมูลและก่อนทุกโหมดที่อาจเขียนไฟล์
     if not storage.acquire_lock():
-        print("⚠️ AI Again เปิดอยู่หรือมี lock ค้าง — ไม่เขียนทับข้อมูลครับ", file=sys.stderr)
+        print("⚠️ RCMB เปิดอยู่หรือมี lock ค้าง — ไม่เขียนทับข้อมูลครับ", file=sys.stderr)
         return 2
 
     db = None
@@ -2408,7 +2541,7 @@ def main(argv: list[str] | None = None) -> int:
             )
             if cleanup_report["removed_count"]:
                 say(
-                    f"🧹 ล้างไฟล์ชั่วคราวเก่าของ AI Again "
+                    f"🧹 ล้างไฟล์ชั่วคราวเก่าของ RCMB "
                     f"{cleanup_report['removed_count']} ไฟล์ "
                     f"({maintenance.format_size(cleanup_report['removed_bytes'])})"
                 )
