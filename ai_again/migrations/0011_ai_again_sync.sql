@@ -1,7 +1,7 @@
 -- ================================================================
--- AI Again v2 — Supabase sync schema
+-- RCMB v2.0.0 — Supabase sync schema
 -- ================================================================
--- เป้าหมาย: ให้ AI Again (Python/Termux บนมือถือ) เก็บความรู้ที่พี่บอย
+-- เป้าหมาย: ให้ RCMB (Python/Termux บนมือถือ) เก็บความรู้ที่พี่บอย
 -- สอนไว้ ขึ้น Supabase ถาวร และให้ mascot/agent ฝั่งเว็บอ่านไปตอบลูกค้าได้
 --
 -- หลักการออกแบบ (สำคัญ):
@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS public.ai_again_devices (
 );
 
 COMMENT ON TABLE public.ai_again_devices IS
-  'อุปกรณ์ที่อนุญาตให้ซิงค์ความรู้ AI Again (เก็บเฉพาะ sha256 ของ token)';
+  'อุปกรณ์ที่อนุญาตให้ซิงค์ความรู้ RCMB (เก็บเฉพาะ sha256 ของ token)';
 
 -- ---------------------------------------------------------------
 -- 2) คลังความรู้ที่ซิงค์ขึ้นมา
@@ -90,7 +90,7 @@ CREATE INDEX IF NOT EXISTS idx_ai_again_knowledge_public
   WHERE deleted_at IS NULL AND visibility = 'public';
 
 COMMENT ON TABLE public.ai_again_knowledge IS
-  'ความรู้ที่พี่บอยสอน AI Again (ต้นทาง: knowledge.json บนมือถือ)';
+  'ความรู้ที่พี่บอยสอน RCMB (ต้นทาง: knowledge.json บนมือถือ)';
 
 -- ---------------------------------------------------------------
 -- 3) ประวัติการซิงค์ (ตรวจย้อนหลัง + นับโควตาต่อวัน)
@@ -445,7 +445,7 @@ END;
 $function$;
 
 -- ---------------------------------------------------------------
--- 10) สถิติ (ให้ AI Again โชว์ว่าบนคลาวด์มีอะไร)
+-- 10) สถิติ (ให้ RCMB โชว์ว่าบนคลาวด์มีอะไร)
 -- ---------------------------------------------------------------
 CREATE OR REPLACE FUNCTION public.ai_again_stats(
   p_device_id TEXT,
@@ -529,7 +529,7 @@ WHERE deleted_at IS NULL
   AND owner_key = 'motorboy';
 
 COMMENT ON VIEW public.ai_again_public_knowledge IS
-  'ความรู้ AI Again ที่เปิดเผยได้ (visibility=public) — ให้ mascot ตอบลูกค้า';
+  'ความรู้ RCMB ที่เปิดเผยได้ (visibility=public) — ให้ mascot ตอบลูกค้า';
 
 REVOKE ALL ON public.ai_again_public_knowledge FROM anon, authenticated;
 GRANT SELECT ON public.ai_again_public_knowledge TO service_role;

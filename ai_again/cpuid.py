@@ -998,7 +998,7 @@ def _poisson_surprise(k: int, lam: float) -> float:
 
 
 def describe(result: dict[str, Any]) -> list[str]:
-    """แปลงผลเป็นบรรทัดที่อ่านรู้เรื่อง (สำหรับ CLI/AI Again)"""
+    """แปลงผลเป็นบรรทัดที่อ่านรู้เรื่อง (สำหรับ CLI/RCMB)"""
     if not result.get("ok"):
         lines = [f"❓ บอกไม่ได้ว่า CPU อะไร — {result['reason']}"]
         for c in result.get("candidates", [])[:3]:

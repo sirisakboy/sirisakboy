@@ -2,7 +2,7 @@
 """
 learner.py — เครื่องยนต์การเรียนรู้ (Learning Engine)
 ======================================================
-หัวใจของ AI Again: "เรียนรู้ ไม่ใช่แค่ตอบ"
+หัวใจของ RCMB: "เรียนรู้ ไม่ใช่แค่ตอบ"
 ทุกฟังก์ชันในไฟล์นี้จะไม่พิมพ์ข้อความเอง แต่ "คืนผลลัพธ์" (dict) เพื่อให้
 main.py ตัดสินใจว่าจะพูดอย่างไร — ไม่เปิดช่องเรียนรู้ข้อความลูกค้า
 
@@ -356,6 +356,13 @@ def search_knowledge(db: dict, query: str, limit: int = 3, min_score: float = MI
             if normalized_query in C.normalize(item.get("topic", "")):
                 scored.append((MIN_SCORE, item))
 
+    # A relevant record from the owner / files / prior conversation always
+    # outranks automatically learned Google snippets. Snippets remain useful
+    # as a fallback only when no non-Google record matches this query.
+    non_google = [pair for pair in scored if pair[1].get("source") != "google_search"]
+    if non_google:
+        scored = non_google
+
     scored.sort(key=lambda pair: pair[0], reverse=True)
     results = []
     for points, item in scored:
@@ -452,12 +459,24 @@ def teach(
 
     existing = find_by_topic(db, topic)
     if existing:
+        was_google_snippet = existing.get("source") == "google_search"
         existing["answer"] = answer
         if question:
             existing["question"] = clean_teach_text(question)
+        elif was_google_snippet:
+            existing["question"] = ""
         existing["confidence"] = max(existing.get("confidence", 0), int(confidence))
         existing["updated"] = C.stamp()
         existing["source"] = source or existing.get("source", "manual")
+        if was_google_snippet and existing["source"] != "google_search":
+            existing["time"] = C.stamp()
+            existing["taught_by"] = taught_by
+            existing["auto_learned"] = False
+            existing["manual_override"] = True
+            existing["tags"] = [
+                tag for tag in existing.get("tags", [])
+                if tag not in {"google-search", "auto-learned", "snippet-only"}
+            ]
         if tags:
             existing["tags"] = sorted({*existing.get("tags", []), *tags})
         if autosave:
@@ -761,9 +780,8 @@ def recent_messages(db: dict, count: int = 6) -> list[dict]:
 
 def log_unknown(db: dict, question: str, channel: str = "chat", autosave: bool = False) -> dict:
     """
-    บันทึกคำถามที่ AI ตอบไม่ได้ → เป็น "รายการรอสอน"
-    หัวใจของ Ask-When-Unknown: ไม่เดา แต่จดไว้ให้เจ้าของมาสอน
-    ถ้าถามซ้ำจะนับจำนวนครั้งขึ้น (รู้ว่าเจ้าของถามเรื่องไหนบ่อย)
+    บันทึกคำถามที่ AI ตอบไม่ได้ลง unknown_log — ไม่สร้าง pending task และไม่ถามให้สอนอัตโนมัติ
+    ถ้าถามซ้ำจะนับจำนวนครั้งขึ้น (ช่วยดูว่าเรื่องไหนยังไม่มีคำตอบ)
     """
     log = db["memory"].setdefault("unknown_log", [])
     key = C.normalize(question)
@@ -806,7 +824,7 @@ def resolve_unknown(db: dict, question: str) -> bool:
 
 
 def pending_questions(db: dict, limit: int = 6) -> list[dict]:
-    """คำถามที่ยังรอการสอน (ไม่รวมที่แก้แล้ว) เรียงตามจำนวนครั้งที่ถูกถาม"""
+    """คำถามที่ยังไม่พบคำตอบ (ไม่รวมที่แก้แล้ว) เรียงตามจำนวนครั้งที่ถูกถาม"""
     items = [u for u in db["memory"].get("unknown_log", []) if not u.get("resolved")]
     items.sort(key=lambda u: int(u.get("count", 1)), reverse=True)
     return items[:limit]

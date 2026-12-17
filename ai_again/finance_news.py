@@ -82,7 +82,7 @@ MAX_DISPLAY_ITEMS = 8
 MAX_QUERY_CHARS = 120
 MAX_LINK_CHARS = 2048
 CACHE_TTL_SECONDS = 300
-USER_AGENT = "AI-Again-Finance-RSS/1.0"
+USER_AGENT = "RCMB-Finance-RSS/1.0"
 
 # ตัดเรื่องคริปโตออกตามขอบเขตที่ผู้ใช้ระบุ; ตรวจเฉพาะชื่อ/คำในพาดหัวและสรุป
 _CRYPTO_EXCLUSION_TERMS = (

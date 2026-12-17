@@ -1,6 +1,6 @@
 # 👋 สวัสดีครับ ผม บอย - Sirisak Khacha
 
-### ช่างบอย | Motorboy Studio | AI Again
+### ช่างบอย | Motorboy Studio | RCMB
 
 > ซ่อมได้ สร้างได้ โค้ดได้ - จากหน้างานจริง สู่ AI
 
@@ -10,7 +10,7 @@
 
 | โปรเจกต์ | คืออะไร |
 | :--- | :--- |
-| **🤖 AI Again** | AI ผู้ช่วยครบจบ วาดรูป แต่งเพลง จำเสียง แชทตอบเพจ |
+| **🤖 RCMB v2.0.0** | ผู้ช่วยเรียนรู้จากเจ้าของ ค้น Google/อ่านข้อความจากหน้าเว็บ; วาดภาพผ่าน AI Horde เมื่อ opt-in, ร่างเนื้อเพลง offline, ถอดเสียงด้วย whisper.cpp ในเครื่อง; ปิด Facebook customer-message ingestion |
 | **🏍️ Motorboy Studio** | งานช่าง งานซ่อม งานสร้าง ของจริง |
 | **💬 Chatbot ตอบเพจ** | ลูกค้าทักมา AI ตอบให้เอง ไม่ต้องเฝ้า |
 
@@ -20,7 +20,7 @@
 
 - 🔧 งานช่าง งานซ่อม งานมอเตอร์ไซค์
 - 🤖 สร้าง AI Agent รันใน Termux / มือถือ
-- 🎨 AI วาดรูป / แต่งเพลง
+- 🎨 สร้างภาพ AI แบบ opt-in / ร่างเนื้อเพลง (ไม่สร้างเสียงร้อง)
 - 💻 Python / Shell / GitHub
 - 📱 ทำระบบตอบแชทเพจอัตโนมัติ
 
@@ -28,9 +28,9 @@
 
 ### 📌 โปรเจกต์ล่าสุด
 
-- 👉 [motorboy-studio-again](https://github.com/sirisakboy/motorboy-studio-again) - บ้านของ AI Again
-- 👉 [AI Again](https://github.com/sirisakboy/motorboy-studio-again) - สมองกลาง AI ของผม
-- 👉 [AI Again v2](ai_again/) - **AI ที่เรียนรู้ได้จริง** รันใน Termux มือถือ สอนได้ทุกวัน จำได้ไม่ลืม ([คู่มือภาษาไทย](ai_again/README.md))
+- 👉 [motorboy-studio-again](https://github.com/sirisakboy/motorboy-studio-again) - บ้านของ RCMB
+- 👉 [RCMB](https://github.com/sirisakboy/motorboy-studio-again) - สมองกลาง AI ของผม
+- 👉 [RCMB v2.0.0](ai_again/) - **AI ที่เรียนรู้ได้จริง** รันใน Termux มือถือ สอนได้ทุกวัน จำได้ไม่ลืม ([คู่มือภาษาไทย](ai_again/README.md))
 
 ---
 

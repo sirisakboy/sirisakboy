@@ -10,9 +10,9 @@ ingester.py — ช่องทางเรียนรู้หลายทา�
 - learn_from_file(filepath)           อ่าน .txt / .md → แตกเป็นหลายความรู้
 - learn_from_chat(question, answer)   เรียนรู้จากบทสนทนา (จำไว้ว่า / อันนี้ถูก)
 
-ช่องทางที่เตรียมไว้:
+ช่องทางที่ใช้/จำกัด:
 - learn_from_facebook(message)    ปิดตามนโยบาย — ไม่รับข้อความลูกค้า
-- learn_from_voice(transcript)    ยังไม่เปิดใช้งานจริง
+- learn_from_voice(transcript)    บันทึกได้เมื่อเจ้าของสั่ง; transcript มาจาก local whisper.cpp
 - learn_from_lines(...)           ใช้ร่วมกันกับช่องทางที่อนุญาต
 
 รูปแบบการแตกความรู้ในไฟล์:
@@ -525,7 +525,7 @@ def learn_from_chat(
 
 
 # ==============================================================
-# 4) ช่องทางอนาคต (เตรียมไว้ — ยังไม่ต่อ API จริง)
+# 4) ช่องทางจำกัด/ปิดตามนโยบาย (voice เรียนจาก transcript ในเครื่อง)
 # ==============================================================
 def learn_from_facebook(db: dict, message: str, sender: str = "ลูกค้าเพจ", autosave: bool = True) -> dict:
     """
@@ -537,14 +537,14 @@ def learn_from_facebook(db: dict, message: str, sender: str = "ลูกค้�
     return {
         "ok": False,
         "status": "disabled",
-        "error": "การรับข้อความลูกค้าถูกปิด — AI Again เก็บเฉพาะความรู้ของเจ้าของ",
+        "error": "การรับข้อความลูกค้าถูกปิด — RCMB เก็บเฉพาะความรู้ของเจ้าของ",
     }
 
 
 def learn_from_voice(db: dict, transcript: str, autosave: bool = True) -> dict:
     """
-    [อนาคต] เรียนรู้จากข้อความเสียง (หลังถอดเสียงเป็นข้อความแล้ว)
-    เก็บเป็น source=voice_note ความมั่นใจ 60 (เสียงอาจถอดผิด)
+    เรียนรู้จาก transcript หลังเจ้าของสั่ง /เสียง สอน; ไม่ถอดเสียงเอง
+    เก็บเป็น source=voice_note ความมั่นใจ 60 เพราะ local STT อาจถอดผิด
     """
     transcript = learner.clean_teach_text(transcript)
     if not transcript:

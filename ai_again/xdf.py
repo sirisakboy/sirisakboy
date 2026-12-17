@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-xdf.py — อ่านไฟล์ .xdf (TunerPro definition) สำหรับ AI Again
+xdf.py — อ่านไฟล์ .xdf (TunerPro definition) สำหรับ RCMB
 ===========================================================
 
 ทำไมต้องมี

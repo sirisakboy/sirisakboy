@@ -25,4 +25,4 @@
 
 - Treat all model coverage, ROM geometry, checksum addresses, adapter compatibility, and protocol claims above as **unverified until tied to the exact ECU ID and authoritative model-specific documentation or validated by a qualified bench/hardware test**.
 - A tool's simulator, README, or database entry does not prove that a particular bike/market/year ECU will respond the same way. No flashing or ECU operation is recommended by this note.
-- No HondaECU knowledge was taught into AI Again. `memory/knowledge.json` and `memory/skills.json` were checked as valid JSON with empty `items` arrays; this research note is kept separate from the learning store.
+- No HondaECU knowledge was taught into RCMB. `memory/knowledge.json` and `memory/skills.json` were checked as valid JSON with empty `items` arrays; this research note is kept separate from the learning store.
