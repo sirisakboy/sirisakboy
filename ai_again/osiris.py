@@ -501,10 +501,11 @@ def _request_layer_json(
     sleep_fn: Callable[[float], object],
     timeout: float = PUBLIC_LAYER_TIMEOUT_SECONDS,
 ) -> object:
-    """Retry one public read briefly; no layer data is written to disk."""
+    """Retry one public read briefly with exponential backoff and jitter; no layer data is written to disk."""
     if not _is_allowed_osiris_resource_url(url):
         raise OsirisError("invalid_url")
     last_error: Exception = OsirisError("unavailable")
+    backoff = 0.25
     for attempt in range(PUBLIC_LAYER_RETRIES):
         try:
             payload = transport(url, timeout) if transport else _get_public_json(url, timeout=timeout)
@@ -514,7 +515,9 @@ def _request_layer_json(
         except Exception as exc:  # noqa: BLE001 — each layer fails independently
             last_error = exc
             if attempt + 1 < PUBLIC_LAYER_RETRIES:
-                sleep_fn(0.25 * (attempt + 1))
+                jitter = attempt * 0.05
+                sleep_fn(min(10.0, backoff + jitter))
+                backoff *= 2.0
     raise last_error
 
 

@@ -336,3 +336,32 @@ def write_export(db: dict) -> str:
     with open(C.BACKUP_PATH, "w", encoding="utf-8") as fh:
         fh.write(text + "\n")
     return C.BACKUP_PATH
+
+
+def get_memory_metrics() -> dict[str, Any]:
+    """ติดตามขนาดไฟล์ความรู้และแคช (RAM & Storage Efficiency Monitoring)"""
+    paths = {
+        "knowledge": C.KNOWLEDGE_PATH,
+        "memory": C.MEMORY_PATH,
+        "skills": C.SKILLS_PATH,
+        "user": C.USER_PATH,
+        "osiris_briefs": os.path.join(C.BASE_DIR, ".cache", "osiris_briefs.json"),
+    }
+    metrics: dict[str, Any] = {}
+    total_bytes = 0
+    for name, path in paths.items():
+        exists = os.path.exists(path)
+        size_bytes = os.path.getsize(path) if exists else 0
+        total_bytes += size_bytes
+        metrics[name] = {
+            "path": path,
+            "exists": exists,
+            "size_bytes": size_bytes,
+            "size_kb": round(size_bytes / 1024, 2),
+        }
+    return {
+        "files": metrics,
+        "total_bytes": total_bytes,
+        "total_kb": round(total_bytes / 1024, 2),
+        "checked_at": C.stamp(),
+    }
