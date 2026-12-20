@@ -8,8 +8,9 @@ brain.py — สมองกลางของ RCMB (Central Brain)
   ขั้น 1 เข้าใจเจตนา (understand)   — ทักทาย? ถาม? สั่งงาน? เล่าเรื่อง?
   ก่อนค้นความจำ                   — วัน/เวลาจากระบบ และ brief ปัจจุบันที่ตรง intent
   ขั้น 2 ค้นความจำ (recall)         — ค้น knowledge + skills (หลายคำ, ให้คะแนน)
-  ขั้น 3 ฐานพื้นฐาน / Motozmo (ซ่อมมอเตอร์ไซค์) / Wikipedia / Google — ตอบพร้อมแหล่งที่มา
-  ขั้น 4 AI สาธารณะเป็น fallback สุดท้าย — ไม่ส่งประวัติ/ความจำ และไม่บันทึกคำตอบ
+  ขั้น 3 ฐานพื้นฐาน / Motozmo (ซ่อมมอเตอร์ไซค์) — ตอบจากแหล่งที่เหมาะสม
+  ขั้น 4 AI Horde (ถ้า opt-in)       — วิเคราะห์คำถามปัจจุบันก่อนเว็บ; Google แสดงหลักฐานแยก
+  ขั้น 5 หาก AI ปิด/ใช้ไม่ได้        — Wikipedia / Google; ไม่ส่งประวัติ/ความจำและไม่บันทึกคำตอบ AI
 
 หลักการที่ต้องยึด:
 - ไม่เดา ถ้าไม่พบ → แจ้งตรง ๆ และจด unknown โดยไม่ถามให้สอนอัตโนมัติ
@@ -190,7 +191,7 @@ class Brain:
                 "   • เรียนรู้จากไฟล์ .txt/.md (/เรียนรู้จากไฟล์)\n"
                 "   • สรุปสิ่งที่เรียนรู้วันนี้, export ข้อมูลสำรอง\n"
                 "   • ค้น Google พร้อมอ่านหน้าเว็บผลค้นได้ไม่เกิน 2 หน้าและแสดง citations\n"
-                "   • ใช้ AI สาธารณะแบบไม่ต้องมี API key เป็น fallback โดยไม่บันทึกคำตอบ\n"
+                "   • เมื่อ opt-in ใช้ AI สาธารณะวิเคราะห์คำถามก่อนค้นเว็บ; Google แสดงหลักฐานแยก และไม่บันทึกคำตอบ AI\n"
                 "   • ถ้ายังไม่พบจะไม่เดา; ถ้าต้องการสอนเองใช้ /สอน\n"
                 "พิมพ์ /help เพื่อดูคำสั่งทั้งหมดครับพี่"
             )
@@ -273,6 +274,17 @@ class Brain:
                 )
             else:
                 result["reply"] = "โอเคครับพี่ รับทราบครับ 🙏"
+            self.last_thought = result
+            return result
+
+        if C.normalize(text) in {"เปิดหมด", "เปิดทั้งหมด", "เปิดทุกอย่าง", "เปิดทุกแหล่ง"}:
+            steps.append("2) ตรวจพบคำขอเปิดทุกแหล่ง → ไม่ยิงค้นเว็บ; ให้เลือกเปิดทีละแหล่งอย่างชัดเจน")
+            result["reply"] = (
+                "ไม่มีคำสั่งเปิดหมดครับ เพื่อไม่เปิดบริการภายนอกโดยไม่ตั้งใจ "
+                "เลือกทีละอย่าง เช่น /ตั้งค่า เปิด google หรือ /ตั้งค่า เปิด public-ai "
+                "(AI Horde จะส่งคำถามปัจจุบันไปบริการ/worker ภายนอกเมื่อเปิดใช้)"
+            )
+            result["topic_hint"] = "settings"
             self.last_thought = result
             return result
 
@@ -381,6 +393,71 @@ class Brain:
             if motozmo_status in {"not_found", "unavailable", "not_configured"}:
                 steps.append("2ค) Motozmo ไม่มีคู่มือที่ใช้ได้/ยังไม่พร้อม → ไปค้น Wikipedia ต่อ")
 
+        # --- AI Horde opt-in: วิเคราะห์ก่อนค้นเว็บ แล้วแสดง Google เป็นหลักฐานแยก ---
+        # Public AI is an explicit opt-in. Send only the current safe query; never chat history or owner memory.
+        # If the model answers, Google is queried afterward for separate evidence, not fed back to the model.
+        public_result = None
+        if not recall["found"] and self.online_public_ai:
+            steps.append("2ง) ไม่พบคำตอบในเครื่อง → ส่งคำถามปัจจุบันให้ AI Horde วิเคราะห์ก่อน (opt-in; ไม่ส่งประวัติ)")
+            try:
+                public_result = public_ai.ask(text, allow_network=self.online_public_ai)
+            except Exception:  # noqa: BLE001 — optional provider must not stop the assistant
+                public_result = {"status": "unavailable", "query": C.one_line(text, 120)}
+            if isinstance(public_result, dict) and public_result.get("status") == "found":
+                steps.append("3) AI Horde ตอบแล้ว → ค้น Google ต่อเพื่อแสดงแหล่งข้อมูลประกอบแยกต่างหาก")
+                try:
+                    google_result = google_search.search(
+                        text,
+                        allow_network=self.online_google_search,
+                    )
+                except Exception:  # noqa: BLE001 — Google is supplemental; keep the model answer
+                    google_result = {"status": "unavailable", "error": "network_unavailable"}
+
+                google_sources = []
+                if google_result.get("status") == "found":
+                    learning = google_search.save_to_knowledge(self.db, google_result)
+                    google_result["learning_status"] = learning.get("status")
+                    google_sources = [
+                        {
+                            "id": f"google-search:{index}",
+                            "topic": citation.get("title", ""),
+                            "url": citation.get("url", ""),
+                            "search_url": citation.get("search_url", ""),
+                            "snippet": citation.get("snippet", ""),
+                            "content_excerpt": citation.get("content_excerpt", ""),
+                            "page_read_status": citation.get("page_read_status", ""),
+                            "page_fetched_at": citation.get("page_fetched_at", ""),
+                            "content_type": citation.get("content_type", ""),
+                            "source": "Google Search",
+                            "time": google_result.get("fetched_at"),
+                        }
+                        for index, citation in enumerate(google_search._result_sources(google_result), 1)
+                    ]
+                    steps.append("4) Google ส่ง snippets/ข้อความหน้าเว็บพร้อม citations; ไม่ได้ให้โมเดลตรวจยืนยันคำตอบอัตโนมัติ")
+                else:
+                    steps.append(f"4) Google ใช้เสริมไม่ได้ ({google_result.get('status', 'unavailable')}); คงคำตอบ AI พร้อมคำเตือน")
+
+                result["reply"] = (
+                    public_ai.format_result(public_result)
+                    + "\n\n🔎 Google Search — แหล่งข้อมูลประกอบแยกจากคำตอบ AI "
+                    "(ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน)\n"
+                    + google_search.format_result(google_result, text)
+                )
+                result["sources"] = [{
+                    "id": "public-ai:ai-horde",
+                    "topic": "AI-generated analysis (unverified)",
+                    "source": "AI Horde public AI",
+                    "model": public_result.get("model", ""),
+                    "time": public_result.get("fetched_at"),
+                    "evidence_type": "generated_unverified",
+                    "citations": [],
+                }] + google_sources
+                result["topic_hint"] = public_result.get("query", C.one_line(text, 50))
+                self.last_thought = result
+                return result
+            if isinstance(public_result, dict) and public_result.get("status") not in {"disabled", "unsafe_query"}:
+                steps.append("2ง) AI Horde ตอบไม่ได้ในครั้งนี้ → ดำเนินต่อด้วย Wikipedia/Google")
+
         # --- ค้น Wikipedia แบบไม่ใช้ API key เมื่อยังไม่พบคำตอบคงที่ ---
         wiki_result = None
         if not recall["found"]:
@@ -475,45 +552,18 @@ class Brain:
                 self.last_thought = result
                 return result
 
-            # Google did not yield a usable source; optionally try a final public model.
-            steps.append("3) Wikipedia/Google ยังไม่พบคำตอบที่ใช้ได้ → ลอง AI สาธารณะเป็น fallback ถ้าเปิดไว้")
-            # Only the current safe query is sent; never send chat history or owner memory.
-            # Generated answers are not persisted as knowledge.
-            public_result = None
-            if self.online_public_ai:
-                public_result = public_ai.ask(text, allow_network=self.online_public_ai)
-                if public_result.get("status") == "found":
-                    steps.append("4) Wikipedia/Google ไม่มีคำตอบที่ใช้ได้ → ใช้ AI สาธารณะเป็น fallback; ไม่บันทึกถาวร")
-                    result["reply"] = public_ai.format_result(public_result)
-                    result["sources"] = [{
-                        "id": "public-ai:ai-horde",
-                        "topic": "AI-generated response (unverified)",
-                        "source": "AI Horde public AI",
-                        "model": public_result.get("model", ""),
-                        "time": public_result.get("fetched_at"),
-                        "evidence_type": "generated_unverified",
-                        "citations": [],
-                    }]
-                    result["topic_hint"] = public_result.get("query", C.one_line(text, 50))
-                    self.last_thought = result
-                    return result
-                if public_result.get("status") == "volatile":
-                    steps.append("4) ข้อมูลเปลี่ยนเร็ว → ข้าม AI ทั่วไปที่ยืนยันแหล่งสดไม่ได้")
-                elif public_result.get("status") not in {"disabled", "unsafe_query"}:
-                    steps.append("4) AI สาธารณะยังตอบไม่ได้ → ไม่เดาและไม่บันทึกคำตอบ")
-
-            # No automatic teaching prompt or pending teach task. Keep a small
-            # unknown log; the owner can still explicitly use /สอน at any time.
+            # All enabled public-AI attempts happen before Wikipedia/Google; do not send the same query twice.
+            # No automatic teaching prompt or pending teach task; keep a small unknown log.
             steps.append("4) ยังไม่มีคำตอบที่ใช้ได้ → ไม่เดาและไม่ถามให้สอนอัตโนมัติ")
             learner.log_unknown(self.db, text, channel=channel)
             result["topic_hint"] = C.one_line(text, 50)
             google_reply = google_search.format_result(google_result, text)
             fallback_replies = []
+            if public_result and public_result.get("status") not in {"disabled", "unsafe_query"}:
+                fallback_replies.append(public_ai.format_result(public_result))
             if wiki_result and wiki_result.get("status") == "expired":
                 fallback_replies.append(wikipedia_research.format_result(wiki_result, text))
             fallback_replies.append(google_reply)
-            if public_result and public_result.get("status") not in {"disabled", "unsafe_query"}:
-                fallback_replies.append(public_ai.format_result(public_result))
             result["reply"] = "\n\n".join(part for part in fallback_replies if part)
             self.last_thought = result
             return result

@@ -21,11 +21,12 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  14. OSIRIS MCP: initialize/tools/call, สอง briefs, sanitize, partial failure และ cache 48 ชั่วโมง/retry (mock)
  15. Wikipedia API: mock search/decode, cache/TTL/offline, ambiguous/volatile, privacy+URL guards และ App wiring (ไม่ออกเน็ต)
  16. Google JSON API: official endpoint, page-reading safety/limits, citations, persistence/manual precedence และ App wiring (mock, ไม่ออกเน็ต)
- 17. Public AI Horde chat: no-key endpoint, model selection, privacy guards, no persistence และ fallback precedence (mock)
+ 17. Public AI Horde chat: no-key endpoint, model selection, privacy guards, AI-first/Google-supplement routing and no persistence (mock)
  18. สื่อ: AI Horde image (opt-in/queue/inline response), lyric draft, local whisper.cpp, command/status/privacy wiring (mock)
  19. Motozmo MCP: local stdio, opt-in, source URL/citation, privacy, owner precedence และ no auto-learn (mock; ไม่ใช้ Node/เครือข่าย)
  20. /ตั้งค่า: allowlist/local file, hidden API-key prompt, validation, toggles, shell precedence, secret-free status และ startup wiring
  21. Offline system/code review: local checks, manuals, syntax/security heuristics, suggested fixes/roadmap and no-execution wiring
+ 22. AI Tools CLI: fixed PublicAI model catalog endpoint, safe parsing, no prompt/memory, redirect/size limits and offline CLI routing (mock)
 """
 
 from __future__ import annotations
@@ -1288,6 +1289,33 @@ def _run_google_search_suite(temp_dir: str, report: Report) -> None:
 
     print("\n[16] Google Programmable Search JSON API: bounded page reading, citations and persistence")
 
+    status_key = "FIXTURE-GOOGLE-KEY-NOT-FOR-DISPLAY"
+    status_engine = "fixture-google-cse"
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_GOOGLE_SEARCH": "1",
+        google_search.API_KEY_ENV: status_key,
+        google_search.ENGINE_ID_ENV: status_engine,
+    }, clear=True):
+        ready_status = google_search.config_status()
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_GOOGLE_SEARCH": "1",
+        google_search.ENGINE_ID_ENV: status_engine,
+    }, clear=True):
+        missing_key_status = google_search.config_status()
+    report.check(
+        "Config status: บอกได้ว่าขาด Google API key หรือ CSE ID โดยไม่เผยค่าจริง",
+        ready_status.get("ready") is True
+        and ready_status.get("api_key_set") is True
+        and ready_status.get("engine_id_set") is True
+        and ready_status.get("missing_credentials") == []
+        and status_key not in repr(ready_status)
+        and status_engine not in repr(ready_status)
+        and missing_key_status.get("configured") is False
+        and missing_key_status.get("missing_credentials") == [google_search.API_KEY_ENV]
+        and status_key not in repr(missing_key_status)
+        and status_engine not in repr(missing_key_status),
+    )
+
     query = "What is photosynthesis?"
     source_payload = {
         "items": [
@@ -1373,6 +1401,51 @@ def _run_google_search_suite(temp_dir: str, report: Report) -> None:
         and request_capture.get("timeout") == google_search.REQUEST_TIMEOUT_SECONDS
         and request_capture.get("read_limit") == google_search.MAX_RESPONSE_BYTES + 1
         and fetched_payload == source_payload,
+    )
+
+    from urllib.error import HTTPError
+
+    raw_error_marker = "RAW-GOOGLE-ERROR-MUST-NOT-LEAK"
+    api_error_payload = {
+        "error": {
+            "code": 403,
+            "status": "PERMISSION_DENIED",
+            "message": raw_error_marker,
+            "details": [{"reason": "SERVICE_DISABLED", "metadata": {"api": "fixture"}}],
+        },
+    }
+
+    class ErrorOpener:
+        def open(self, request, timeout):
+            raise HTTPError(
+                request.full_url, 403, "Forbidden", {},
+                io.BytesIO(json.dumps(api_error_payload).encode("utf-8")),
+            )
+
+    with mock.patch.object(google_search, "build_opener", return_value=ErrorOpener()):
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_GOOGLE_SEARCH": "1",
+            google_search.API_KEY_ENV: "fixture-google-key",
+            google_search.ENGINE_ID_ENV: "fixture-google-cse",
+        }, clear=True):
+            api_failure = google_search.search(query)
+            api_failure_text = google_search.format_result(api_failure, query)
+    report.check(
+        "API errors: จำแนก API ยังไม่เปิดเป็นข้อความแนะนำ โดยไม่เผย body/key/query",
+        api_failure.get("status") == "unavailable"
+        and api_failure.get("error") == "api_not_enabled"
+        and "ยังไม่ได้เปิด Custom Search JSON API" in api_failure_text
+        and raw_error_marker not in repr(api_failure)
+        and raw_error_marker not in api_failure_text
+        and "fixture-google-key" not in repr(api_failure)
+        and "fixture-google-cse" not in repr(api_failure)
+        and "fixture-google-key" not in api_failure_text,
+    )
+    report.check(
+        "API errors: key/quota/invalid-engine response reasons mapped to safe codes",
+        google_search._google_api_error_code({"error": {"errors": [{"reason": "keyInvalid"}]}}) == "api_key_invalid"
+        and google_search._google_api_error_code({"error": {"errors": [{"reason": "dailyLimitExceeded"}]}}) == "quota_exceeded"
+        and google_search._google_api_error_code({"error": {"status": "NOT_FOUND"}}) == "engine_not_found",
     )
     redirect_blocked = False
     try:
@@ -1952,25 +2025,115 @@ def _run_public_ai_suite(temp_dir: str, report: Report) -> None:
             db,
             osiris_context=None,
             online_research=False,
+            online_google_search=True,
+            online_public_ai=True,
+        )
+        google_support = {
+            "status": "found",
+            "query": app_query,
+            "fetched_at": "2026-12-12T00:00:01+00:00",
+            "results": [{
+                "title": "How rainbows form",
+                "snippet": "Water droplets refract, reflect, and disperse sunlight.",
+                "url": "https://science.example.test/rainbow",
+                "final_url": "https://science.example.test/rainbow",
+                "page_read_status": "found",
+                "content_excerpt": "A rainbow appears when sunlight is refracted, reflected, and dispersed by water droplets.",
+            }],
+        }
+        provider_order: list[str] = []
+
+        def fake_ai_first(query: str, **kwargs) -> dict:
+            provider_order.append("ai")
+            return app_result
+
+        def fake_google_supplement(query: str, **kwargs) -> dict:
+            provider_order.append("google")
+            return copy.deepcopy(google_support)
+
+        with mock.patch.object(wikipedia_research, "research", side_effect=AssertionError("Wikipedia should not precede AI")) as wiki_mock:
+            with mock.patch.object(google_search, "search", side_effect=fake_google_supplement) as google_mock:
+                with mock.patch.object(public_ai, "ask", side_effect=fake_ai_first) as ai_mock:
+                    answer, _ = app.handle(app_query)
+        source_records = app.brain.last_thought.get("sources", [])
+        report.check(
+            "Brain routing: AI Horde วิเคราะห์ก่อน แล้วค้น Google แยกเป็นหลักฐานโดยไม่ auto-save คำตอบ AI",
+            provider_order == ["ai", "google"]
+            and ai_mock.call_args is not None
+            and ai_mock.call_args.args == (app_query,)
+            and ai_mock.call_args.kwargs == {"allow_network": True}
+            and google_mock.call_args is not None
+            and google_mock.call_args.args == (app_query,)
+            and google_mock.call_args.kwargs == {"allow_network": True}
+            and wiki_mock.call_count == 0
+            and "Rainbows form when water droplets" in answer
+            and "ไม่มีแหล่งอ้างอิงอิสระ" in answer
+            and "Google Search — แหล่งข้อมูลประกอบแยกจากคำตอบ AI" in answer
+            and "https://science.example.test/rainbow" in answer
+            and "ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน" in answer
+            and "ไม่บันทึกคำตอบนี้เป็นความรู้ถาวร" in answer
+            and len(db["knowledge"]["items"]) == 1
+            and db["knowledge"]["items"][0].get("source") == "google_search"
+            and "Rainbows form when water droplets" not in db["knowledge"]["items"][0].get("answer", "")
+            and db["memory"].get("pending") is None
+            and app.brain.last_thought.get("needs_teaching") is False
+            and source_records[0].get("evidence_type") == "generated_unverified"
+            and source_records[1].get("source") == "Google Search",
+        )
+
+        failed_query = "What is a nebula?"
+        failed_ai_db = storage.load_all()
+        failed_ai_app = main_module.App(
+            failed_ai_db,
+            osiris_context=None,
+            online_research=False,
             online_google_search=False,
             online_public_ai=True,
         )
-        with mock.patch.object(wikipedia_research, "research", return_value={"status": "not_found"}):
-            with mock.patch.object(google_search, "search", return_value={"status": "not_configured"}):
-                with mock.patch.object(public_ai, "ask", return_value=app_result) as ai_mock:
-                    answer, _ = app.handle(app_query)
+        failed_order: list[str] = []
+
+        def failed_ai(_query: str, **_kwargs) -> dict:
+            failed_order.append("ai")
+            return {"status": "no_models", "query": failed_query}
+
+        def failed_wiki(_query: str, **_kwargs) -> dict:
+            failed_order.append("wiki")
+            return {"status": "not_found"}
+
+        def failed_google(_query: str, **_kwargs) -> dict:
+            failed_order.append("google")
+            return {"status": "not_configured"}
+
+        with mock.patch.object(public_ai, "ask", side_effect=failed_ai) as failed_ai_mock:
+            with mock.patch.object(wikipedia_research, "research", side_effect=failed_wiki):
+                with mock.patch.object(google_search, "search", side_effect=failed_google):
+                    failed_answer, _ = failed_ai_app.handle(failed_query)
         report.check(
-            "Brain fallback: AI ตอบหลัง Wikipedia/Google ไม่พบ, แสดงคำเตือน และไม่ auto-save/auto-teach",
-            ai_mock.call_args is not None
-            and ai_mock.call_args.args == (app_query,)
-            and ai_mock.call_args.kwargs == {"allow_network": True}
-            and "Rainbows form when water droplets" in answer
-            and "ไม่มีแหล่งอ้างอิงอิสระ" in answer
-            and "ไม่บันทึกคำตอบนี้เป็นความรู้ถาวร" in answer
-            and not db["knowledge"]["items"]
-            and db["memory"].get("pending") is None
-            and app.brain.last_thought.get("needs_teaching") is False
-            and app.brain.last_thought.get("sources", [{}])[0].get("evidence_type") == "generated_unverified",
+            "Brain fallback: เมื่อ AI ไม่มีโมเดล ไป Wikipedia/Google ต่อและไม่เรียก AI ซ้ำ",
+            failed_order == ["ai", "wiki", "google"]
+            and failed_ai_mock.call_count == 1
+            and "ยังไม่มีโมเดลที่พร้อม" in failed_answer
+            and "Google Programmable Search" in failed_answer,
+        )
+
+        open_all_app = main_module.App(
+            storage.load_all(),
+            osiris_context=None,
+            online_research=True,
+            online_google_search=True,
+            online_public_ai=True,
+        )
+        with mock.patch.object(public_ai, "ask") as open_all_ai:
+            with mock.patch.object(google_search, "search") as open_all_google:
+                with mock.patch.object(wikipedia_research, "research") as open_all_wiki:
+                    open_all_reply = open_all_app.brain.think("เปิดหมด")["reply"]
+        report.check(
+            "Intent: 'เปิดหมด' แนะนำเลือกทีละแหล่งและไม่ส่งข้อความไป AI/Google/Wikipedia",
+            "ไม่มีคำสั่งเปิดหมด" in open_all_reply
+            and "/ตั้งค่า เปิด google" in open_all_reply
+            and open_all_ai.call_count == 0
+            and open_all_google.call_count == 0
+            and open_all_wiki.call_count == 0,
         )
 
         manual_query = "How do I configure the imaginary Zorblax clock?"
@@ -2758,6 +2921,24 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
         report.check("Command: /settings เป็น alias และ Motozmo ปิดเป็นค่าเริ่มต้น",
                      "Motozmo motorcycle repair (opt-in): ปิด" in alias_menu
                      and not app.online_motozmo)
+        report.check("Google setup menu: อธิบายว่าต้องมี API key + CSE ID และไม่ใช้ Gemini key",
+                     "Google API key" in menu
+                     and "Google CSE ID" in menu
+                     and "Gemini API key ใช้แทนไม่ได้" in menu)
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_GOOGLE_SEARCH": "1",
+            "GOOGLE_CSE_ID": "fixture-engine-only",
+            "AI_AGAIN_PUBLIC_AI": "1",
+        }, clear=True):
+            channels_reply, _ = app.cmd_channels()
+        report.check(
+            "Channels: ระบุ credential ที่ขาด และแยก AI Horde public-ai จาก Google Search",
+            "ขาด Google API key" in channels_reply
+            and "/ตั้งค่า ตั้ง google-key" in channels_reply
+            and "Gemini API key ใช้แทนไม่ได้" in channels_reply
+            and "AI Horde วิเคราะห์ก่อน" in channels_reply
+            and "public-ai คือ AI Horde ซึ่งแยกจาก Google Search" in channels_reply,
+        )
         cloud_token = "Qx9vT8Lm-secret-token-8391"
         with mock.patch.dict(os.environ, {
             "AI_AGAIN_SUPABASE_URL": "https://example.supabase.co",
@@ -2785,13 +2966,32 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
         app.handle("/settings motozmo off")
         ai_reply, _ = app.handle("/ตั้งค่า เปิด public-ai")
         report.check(
-            "Toggle: reverse syntax ใช้ได้; public AI แสดง privacy warning เมื่อ opt-in",
+            "Toggle: public-ai เปิด AI Horde แยกจาก Google Search และแสดง privacy warning",
             not app.online_motozmo
             and app.online_public_ai
             and app.brain.online_public_ai
-            and "บริการและ worker ภายนอก" in ai_reply,
+            and "บริการและ worker ภายนอก" in ai_reply
+            and "AI Horde เป็นสวิตช์แยกจาก Google Search" in ai_reply
+            and "AI วิเคราะห์ก่อน" in ai_reply,
         )
         app.handle("/settings disable ai")
+        invalid_toggle_reply, _ = app.handle(
+            "/ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image>"
+        )
+        report.check(
+            "Toggle help: placeholder literal บอกให้เลือกชื่อเดียวและไม่ค้นเว็บ",
+            "เลือกชื่อแหล่งเดียว" in invalid_toggle_reply
+            and "ไม่ต้องพิมพ์ < > หรือ |" in invalid_toggle_reply,
+        )
+        google_toggle_reply, _ = app.handle("/ตั้งค่า เปิด google")
+        report.check(
+            "Toggle: เปิด Google Search ไม่พอหาก API key และ CSE ID ยังไม่ครบ",
+            app.online_google_search
+            and "ขาด Google API key, Google CSE ID" in google_toggle_reply
+            and "/ตั้งค่า ตั้ง google-key" in google_toggle_reply
+            and "/ตั้งค่า ตั้ง google-cse-id" in google_toggle_reply
+            and "Gemini API key ใช้แทนไม่ได้" in google_toggle_reply,
+        )
         with mock.patch.dict(os.environ, {
             "AI_AGAIN_WIKIPEDIA": "",
             "AI_AGAIN_PUBLIC_AI": "enabled-ish",
@@ -2850,11 +3050,26 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
             prompt_mock.call_count == 1
             and "ซ่อน" in prompt_mock.call_args.args[0]
             and "บันทึก Google API key" in secret_reply
+            and "ยังตั้งค่าไม่ครบ — ขาด Google CSE ID" in secret_reply
             and secret not in secret_reply
             and secret not in app.handle("/ตั้งค่า")[0]
             and os.environ.get("GOOGLE_API_KEY") == secret
             and saved_values.get("GOOGLE_API_KEY") == secret
             and permissions_ok,
+        )
+        fixture_engine = "fixture-engine-id-not-for-display"
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value=fixture_engine):
+                cse_reply, _ = app.handle("/ตั้งค่า ตั้ง google-cse-id")
+        channels_ready_reply, _ = app.cmd_channels()
+        report.check(
+            "Google setup: หลังบันทึก CSE ID เพิ่ม แสดงว่าครบโดยไม่ echo ค่า",
+            "Google Search มี API key และ CSE ID ตั้งค่าแล้ว" in cse_reply
+            and "ยังไม่ได้ยืนยันว่า API ใช้งานได้" in cse_reply
+            and fixture_engine not in cse_reply
+            and secret not in cse_reply
+            and "✅ ตั้งค่าแล้ว — Google Search" in channels_ready_reply
+            and "ยังไม่ได้ทดสอบการเชื่อมต่อ API" in channels_ready_reply,
         )
         with mock.patch.object(main_module, "sys", fake_terminal):
             with mock.patch.object(main_module.getpass, "getpass", return_value="inline-secret"):
@@ -2931,13 +3146,17 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
                      unsafe_key_rejected)
 
         cleared_reply, _ = app.handle("/settings clear google-key")
+        cleared_cse_reply, _ = app.handle("/settings clear google-cse-id")
         with open(settings_path, "r", encoding="utf-8") as handle:
             values_after_clear = json.load(handle)
-        report.check("Clear: ลบค่า local และคืนค่า environment ก่อนหน้าโดยไม่แสดง secret",
+        report.check("Clear: ลบ Google credentials จาก local/environment โดยไม่แสดง secret",
                      "ลบค่า local" in cleared_reply
+                     and "ลบค่า local" in cleared_cse_reply
                      and secret not in cleared_reply
                      and "GOOGLE_API_KEY" not in values_after_clear
-                     and "GOOGLE_API_KEY" not in os.environ)
+                     and "GOOGLE_CSE_ID" not in values_after_clear
+                     and "GOOGLE_API_KEY" not in os.environ
+                     and "GOOGLE_CSE_ID" not in os.environ)
 
         reloaded_app = main_module.App(db, osiris_context=None)
         report.check("Startup wiring: App โหลด toggle จาก memory/settings.local และคง Motozmo opt-in",
@@ -2981,6 +3200,200 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
                 os.environ.pop(key, None)
             else:
                 os.environ[key] = value
+
+
+def _run_ai_tools_cli_suite(db: dict, report: Report) -> None:
+    """Test the PublicAI catalog-only CLI with mocked networking; never call PublicAI."""
+    import ai_tools_cli
+    import main as main_module
+    from urllib.error import HTTPError
+
+    print("\n[22] AI Tools CLI: PublicAI model catalog only; no prompt/memory or live network")
+    payload = {
+        "data": [
+            {"id": "Qwen/Qwen3-32B"},
+            {"name": "public-model-2"},
+            {"id": "<script>alert(1)</script>"},
+            {"id": "bad\x1b[31m"},
+            {"id": "public-model-2"},
+        ]
+    }
+
+    class FakeResponse:
+        def __init__(self, body: bytes, final_url: str = ai_tools_cli.API_URL, status: int | None = None):
+            self.body = body
+            self.final_url = final_url
+            self.status = status
+            self.read_limit = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+        def geturl(self):
+            return self.final_url
+
+        def read(self, limit: int):
+            self.read_limit = limit
+            return self.body[:limit]
+
+    class FakeOpener:
+        def __init__(self, response=None, error=None):
+            self.response = response
+            self.error = error
+            self.request = None
+            self.timeout = None
+
+        def open(self, request, timeout):
+            self.request = request
+            self.timeout = timeout
+            if self.error is not None:
+                raise self.error
+            return self.response
+
+    response = FakeResponse(json.dumps(payload).encode("utf-8"))
+    opener = FakeOpener(response=response)
+    with mock.patch.object(ai_tools_cli, "build_opener", return_value=opener) as build_opener:
+        result = ai_tools_cli.list_models()
+    request = opener.request
+    request_headers = {name.casefold(): value for name, value in request.header_items()}
+    report.check(
+        "Transport: GET เฉพาะ HTTPS endpoint คงที่ พร้อม User-Agent/timeout/ขนาดอ่านที่กำหนด; ไม่มี body หรือ Authorization",
+        result == {"status": "ok", "models": ["Qwen/Qwen3-32B", "public-model-2"]}
+        and request.full_url == ai_tools_cli.API_URL
+        and request.get_method() == "GET"
+        and request.data is None
+        and request_headers.get("accept") == "application/json"
+        and request_headers.get("user-agent") == ai_tools_cli.USER_AGENT
+        and request.get_header("Authorization") is None
+        and opener.timeout == ai_tools_cli.REQUEST_TIMEOUT_SECONDS
+        and response.read_limit == ai_tools_cli.MAX_RESPONSE_BYTES + 1
+        and any(isinstance(handler, ai_tools_cli._NoRedirectHandler)
+                for handler in build_opener.call_args.args),
+    )
+    formatted = ai_tools_cli.format_result(result)
+    report.check(
+        "Parsing: รองรับ data[].id/name, ตัด ID ผิดรูปแบบ/ซ้ำ และไม่ echo ข้อความควบคุมจาก provider",
+        "Qwen/Qwen3-32B" in formatted
+        and "public-model-2" in formatted
+        and "<script>" not in formatted
+        and "\x1b" not in formatted
+        and "\x1b" not in ai_tools_cli.format_result({"status": "ok", "models": ["clean", "bad\x1b[31m"]}),
+    )
+
+    report.check(
+        "URL guard: อนุญาตเฉพาะ HTTPS api.publicai.co/v1/models ที่ไม่มี query/fragment/userinfo",
+        ai_tools_cli._allowed_catalog_url(ai_tools_cli.API_URL)
+        and not ai_tools_cli._allowed_catalog_url("http://api.publicai.co/v1/models")
+        and not ai_tools_cli._allowed_catalog_url("https://api.publicai.co.evil.test/v1/models")
+        and not ai_tools_cli._allowed_catalog_url("https://api.publicai.co/v1/other")
+        and not ai_tools_cli._allowed_catalog_url("https://api.publicai.co/v1/models?next=https://evil.test")
+        and not ai_tools_cli._allowed_catalog_url("https://user@api.publicai.co/v1/models"),
+    )
+
+    redirect_opener = FakeOpener(response=FakeResponse(
+        json.dumps(payload).encode("utf-8"), "https://attacker.invalid/v1/models",
+    ))
+    with mock.patch.object(ai_tools_cli, "build_opener", return_value=redirect_opener):
+        redirect_result = ai_tools_cli.list_models()
+    report.check(
+        "Redirect: ปฏิเสธ URL ปลายทางอื่นและไม่อ่าน body หลัง redirect",
+        redirect_result.get("status") == "redirect_rejected"
+        and redirect_opener.response.read_limit is None,
+    )
+    status_redirect_response = FakeResponse(
+        json.dumps(payload).encode("utf-8"), status=302,
+    )
+    with mock.patch.object(
+        ai_tools_cli,
+        "build_opener",
+        return_value=FakeOpener(response=status_redirect_response),
+    ):
+        status_redirect_result = ai_tools_cli.list_models()
+    report.check(
+        "Redirect: ปฏิเสธ HTTP 3xx แม้ URL ปลายทางยังเป็น endpoint เดิม",
+        status_redirect_result.get("status") == "redirect_rejected"
+        and status_redirect_response.read_limit is None,
+    )
+
+    oversized = FakeResponse(b"x" * (ai_tools_cli.MAX_RESPONSE_BYTES + 1))
+    with mock.patch.object(ai_tools_cli, "build_opener", return_value=FakeOpener(response=oversized)):
+        oversized_result = ai_tools_cli.list_models()
+    with mock.patch.object(ai_tools_cli, "build_opener", return_value=FakeOpener(response=FakeResponse(b"not-json"))):
+        invalid_result = ai_tools_cli.list_models()
+    report.check(
+        "Response guard: จำกัดขนาดและปฏิเสธ JSON เสียโดยไม่แสดง raw body",
+        oversized_result.get("status") == "response_too_large"
+        and invalid_result.get("status") == "invalid_response"
+        and "not-json" not in ai_tools_cli.format_result(invalid_result),
+    )
+
+    denied_body = b"provider-private-error-body"
+    denied_error = HTTPError(ai_tools_cli.API_URL, 401, "Unauthorized", {}, io.BytesIO(denied_body))
+    with mock.patch.object(ai_tools_cli, "build_opener", return_value=FakeOpener(error=denied_error)):
+        denied_result = ai_tools_cli.list_models()
+    report.check(
+        "Error mapping: HTTP 401 แสดงข้อความทั่วไป ไม่เปิดเผย response body จาก provider",
+        denied_result.get("status") == "access_denied"
+        and denied_body.decode("ascii") not in ai_tools_cli.format_result(denied_result),
+    )
+
+    with mock.patch.object(ai_tools_cli, "build_opener") as no_network_opener:
+        disabled_result = ai_tools_cli.list_models(allow_network=False)
+    report.check(
+        "Opt-in: เมื่อ allow_network=False ไม่สร้าง opener และไม่ออกเครือข่าย",
+        disabled_result.get("status") == "disabled" and not no_network_opener.called,
+    )
+
+    app = main_module.App(copy.deepcopy(db), osiris_context=None)
+    app_snapshot = copy.deepcopy(app.db)
+    with mock.patch.object(ai_tools_cli, "list_models", return_value=result) as catalog_call, \
+            mock.patch.object(app, "save_all", wraps=app.save_all) as save_call:
+        app_reply, should_exit = app.handle("/ai-tools models")
+    report.check(
+        "Interactive command: /ai-tools models เรียก catalog โดยไม่มี argument และไม่เขียน memory",
+        catalog_call.call_args == mock.call()
+        and not should_exit
+        and "Qwen/Qwen3-32B" in app_reply
+        and app.db == app_snapshot
+        and not save_call.called,
+    )
+    with mock.patch.object(ai_tools_cli, "list_models") as forbidden_catalog_call:
+        invalid_reply, _ = app.handle("/ai-tools chat do not send this")
+    report.check(
+        "Interactive command: ปฏิเสธ operation ที่ยังไม่รองรับก่อนเรียก network",
+        "รูปแบบ" in invalid_reply and not forbidden_catalog_call.called,
+    )
+
+    stdout = io.StringIO()
+    with mock.patch.object(ai_tools_cli, "list_models", return_value=result), \
+            mock.patch.object(main_module.storage, "acquire_lock", return_value=False) as acquire_lock, \
+            mock.patch.object(main_module.storage, "load_all") as load_all, \
+            mock.patch("sys.stdout", stdout):
+        exit_code = main_module.main(["--ai-tools", "models"])
+    report.check(
+        "CLI mode: --ai-tools models พิมพ์รายการและจบก่อนอ่าน memory/lock ของ RCMB",
+        exit_code == 0
+        and "Qwen/Qwen3-32B" in stdout.getvalue()
+        and not acquire_lock.called
+        and not load_all.called,
+    )
+
+    stdout = io.StringIO()
+    with mock.patch.object(ai_tools_cli, "list_models", return_value={"status": "unavailable", "models": []}), \
+            mock.patch.object(main_module.storage, "acquire_lock", return_value=False) as acquire_lock, \
+            mock.patch.object(main_module.storage, "load_all") as load_all, \
+            mock.patch("sys.stdout", stdout):
+        error_exit_code = main_module.main(["--ai-tools"])
+    report.check(
+        "CLI mode: --ai-tools ใช้ models เป็นค่าเริ่มต้นและคืน exit code ไม่เป็นศูนย์เมื่อ API ใช้ไม่ได้",
+        error_exit_code == 1
+        and "ติดต่อ api.publicai.co ไม่ได้" in stdout.getvalue()
+        and not acquire_lock.called
+        and not load_all.called,
+    )
 
 
 def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
@@ -4923,6 +5336,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     _run_future_media_suite(temp_dir, report)
     _run_motozmo_suite(temp_dir, report)
     _run_user_settings_suite(temp_dir, report)
+    _run_ai_tools_cli_suite(db, report)
 
 
 def run() -> int:

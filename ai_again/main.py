@@ -11,6 +11,7 @@ main.py — จุดเริ่มต้นของ RCMB v2.0.0 (Entry + CLI 
     python main.py --once "วิธีเปลี่ยนน้ำมันเครื่อง"      ถามครั้งเดียวแล้วจบ
     python main.py --teach "หัวข้อ=คำตอบ"                สอนแล้วจบ
     python main.py --status                              ดูสถิติแล้วจบ
+    python main.py --ai-tools models                    ดูรายชื่อ model จาก PublicAI
     python main.py --selftest                            ทดสอบตัวเองทั้งระบบ
     python main.py --memory ~/ai_data                    ใช้โฟลเดอร์ข้อมูลอื่น
 
@@ -32,6 +33,7 @@ import warnings
 # ให้ import ได้ทั้งรันตรง ๆ (python main.py) และ import เป็นโมดูล
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
+import ai_tools_cli
 import brain as brain_mod
 import commands
 import config as C
@@ -180,6 +182,33 @@ _SETTINGS_LABELS = {
 def _settings_token(value: str) -> str:
     """Normalize menu names without interpreting any supplied setting value."""
     return "-".join(str(value or "").strip().casefold().replace("_", "-").split())
+
+
+def _google_setup_feedback(status: dict | None = None) -> str:
+    """Explain Google Search readiness using presence flags only; never expose credentials."""
+    status = status or google_search.config_status()
+    commands = {
+        google_search.API_KEY_ENV: "/ตั้งค่า ตั้ง google-key",
+        google_search.ENGINE_ID_ENV: "/ตั้งค่า ตั้ง google-cse-id",
+    }
+    labels = {
+        google_search.API_KEY_ENV: "Google API key",
+        google_search.ENGINE_ID_ENV: "Google CSE ID",
+    }
+    missing = status.get("missing_credentials", [])
+    if missing:
+        missing_labels = [labels[key] for key in missing if key in labels]
+        setup_commands = [commands[key] for key in missing if key in commands]
+        details = f"Google Search ยังตั้งค่าไม่ครบ — ขาด {', '.join(missing_labels)}"
+        if setup_commands:
+            details += f"; ตั้งด้วย {' และ '.join(setup_commands)}"
+        details += "\nGoogle API key ต้องเป็น key จาก Google Cloud ที่เปิด Custom Search JSON API; Gemini API key ใช้แทนไม่ได้ครับ"
+        return details
+
+    details = "Google Search มี API key และ CSE ID ตั้งค่าแล้ว (ตรวจเฉพาะว่ามีค่า; ยังไม่ได้ยืนยันว่า API ใช้งานได้)"
+    if not status.get("enabled", True):
+        details += "; ยังปิดอยู่ — เปิดด้วย /ตั้งค่า เปิด google"
+    return details
 
 
 class App:
@@ -386,6 +415,7 @@ class App:
                 ("/shell metrics", "ดูอัตราสำเร็จ เวลา CPU/RAM ของงานอัตโนมัติย้อนหลัง"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
+                ("/ai-tools models", "ดึงเฉพาะรายชื่อ model จาก PublicAI เมื่อเรียกคำสั่ง; ไม่ส่ง prompt/ความจำ"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
                 ("/วาดรูป [คำอธิบาย]", "สร้างภาพ SFW จริงผ่าน AI Horde เมื่อ opt-in; ค่าเริ่มต้นปิด"),
                 ("/แต่งเพลง [เรื่อง]", "สร้างเนื้อเพลงเต็มแบบ offline; ใช้ AI Horde เพิ่มได้เมื่อ opt-in (ไม่สร้างเสียงร้อง)"),
@@ -2340,7 +2370,7 @@ class App:
             if key == "AI_AGAIN_MOTOZMO":
                 detail = " — ต้องเปิดเอง; ใช้ local MCP เฉพาะงานซ่อม/บำรุง"
             elif key == "AI_AGAIN_PUBLIC_AI":
-                detail = " — ส่งคำถามปัจจุบันไปบริการ/worker ภายนอก"
+                detail = " — ส่งคำถามปัจจุบันไปบริการ/worker ภายนอก; ถ้าเปิดจะให้ AI ตอบก่อน Google"
             elif key == "AI_AGAIN_PUBLIC_IMAGE":
                 detail = " — prompt ภาพส่งไปบริการภายนอก"
             elif key == "AI_AGAIN_GOOGLE_DEEP_SEARCH":
@@ -2365,12 +2395,16 @@ class App:
             else:
                 state = "ตั้งแล้ว" if configured else "ยังไม่ตั้ง"
             lines.append(f"   • {_SETTINGS_LABELS[key]}: {state}")
+        google_feedback = _google_setup_feedback().replace("\n", "\n      ")
+        lines.append(f"   • Google Search: {google_feedback}")
 
         lines.extend([
             "",
-            "คำสั่ง:",
+            "คำสั่ง (เลือกชื่อเดียว; ไม่ต้องพิมพ์เครื่องหมาย < > หรือ |):",
             "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image>",
             "   /ตั้งค่า ปิด <ชื่อแหล่ง>",
+            "   ตัวอย่าง: /ตั้งค่า เปิด google  หรือ  /ตั้งค่า เปิด public-ai",
+            "   เปิดทีละแหล่ง; ไม่มีคำสั่งเปิดหมด เพื่อไม่เปิดบริการภายนอกโดยไม่ตั้งใจ",
             "   /ตั้งค่า ตั้ง <google-key|google-cse-id|supabase-url|supabase-key|device-id|device-token|whisper-bin|whisper-model|motozmo-server|motozmo-node|osiris-url>",
             "   /ตั้งค่า ล้าง <ชื่อค่า>  — ลบเฉพาะค่าที่บันทึกในเครื่อง",
             "การตั้ง key ใช้ prompt ที่ซ่อนการพิมพ์; ห้ามใส่ค่าต่อท้ายคำสั่งหรือส่ง key ในแชต",
@@ -2408,6 +2442,10 @@ class App:
         message = f"บันทึกแล้ว: {_SETTINGS_TOGGLE_LABELS[key]} {state} ครับ"
         if enabled and key == "AI_AGAIN_PUBLIC_AI":
             message += "\n⚠️ คำถามปัจจุบันจะถูกส่งไปบริการและ worker ภายนอก; อย่าส่งข้อมูลลับ"
+            message += "\nAI Horde เป็นสวิตช์แยกจาก Google Search; คำสั่งนี้ไม่ได้เปิดหรือตั้งค่า Google ครับ"
+            message += "\nถ้าเปิดทั้งคู่ RCMB จะให้ AI วิเคราะห์ก่อน แล้วค้น Google มาแสดงเป็นหลักฐานแยก (ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน)"
+        elif enabled and key == "AI_AGAIN_GOOGLE_SEARCH":
+            message += "\n" + _google_setup_feedback()
         elif enabled and key == "AI_AGAIN_PUBLIC_IMAGE":
             message += "\n⚠️ prompt ภาพถูกส่งไปบริการภาพภายนอก; อย่าใช้ prompt ที่มีข้อมูลลับ"
         elif enabled and key == "AI_AGAIN_MOTOZMO":
@@ -2443,6 +2481,8 @@ class App:
         if key in {"AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE"}:
             motozmo.close()
         message = f"บันทึก {_SETTINGS_LABELS[key]} แล้วครับ (จะไม่แสดงค่าจริง)"
+        if key in {google_search.API_KEY_ENV, google_search.ENGINE_ID_ENV}:
+            message += "\n" + _google_setup_feedback()
         if key == "AI_AGAIN_OSIRIS_URL":
             message += "\nค่า URL จะมีผลกับ OSIRIS snapshot เมื่อเริ่ม session ใหม่ครับ"
         return message, False
@@ -2477,12 +2517,12 @@ class App:
         if action_key in {"เปิด", "enable", "on", "เปิดใช้"}:
             key = self._settings_toggle_key(rest)
             if not key:
-                return "ระบุแหล่งที่ต้องการเปิด: /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image> ครับ", False
+                return "เลือกชื่อแหล่งเดียว เช่น /ตั้งค่า เปิด google หรือ /ตั้งค่า เปิด public-ai ครับ (ไม่ต้องพิมพ์ < > หรือ | และไม่มีคำสั่งเปิดหมด)", False
             return self._set_settings_toggle(key, True)
         if action_key in {"ปิด", "disable", "off", "ปิดใช้"}:
             key = self._settings_toggle_key(rest)
             if not key:
-                return "ระบุแหล่งที่ต้องการปิด: /ตั้งค่า ปิด <wiki|google|deep-search|motozmo|public-ai|image> ครับ", False
+                return "เลือกชื่อแหล่งเดียวที่จะปิด เช่น /ตั้งค่า ปิด google ครับ (ไม่ต้องพิมพ์ < > หรือ |)", False
             return self._set_settings_toggle(key, False)
         if action_key in {"ตั้ง", "set", "configure", "config"}:
             key = self._settings_value_key(rest)
@@ -2502,6 +2542,14 @@ class App:
             return self._set_settings_toggle(key, state in {"เปิด", "on", "enable", "เปิดใช้"})
         return "พิมพ์ /ตั้งค่า เพื่อดูเมนู หรือใช้ เปิด/ปิด/ตั้ง/ล้าง ตามตัวอย่างครับ", False
 
+    def cmd_ai_tools(self, arg: str = "") -> tuple[str, bool]:
+        """Explicitly list PublicAI model IDs; sends no user prompt or RCMB memory."""
+        action = str(arg or "models").strip().casefold()
+        if action not in {"", "models", "model", "list", "รายการ", "โมเดล"}:
+            return "รูปแบบ: /ai-tools models — ดึงรายชื่อ model จาก PublicAI เท่านั้นครับ", False
+        result = ai_tools_cli.list_models()
+        return ai_tools_cli.format_result(result), False
+
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
 
@@ -2520,18 +2568,20 @@ class App:
             lines.append(f"   {label.get(row['status'], row['status'])}  —  {row['channel']}{detail}")
         google_status = google_search.config_status()
         if not google_status["enabled"]:
-            lines.append("   ⏸️ ปิดอยู่ — Google Search (AI_AGAIN_GOOGLE_SEARCH=0)")
+            lines.append("   ⏸️ ปิดอยู่ — Google Search (เปิดด้วย /ตั้งค่า เปิด google)")
         elif google_status["configured"] and google_status.get("deep_search_enabled", True):
-            lines.append("   ✅ พร้อม — Google Search + อ่านข้อความหน้าเว็บผลค้นไม่เกิน 2 หน้า")
+            lines.append("   ✅ ตั้งค่าแล้ว — Google Search + อ่านข้อความหน้าเว็บผลค้นไม่เกิน 2 หน้า (ยังไม่ได้ทดสอบการเชื่อมต่อ API)")
         elif google_status["configured"]:
-            lines.append("   ✅ พร้อม — Google Search snippets (ปิดการอ่านหน้าเว็บผลค้น)")
-        else:
-            lines.append("   ⏳ ยังไม่ตั้ง GOOGLE_API_KEY / GOOGLE_CSE_ID — Google Search")
+            lines.append("   ✅ ตั้งค่าแล้ว — Google Search snippets (ยังไม่ได้ทดสอบการเชื่อมต่อ API)")
+        if not google_status["configured"]:
+            feedback = _google_setup_feedback(google_status).replace("\n", "\n      ")
+            lines.append(f"   ⏳ {feedback}")
         public_status = public_ai.config_status()
         if public_status["enabled"]:
-            lines.append("   🟡 opt-in แล้ว — AI Horde สาธารณะ (ตรวจโมเดล/คิวเมื่อใช้; fallback สุดท้าย)")
+            lines.append("   🟡 opt-in แล้ว — AI Horde วิเคราะห์ก่อน; ค้น Google แยกประกอบเมื่อเปิดทั้งคู่")
         else:
             lines.append("   ⏸️ ปิดอยู่ — AI สาธารณะ (ค่าเริ่มต้น; ตั้ง AI_AGAIN_PUBLIC_AI=1 เพื่อ opt-in)")
+        lines.append("   หมายเหตุ: public-ai คือ AI Horde ซึ่งแยกจาก Google Search และไม่ตั้ง Google API key/CSE ID")
         moto_status = motozmo.config_status()
         if moto_status["status"] == "ready":
             lines.append("   ✅ พร้อม — Motozmo motorcycle repair (local MCP; ใช้เฉพาะคำถามซ่อม/บำรุง)")
@@ -2793,6 +2843,8 @@ COMMANDS = {
     "music": App.cmd_music,
     "เสียง": App.cmd_voice,
     "voice": App.cmd_voice,
+    "ai-tools": App.cmd_ai_tools,
+    "aitools": App.cmd_ai_tools,
     "ช่องทาง": App.cmd_channels,
     "channels": App.cmd_channels,
     # คลาวด์
@@ -2936,15 +2988,27 @@ def main(argv: list[str] | None = None) -> int:
         description="RCMB v2.0.0 — Self-Learning AI สำหรับ Motorboy Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
-               "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"",
+               "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"\n"
+               "  python main.py --ai-tools models",
     )
     parser.add_argument("--once", metavar="คำถาม", help="ถามครั้งเดียวแล้วจบ")
     parser.add_argument("--teach", metavar="หัวข้อ=คำตอบ", help="สอนความรู้แล้วจบ")
     parser.add_argument("--status", action="store_true", help="แสดงสถิติแล้วจบ")
+    parser.add_argument(
+        "--ai-tools", nargs="?", const="models", choices=("models",),
+        help="เรียก PublicAI เพื่อดูรายชื่อ models (ส่งเฉพาะ GET; ไม่ส่ง prompt/ความจำ)",
+    )
     parser.add_argument("--export", action="store_true", help="สำรองข้อมูลแล้วจบ")
     parser.add_argument("--selftest", action="store_true", help="ทดสอบตัวเองทั้งระบบ")
     parser.add_argument("--memory", metavar="โฟลเดอร์", help="ใช้โฟลเดอร์ข้อมูลอื่น")
     args = parser.parse_args(argv)
+
+    # AI Tools is a separate, explicit catalog-only request. Keep it outside the
+    # normal RCMB startup path so it neither reads nor writes local memory/state.
+    if args.ai_tools is not None:
+        result = ai_tools_cli.list_models()
+        print(ai_tools_cli.format_result(result))
+        return 0 if result.get("status") == "ok" else 1
 
     # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
     if args.memory:
