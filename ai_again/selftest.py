@@ -23,6 +23,9 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  16. Google JSON API: official endpoint, page-reading safety/limits, citations, persistence/manual precedence และ App wiring (mock, ไม่ออกเน็ต)
  17. Public AI Horde chat: no-key endpoint, model selection, privacy guards, no persistence และ fallback precedence (mock)
  18. สื่อ: AI Horde image (opt-in/queue/inline response), lyric draft, local whisper.cpp, command/status/privacy wiring (mock)
+ 19. Motozmo MCP: local stdio, opt-in, source URL/citation, privacy, owner precedence และ no auto-learn (mock; ไม่ใช้ Node/เครือข่าย)
+ 20. /ตั้งค่า: allowlist/local file, hidden API-key prompt, validation, toggles, shell precedence, secret-free status และ startup wiring
+ 21. Offline system/code review: local checks, manuals, syntax/security heuristics, suggested fixes/roadmap and no-execution wiring
 """
 
 from __future__ import annotations
@@ -33,6 +36,7 @@ import datetime as dt
 import io
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import time
@@ -51,6 +55,7 @@ import osiris
 import public_ai
 import public_image
 import storage
+import user_settings
 import wikipedia_research
 
 
@@ -2158,7 +2163,7 @@ def _run_future_media_suite(temp_dir: str, report: Report) -> None:
             lyric_requests.append(request)
             return {
                 "status": "found",
-                "answer": "[Verse 1]\\nช่างฝันถึงทางไกล\\n[Chorus]\\nเดินไปด้วยหัวใจ",
+                "answer": "[Verse 1]\nช่างฝันถึงทางไกล\n[Chorus]\nเดินไปด้วยหัวใจ",
                 "model": "fixture-lyric-model",
             }
 
@@ -2352,6 +2357,630 @@ def _run_future_media_suite(temp_dir: str, report: Report) -> None:
         and learned[0].get("answer") == "โน้ตประชุมเรื่องตั้งโซ่"
         and learned[0].get("confidence") == C.CONFIDENCE_BY_SOURCE["voice_note"],
     )
+
+
+def _run_motozmo_suite(temp_dir: str, report: Report) -> None:
+    """Exercise local Motozmo MCP calls and Brain wiring with fixtures only."""
+    import queue
+    import subprocess
+    import main as main_module
+    import motozmo
+
+    print("\n[19] Motozmo motorcycle repair: opt-in local MCP, citations, privacy and owner precedence")
+    thai_query = "วิธีเปลี่ยนน้ำมันเครื่องมอเตอร์ไซค์"
+    english_query = "How do I adjust a motorcycle chain?"
+    report.check(
+        "Routing: จับเฉพาะคำถามซ่อม/บำรุงมอเตอร์ไซค์ ไม่จับราคา/รีวิวอุปกรณ์/คุยมอเตอร์ไซค์ทั่วไป",
+        motozmo.is_motorcycle_repair_query(thai_query)
+        and motozmo.is_motorcycle_repair_query(english_query)
+        and not motozmo.is_motorcycle_repair_query("What is the motorcycle price today?")
+        and not motozmo.is_motorcycle_repair_query("motorcycle oil change cost")
+        and not motozmo.is_motorcycle_repair_query("Review motorcycle gloves")
+        and not motozmo.is_motorcycle_repair_query("Tell me about motorcycles"),
+    )
+    private_query = "วิธีเปลี่ยนน้ำมันเครื่องมอเตอร์ไซค์ของ Somchai somchai@example.com"
+    search_query = motozmo.build_search_query(private_query)
+    report.check(
+        "Search query: แปลงคำซ่อมไทยเป็น keyword อังกฤษสั้น ๆ โดยไม่ส่งประโยค/ชื่อ/email เต็ม",
+        "motorcycle" in search_query
+        and "oil" in search_query
+        and "somchai" not in search_query.casefold()
+        and "example" not in search_query.casefold()
+        and len(search_query) <= motozmo.MAX_SEARCH_QUERY_CHARS,
+    )
+    report.check(
+        "Source URL: รับเฉพาะ HTTPS permalink ของโดเมน Motozmo และปฏิเสธ URL ปลอม",
+        motozmo._safe_article_url("https://www.motozmo.com/guides/test/")
+        and motozmo._safe_article_url("https://motozmo.com/guides/test/")
+        and not motozmo._safe_article_url("http://www.motozmo.com/guides/test/")
+        and not motozmo._safe_article_url("https://motozmo.com.attacker.invalid/guide")
+        and not motozmo._safe_article_url("https://user@motozmo.com/guide")
+        and not motozmo._safe_article_url("https://motozmo.com/guide?next=https://attacker.invalid"),
+    )
+
+    package_dir = os.path.join(temp_dir, "motozmo_fixture", "node_modules", motozmo.PACKAGE_NAME)
+    os.makedirs(package_dir, exist_ok=True)
+    server_path = os.path.join(package_dir, "server.js")
+    manifest_path = os.path.join(package_dir, "package.json")
+    with open(server_path, "w", encoding="utf-8") as handle:
+        handle.write("// mocked MCP package fixture; never executed\n")
+    with open(manifest_path, "w", encoding="utf-8") as handle:
+        json.dump({"name": motozmo.PACKAGE_NAME, "version": motozmo.PACKAGE_VERSION}, handle)
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_MOTOZMO": "1",
+        "AI_AGAIN_MOTOZMO_SERVER": server_path,
+    }, clear=True):
+        with mock.patch.object(motozmo, "_configured_node_path", return_value="/fixture/node"):
+            ready_status = motozmo.config_status()
+    report.check(
+        "Setup: ready เฉพาะเมื่อตั้ง opt-in และ package manifest เป็น motozmo-mcp@1.0.5",
+        ready_status.get("ready") is True
+        and ready_status.get("installed") is True
+        and ready_status.get("node_available") is True,
+    )
+
+    article_url = "https://www.motozmo.com/how-to-change-motorcycle-oil/"
+    spawned: list[dict] = []
+
+    class FakeStdout:
+        def __init__(self):
+            self.lines: queue.Queue = queue.Queue()
+
+        def readline(self, _limit: int = -1) -> bytes:
+            line = self.lines.get(timeout=3)
+            return b"" if line is None else line
+
+        def close(self) -> None:
+            self.lines.put(None)
+
+    class FakeProcess:
+        def __init__(self):
+            self.stdout = FakeStdout()
+            self.stderr = None
+            self.returncode = None
+            self.requests: list[dict] = []
+            self.stdin = FakeStdin(self)
+
+        def poll(self):
+            return self.returncode
+
+        def wait(self, timeout=None):
+            if self.returncode is None:
+                raise subprocess.TimeoutExpired("fixture-node", timeout)
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = -15
+            self.stdout.lines.put(None)
+
+        def kill(self):
+            self.terminate()
+
+        def respond(self, request: dict) -> None:
+            self.requests.append(request)
+            method = request.get("method")
+            request_id = request.get("id")
+            if method == "initialize":
+                response = {
+                    "jsonrpc": "2.0", "id": request_id,
+                    "result": {
+                        "protocolVersion": motozmo.MCP_PROTOCOL_VERSION,
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "motozmo", "version": "1.0.1"},
+                    },
+                }
+            elif method == "notifications/initialized":
+                return
+            elif method == "tools/call":
+                tool_name = request.get("params", {}).get("name")
+                if tool_name == "search_guides":
+                    payload = [{
+                        "title": "How to change motorcycle engine oil",
+                        "url": article_url,
+                        "date": "2026-12-10",
+                        "excerpt": "Use the correct oil grade for the motorcycle.",
+                    }]
+                elif tool_name == "get_guide":
+                    payload = (
+                        "# How to change motorcycle engine oil\n"
+                        + article_url + " (2026-12-10)\n\n"
+                        + "Let the engine cool before checking the oil.\n"
+                        + "\x1b[31munsafe terminal color\x1b[0m "
+                        + "hidden\u202e direction "
+                        + "<script>not executable</script>"
+                    )
+                else:
+                    payload = "unexpected tool"
+                text = json.dumps(payload, ensure_ascii=False) if tool_name == "search_guides" else payload
+                response = {
+                    "jsonrpc": "2.0", "id": request_id,
+                    "result": {"content": [{"type": "text", "text": text}]},
+                }
+            else:
+                return
+            self.stdout.lines.put((json.dumps(response, ensure_ascii=False) + "\n").encode("utf-8"))
+
+    class FakeStdin:
+        def __init__(self, process: FakeProcess):
+            self.process = process
+            self.buffer = bytearray()
+
+        def write(self, data: bytes) -> int:
+            self.buffer.extend(data)
+            while b"\n" in self.buffer:
+                line, _, rest = self.buffer.partition(b"\n")
+                self.buffer = bytearray(rest)
+                if line:
+                    self.process.respond(json.loads(line.decode("utf-8")))
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+        def close(self) -> None:
+            if self.process.returncode is None:
+                self.process.returncode = 0
+            self.process.stdout.lines.put(None)
+
+    def fake_popen(args, **kwargs):
+        process = FakeProcess()
+        spawned.append({"args": args, "kwargs": kwargs, "process": process})
+        return process
+
+    with mock.patch.dict(os.environ, {
+        "GOOGLE_API_KEY": "must-not-be-inherited",
+        "SUPABASE_SERVICE_ROLE_KEY": "must-not-be-inherited-either",
+    }):
+        client = motozmo.MotozmoMCPClient(
+            server_path=server_path,
+            node_path="/fixture/node",
+            popen_factory=fake_popen,
+            startup_timeout=1.0,
+            tool_timeout=1.0,
+        )
+        try:
+            result = motozmo.research(private_query, allow_network=True, client=client)
+        finally:
+            client.close()
+    requests = spawned[0]["process"].requests if spawned else []
+    tool_calls = [request for request in requests if request.get("method") == "tools/call"]
+    search_arguments = tool_calls[0].get("params", {}).get("arguments", {}) if tool_calls else {}
+    child_env = spawned[0]["kwargs"].get("env", {}) if spawned else {}
+    report.check(
+        "MCP: initialize → initialized → search_guides/get_guide ผ่าน stdio; อ่านผลจาก package tools",
+        result.get("status") == "found"
+        and len(tool_calls) == 2
+        and [request["params"]["name"] for request in tool_calls] == ["search_guides", "get_guide"]
+        and search_arguments.get("query") == search_query
+        and search_arguments.get("limit") == 5
+        and requests[0].get("params", {}).get("protocolVersion") == "2025-03-26"
+        and requests[1].get("method") == "notifications/initialized",
+    )
+    report.check(
+        "Process: shell=False, bounded stdout, stderr discarded and app/API secrets omitted from child env",
+        spawned
+        and spawned[0]["args"] == [
+            "/fixture/node", f"--max-old-space-size={motozmo.MOTOZMO_NODE_HEAP_MB}", server_path,
+        ]
+        and spawned[0]["kwargs"].get("shell") is False
+        and spawned[0]["kwargs"].get("stderr") == subprocess.DEVNULL
+        and (spawned[0]["kwargs"].get("start_new_session") is True) == (os.name == "posix")
+        and client._messages.maxsize == motozmo.MAX_MCP_PENDING_MESSAGES
+        and "GOOGLE_API_KEY" not in child_env
+        and "SUPABASE_SERVICE_ROLE_KEY" not in child_env,
+    )
+    shutdown_client = motozmo.MotozmoMCPClient(
+        server_path=server_path, node_path="/fixture/node", popen_factory=fake_popen,
+    )
+    shutdown_process = FakeProcess()
+    shutdown_process.pid = 43210
+    shutdown_client._process = shutdown_process
+    shutdown_ok = os.name != "posix"
+    if os.name == "posix":
+        with mock.patch.object(motozmo.os, "killpg") as kill_process_group:
+            shutdown_client.close()
+        shutdown_ok = kill_process_group.call_args == mock.call(43210, motozmo.signal.SIGKILL)
+    report.check("Shutdown: POSIX close hard-kills the isolated MCP process group, including surviving children",
+                 shutdown_ok and shutdown_process.returncode == 0)
+    report.check(
+        "Article: strip ANSI/bidi/HTML, keep a short excerpt, and retain the validated source/date",
+        result.get("title") == "How to change motorcycle engine oil"
+        and result.get("url") == article_url
+        and result.get("date") == "2026-12-10"
+        and result.get("detail_status") == "guide"
+        and "Let the engine cool" in result.get("excerpt", "")
+        and "\x1b" not in result.get("excerpt", "")
+        and "\u202e" not in result.get("excerpt", "")
+        and "<script>" not in result.get("excerpt", "")
+        and len(result.get("excerpt", "")) <= motozmo.MAX_EXCERPT_CHARS,
+    )
+    formatted = motozmo.format_result(result)
+    report.check(
+        "Attribution: displayed answer explicitly says Motozmo is external, not owner-taught, and links the article",
+        "Motozmo (motozmo.com)" in formatted
+        and "ไม่ใช่คำสอนจากพี่บอย" in formatted
+        and article_url in formatted
+        and "คู่มือผู้ผลิต" in formatted,
+    )
+
+    class ForbiddenClient:
+        def call_tool(self, *_args, **_kwargs):
+            raise AssertionError("disabled/non-repair query must not call MCP")
+
+    disabled_result = motozmo.research(thai_query, allow_network=False, client=ForbiddenClient())
+    unrelated_result = motozmo.research("What is a motorcycle's top speed?", allow_network=True, client=ForbiddenClient())
+    with mock.patch.dict(os.environ, {}, clear=True):
+        default_off = not motozmo.is_enabled() and motozmo.config_status()["status"] == "opt_in_required"
+    with mock.patch.dict(os.environ, {"AI_AGAIN_MOTOZMO": "enabled-ish"}, clear=True):
+        malformed_opt_in_fails_closed = not motozmo.is_enabled()
+    report.check(
+        "Policy: opt-in default off and malformed values fail closed; unrelated questions never launch MCP",
+        default_off
+        and malformed_opt_in_fails_closed
+        and disabled_result.get("status") == "disabled"
+        and unrelated_result.get("status") == "not_applicable",
+    )
+
+    original_memory_config = {
+        name: getattr(C, name)
+        for name in ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    }
+    try:
+        integration_dir = os.path.join(temp_dir, "motozmo_brain_test")
+        db = _fresh_db(integration_dir)
+        app = main_module.App(
+            db,
+            osiris_context=None,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=False,
+            online_motozmo=True,
+        )
+        app_result = {
+            "status": "found",
+            "title": "How to change motorcycle engine oil",
+            "url": article_url,
+            "date": "2026-12-10",
+            "excerpt": "Let the engine cool before checking the oil.",
+            "source": motozmo.MOTOZMO_SOURCE,
+            "evidence_type": "external_article_excerpt",
+        }
+        app_query = "วิธีเปลี่ยนน้ำมันเครื่องมอเตอร์ไซค์"
+        with mock.patch.object(motozmo, "research", return_value=app_result) as provider_mock:
+            with mock.patch.object(wikipedia_research, "research", return_value={"status": "not_found"}) as wiki_mock:
+                with mock.patch.object(google_search, "search", return_value={"status": "not_configured"}) as google_mock:
+                    answer, _ = app.handle(app_query)
+        thought_source = app.brain.last_thought.get("sources", [{}])[0]
+        report.check(
+            "Brain/App: Motozmo มาก่อน Wikipedia/Google เฉพาะคำถามซ่อม; citation อยู่ในคำตอบ/source metadata",
+            provider_mock.call_args is not None
+            and provider_mock.call_args.args == (app_query,)
+            and provider_mock.call_args.kwargs == {"allow_network": True}
+            and wiki_mock.call_count == 0
+            and google_mock.call_count == 0
+            and "ไม่ใช่คำสอนจากพี่บอย" in answer
+            and article_url in answer
+            and thought_source.get("source") == motozmo.MOTOZMO_SOURCE
+            and thought_source.get("evidence_type") == "external_article_excerpt"
+            and thought_source.get("url") == article_url,
+        )
+        report.check(
+            "No auto-teach: Motozmo article is not written into owner knowledge/skills or pending teach flow",
+            db["knowledge"]["items"] == []
+            and db["skills"]["items"] == []
+            and db["memory"].get("pending") is None
+            and app.brain.last_thought.get("needs_teaching") is False,
+        )
+
+        fallback_db = _fresh_db(os.path.join(temp_dir, "motozmo_fallback_test"))
+        fallback_brain = main_module.brain_mod.Brain(
+            fallback_db,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=False,
+            online_motozmo=True,
+        )
+        with mock.patch.object(motozmo, "research", return_value={"status": "unavailable"}) as failed_moto:
+            with mock.patch.object(wikipedia_research, "research", return_value={"status": "not_found"}) as fallback_wiki:
+                with mock.patch.object(google_search, "search", return_value={"status": "not_configured"}) as fallback_google:
+                    unavailable_thought = fallback_brain.think(app_query)
+        report.check(
+            "Fallback: Motozmo timeout/unavailable continues to Wikipedia/Google rather than interrupting the assistant",
+            failed_moto.call_count == 1
+            and fallback_wiki.call_count == 1
+            and fallback_google.call_count == 1
+            and not unavailable_thought.get("sources")
+            and fallback_db["knowledge"]["items"] == [],
+        )
+
+        owner_db = storage.load_all()
+        learner.teach(owner_db, app_query, "คำตอบจากที่พี่บอยสอนเอง", autosave=False)
+        owner_app = main_module.App(
+            owner_db,
+            osiris_context=None,
+            online_research=False,
+            online_google_search=False,
+            online_public_ai=False,
+            online_motozmo=True,
+        )
+        with mock.patch.object(motozmo, "research", return_value=app_result) as provider_mock:
+            owner_answer = owner_app.brain.think(app_query)["reply"]
+        report.check(
+            "Precedence: manual owner knowledge beats Motozmo and does not call the external source",
+            "คำตอบจากที่พี่บอยสอนเอง" in owner_answer and provider_mock.call_count == 0,
+        )
+
+        with mock.patch.dict(os.environ, {"AI_AGAIN_MOTOZMO": "0"}):
+            default_app = main_module.App(
+                storage.load_all(), osiris_context=None,
+                online_research=False, online_google_search=False, online_public_ai=False,
+            )
+        report.check(
+            "App wiring: Motozmo toggle is opt-in and /channels reports the source status",
+            default_app.online_motozmo is False
+            and "Motozmo motorcycle repair" in default_app.cmd_channels()[0],
+        )
+    finally:
+        for name, value in original_memory_config.items():
+            setattr(C, name, value)
+
+
+def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
+    """Exercise the local settings file and hidden `/ตั้งค่า` CLI without secrets or network."""
+    from types import SimpleNamespace
+
+    import main as main_module
+    import supabase_sync
+
+    print("\n[20] /ตั้งค่า: local allowlist, hidden credentials, toggles and safe status")
+    config_names = ("MEMORY_DIR", "MEMORY_PATH", "KNOWLEDGE_PATH", "SKILLS_PATH", "USER_PATH", "BACKUP_PATH")
+    original_config = {name: getattr(C, name) for name in config_names}
+    setting_keys = sorted(user_settings.ALLOWED_KEYS)
+    original_env = {key: os.environ.get(key) for key in setting_keys}
+    app_dir = os.path.join(temp_dir, "settings_app")
+    try:
+        for key in setting_keys:
+            os.environ.pop(key, None)
+        db = _fresh_db(app_dir)
+        app = main_module.App(db, osiris_context=None)
+
+        menu, exit_flag = app.handle("/ตั้งค่า")
+        help_text, _ = app.handle("/help")
+        report.check(
+            "Command: /ตั้งค่า และ alias /settings เปิดเมนู; help แสดงคำสั่ง",
+            not exit_flag
+            and "settings.local" in menu
+            and "Motozmo motorcycle repair (opt-in): ปิด" in menu
+            and "/ตั้งค่า" in help_text
+            and "ยังไม่ตั้ง" in menu,
+        )
+        alias_menu, _ = app.handle("/settings")
+        report.check("Command: /settings เป็น alias และ Motozmo ปิดเป็นค่าเริ่มต้น",
+                     "Motozmo motorcycle repair (opt-in): ปิด" in alias_menu
+                     and not app.online_motozmo)
+        cloud_token = "Qx9vT8Lm-secret-token-8391"
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_SUPABASE_URL": "https://example.supabase.co",
+            "AI_AGAIN_SUPABASE_KEY": "publishable-test-key",
+            "AI_AGAIN_DEVICE_ID": "test-device",
+            "AI_AGAIN_DEVICE_TOKEN": cloud_token,
+        }):
+            cloud_setup, _ = app.handle("/คลาวด์ ตั้งค่า")
+        report.check("Secret status: /คลาวด์ แสดง token ว่าตั้งแล้วโดยไม่เผยแม้แต่ prefix/suffix",
+                     "token ตั้งแล้ว" in cloud_setup
+                     and cloud_token not in cloud_setup
+                     and cloud_token[:4] not in cloud_setup)
+
+        wiki_reply, _ = app.handle("/ตั้งค่า ปิด wiki")
+        moto_reply, _ = app.handle("/settings enable motozmo")
+        report.check(
+            "Toggle: ปิด Wikipedia แล้วอัปเดต Brain ทันที; Motozmo เปิดได้เฉพาะเมื่อสั่ง opt-in",
+            "ปิด" in wiki_reply
+            and not app.online_research
+            and not app.brain.online_research
+            and "Motozmo" in moto_reply
+            and app.online_motozmo
+            and app.brain.online_motozmo,
+        )
+        app.handle("/settings motozmo off")
+        ai_reply, _ = app.handle("/ตั้งค่า เปิด public-ai")
+        report.check(
+            "Toggle: reverse syntax ใช้ได้; public AI แสดง privacy warning เมื่อ opt-in",
+            not app.online_motozmo
+            and app.online_public_ai
+            and app.brain.online_public_ai
+            and "บริการและ worker ภายนอก" in ai_reply,
+        )
+        app.handle("/settings disable ai")
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_WIKIPEDIA": "",
+            "AI_AGAIN_PUBLIC_AI": "enabled-ish",
+            "AI_AGAIN_MOTOZMO": "enabled-ish",
+        }, clear=True):
+            malformed_toggles_safe = (
+                user_settings.effective_toggle("AI_AGAIN_WIKIPEDIA")
+                and not user_settings.effective_toggle("AI_AGAIN_PUBLIC_AI")
+                and not public_ai.is_enabled()
+                and not user_settings.effective_toggle("AI_AGAIN_MOTOZMO")
+                and not main_module.motozmo.is_enabled()
+            )
+        report.check("Toggle: malformed environment values use defaults; opt-in providers stay off",
+                     malformed_toggles_safe)
+        with mock.patch.dict(os.environ, {
+            "AI_AGAIN_WIKIPEDIA": "0",
+            "AI_AGAIN_GOOGLE_SEARCH": "0",
+            "AI_AGAIN_PUBLIC_AI": "0",
+            "AI_AGAIN_MOTOZMO": "0",
+        }):
+            explicit_app = main_module.App(
+                db, osiris_context=None,
+                online_research=False, online_google_search=False,
+                online_public_ai=False, online_motozmo=False,
+            )
+            def fake_toggle_persist(key, value, _memory_dir=None):
+                os.environ[key] = value
+            with mock.patch.object(user_settings, "set_value", side_effect=fake_toggle_persist):
+                with mock.patch.object(main_module.motozmo, "close") as moto_close:
+                    explicit_app.handle("/settings enable motozmo")
+                    explicit_app.handle("/settings disable motozmo")
+            report.check(
+                "Toggle: changing Motozmo preserves explicit per-provider App overrides and closes MCP on opt-out",
+                moto_close.call_count == 1
+                and not explicit_app.online_motozmo
+                and not explicit_app.brain.online_motozmo
+                and not explicit_app.online_research
+                and not explicit_app.brain.online_research
+                and not explicit_app.online_google_search
+                and not explicit_app.brain.online_google_search
+                and not explicit_app.online_public_ai
+                and not explicit_app.brain.online_public_ai,
+            )
+
+        settings_path = user_settings.settings_path(app_dir)
+        secret = "TEST-API-KEY-NOT-FOR-DISPLAY-9271"
+        fake_terminal = SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: True))
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value=secret) as prompt_mock:
+                secret_reply, _ = app.handle("/ตั้งค่า ตั้ง google-key")
+        with open(settings_path, "r", encoding="utf-8") as handle:
+            saved_values = json.load(handle)
+        permissions_ok = os.name != "posix" or (os.stat(settings_path).st_mode & 0o077) == 0
+        report.check(
+            "Secret input: prompt ซ่อนค่าจริง, บันทึกในไฟล์ local permission 0600, ไม่ echo ในผล/เมนู",
+            prompt_mock.call_count == 1
+            and "ซ่อน" in prompt_mock.call_args.args[0]
+            and "บันทึก Google API key" in secret_reply
+            and secret not in secret_reply
+            and secret not in app.handle("/ตั้งค่า")[0]
+            and os.environ.get("GOOGLE_API_KEY") == secret
+            and saved_values.get("GOOGLE_API_KEY") == secret
+            and permissions_ok,
+        )
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value="inline-secret"):
+                inline_reply, _ = app.handle("/settings set google-key inline-secret")
+        report.check("Secret input: ไม่รับ key ต่อท้าย command และไม่ echo ค่าที่พิมพ์",
+                     "inline-secret" not in inline_reply
+                     and os.environ.get("GOOGLE_API_KEY") == secret)
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value="/fixture/server.js"):
+                with mock.patch.object(main_module.motozmo, "close") as reset_client:
+                    app.handle("/settings set motozmo-server")
+                    app.handle("/settings clear motozmo-server")
+        report.check("Motozmo config: changing/clearing server path resets a running MCP client",
+                     reset_client.call_count == 2
+                     and "AI_AGAIN_MOTOZMO_SERVER" not in os.environ)
+
+        non_tty = SimpleNamespace(stdin=SimpleNamespace(isatty=lambda: False))
+        with mock.patch.object(main_module, "sys", non_tty):
+            with mock.patch.object(main_module.getpass, "getpass") as non_tty_prompt:
+                no_terminal_reply, _ = app.handle("/ตั้งค่า ตั้ง supabase-key")
+        report.check("Secret input: ไม่ถามเมื่อไม่มี terminal ที่ซ่อนการพิมพ์",
+                     "terminal แบบโต้ตอบ" in no_terminal_reply and non_tty_prompt.call_count == 0)
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(
+                main_module.getpass, "getpass",
+                side_effect=main_module.getpass.GetPassWarning("echo fallback"),
+            ):
+                echo_fallback_reply, _ = app.handle("/ตั้งค่า ตั้ง supabase-key")
+        report.check("Secret input: ปฏิเสธ getpass fallback ที่อาจ echo key",
+                     "ซ่อนการพิมพ์ไม่ได้" in echo_fallback_reply
+                     and "AI_AGAIN_SUPABASE_KEY" not in os.environ)
+
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value="http://bad.example"):
+                invalid_reply, _ = app.handle("/ตั้งค่า ตั้ง supabase-url")
+        bad_supabase_roots_rejected = True
+        for candidate in (
+            "https://user:secret@example.supabase.co",
+            "https://example.supabase.co?",
+            "https://example.supabase.co#",
+            "https://bad host.supabase.co",
+        ):
+            try:
+                user_settings.validate_value("AI_AGAIN_SUPABASE_URL", candidate)
+                bad_supabase_roots_rejected = False
+            except user_settings.SettingsError as exc:
+                bad_supabase_roots_rejected = bad_supabase_roots_rejected and exc.code == "invalid_value"
+        report.check("Validation: Supabase รับเฉพาะ HTTPS root URL และไม่ echo ค่าที่ผิด",
+                     "รูปแบบค่าไม่ถูกต้อง" in invalid_reply
+                     and "http://bad.example" not in invalid_reply
+                     and "AI_AGAIN_SUPABASE_URL" not in saved_values
+                     and bad_supabase_roots_rejected)
+        valid_osiris = user_settings.validate_value("AI_AGAIN_OSIRIS_URL", "https://osirisai.live/?layers=wind")
+        invalid_osiris = False
+        try:
+            user_settings.validate_value("AI_AGAIN_OSIRIS_URL", "https://attacker.invalid/")
+        except user_settings.SettingsError as exc:
+            invalid_osiris = exc.code == "invalid_value"
+        with mock.patch.object(main_module, "sys", fake_terminal):
+            with mock.patch.object(main_module.getpass, "getpass", return_value=valid_osiris):
+                osiris_set_reply, _ = app.handle("/settings set osiris-url")
+        osiris_clear_reply, _ = app.handle("/settings clear osiris-url")
+        report.check("Validation: OSIRIS URL จำกัด host และแจ้งว่ามีผลใน session ถัดไป",
+                     valid_osiris.endswith("layers=wind")
+                     and invalid_osiris
+                     and "session ใหม่" in osiris_set_reply
+                     and "session ใหม่" in osiris_clear_reply)
+        unsafe_key_rejected = False
+        try:
+            user_settings.validate_value("GOOGLE_API_KEY", "secret\u202e-not-safe")
+        except user_settings.SettingsError as exc:
+            unsafe_key_rejected = exc.code == "invalid_value"
+        report.check("Validation: ปฏิเสธ control/bidi อักขระอันตรายในค่าตั้ง",
+                     unsafe_key_rejected)
+
+        cleared_reply, _ = app.handle("/settings clear google-key")
+        with open(settings_path, "r", encoding="utf-8") as handle:
+            values_after_clear = json.load(handle)
+        report.check("Clear: ลบค่า local และคืนค่า environment ก่อนหน้าโดยไม่แสดง secret",
+                     "ลบค่า local" in cleared_reply
+                     and secret not in cleared_reply
+                     and "GOOGLE_API_KEY" not in values_after_clear
+                     and "GOOGLE_API_KEY" not in os.environ)
+
+        reloaded_app = main_module.App(db, osiris_context=None)
+        report.check("Startup wiring: App โหลด toggle จาก memory/settings.local และคง Motozmo opt-in",
+                     not reloaded_app.online_research
+                     and not reloaded_app.online_motozmo
+                     and reloaded_app.online_google_search)
+
+        # Simulate a fresh startup with both a local file value and a shell value.
+        priority_dir = os.path.join(temp_dir, "settings_precedence")
+        user_settings.load(priority_dir)
+        os.environ["GOOGLE_API_KEY"] = "shell-setting-wins"
+        os.makedirs(priority_dir, exist_ok=True)
+        with open(user_settings.settings_path(priority_dir), "w", encoding="utf-8") as handle:
+            json.dump({"GOOGLE_API_KEY": "local-setting-loses"}, handle)
+        user_settings.load(priority_dir)
+        report.check("Precedence: shell environment value wins over saved local API key",
+                     os.environ.get("GOOGLE_API_KEY") == "shell-setting-wins")
+        user_settings.clear_value("GOOGLE_API_KEY", priority_dir)
+        report.check("Precedence: clearing local value leaves shell setting untouched",
+                     os.environ.get("GOOGLE_API_KEY") == "shell-setting-wins")
+
+        invalid_dir = os.path.join(temp_dir, "settings_invalid")
+        C.MEMORY_DIR = invalid_dir
+        os.makedirs(invalid_dir, exist_ok=True)
+        with open(user_settings.settings_path(invalid_dir), "w", encoding="utf-8") as handle:
+            handle.write("{not valid json")
+        invalid_app = main_module.App(db, osiris_context=None)
+        invalid_menu, _ = invalid_app.handle("/ตั้งค่า")
+        report.check("Error handling: settings.local ที่เสียแจ้งสถานะปลอดภัย ไม่ทำให้ App ล่ม",
+                     bool(invalid_app.settings_load_error)
+                     and "รูปแบบไม่ถูกต้อง" in invalid_menu
+                     and secret not in invalid_menu)
+    except Exception:  # noqa: BLE001 — keep selftest diagnostics useful
+        traceback.print_exc()
+        report.check("/ตั้งค่า suite completes without unexpected exception", False)
+    finally:
+        for name, value in original_config.items():
+            setattr(C, name, value)
+        for key, value in original_env.items():
+            if value is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = value
 
 
 def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
@@ -2646,6 +3275,11 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("อนุญาต pwd", commands.check_command("pwd")[0])
     report.check("อนุญาต echo", commands.check_command("echo สวัสดี")[0])
     report.check("อนุญาต git status", commands.check_command("git status")[0])
+    report.check("อนุญาต Git/GitHub เฉพาะ query แบบอ่าน",
+                 commands.check_command("git diff --stat")[0]
+                 and commands.check_command("git log -1 --oneline")[0]
+                 and commands.check_command("gh pr list")[0]
+                 and commands.check_command("gh auth status")[0])
     for bad, label in [
         ("rm -rf /", "rm -rf /"),
         ("sudo ls", "sudo"),
@@ -2662,21 +3296,336 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         ("./ls", "path executable ที่ไม่อยู่ใน whitelist"),
         ("cat .git/config", "ไฟล์ตั้งค่า Git ที่อาจมีข้อมูลรับรอง"),
         ("git push --force", "git --force"),
-        ("git clean -fdx", "git clean"),
+        ("git push", "git push แม้ไม่มี --force"),
+        ("git add memory/knowledge.json", "git add เขียน index"),
+        ("git commit -m update", "git commit เขียนประวัติ"),
+        ("git pull", "git pull เปลี่ยน worktree"),
+        ("git diff --output=report.txt", "git diff เขียนไฟล์ output"),
+        ("git diff --textconv", "git diff cannot invoke configured textconv filters"),
+        ("git blame --textconv HEAD", "git blame cannot invoke configured textconv filters"),
+        ("git diff --no-index notes.txt other.txt", "git diff อ่าน path ที่กำหนดเอง"),
+        ("git grep --no-index needle notes.txt", "git grep อ่าน path ที่กำหนดเอง"),
+        ("git cat-file --filters HEAD", "git cat-file รัน configured conversion filter"),
+        ("git cat-file --textconv HEAD", "git cat-file รัน textconv"),
+        ("git show --show-signature HEAD", "git show invokes a configured GPG verifier"),
+        ("git log --format=%GS -1", "git log custom format can invoke a GPG verifier"),
+        ("git show --pretty=unsafe HEAD", "git show named pretty format can invoke a GPG verifier"),
+        ("git rev-list --format=%GS HEAD", "git rev-list custom format can invoke a GPG verifier"),
+        ("git blame --contents notes.txt -- tracked.txt", "git blame contents can read arbitrary local files"),
+        ("git grep --file=notes.txt needle", "git grep file patterns can read arbitrary local files"),
+        ("git log --help", "git help may launch a configured man viewer"),
+        ("gh pr merge 123", "gh pr merge เปลี่ยนสถานะ remote"),
+        ("gh repo delete owner/repo", "gh repo delete ลบ remote"),
+        ("gh api repos/owner/repo", "gh api arbitrary requests"),
+        ("gh auth status --show-token", "gh auth token output"),
+        ("cat memory/settings.local", "local settings file contains API keys"),
+        ("ps e", "ps environment output"),
+        ("ps -o pid,environ", "ps environ format"),
+        ("ps aux", "ps process arguments may contain secrets"),
+        ("ps -ef", "ps full command lines may contain secrets"),
+        ("ping -f 127.0.0.1", "ping flood mode"),
+        ("ping -c 100000 127.0.0.1", "ping count is bounded"),
+        ("ping -p deadbeef 127.0.0.1", "ping custom payload is an exfiltration path"),
+        ("wc --files0-from=paths.txt", "wc indirect path list bypasses file checks"),
+        ("cat hidden\x00file", "control characters in shell arguments"),
         ("cat /dev/sda", "อ่านอุปกรณ์ระบบ"),
         ("cat ~/.ssh/id_rsa", "คีย์ SSH"),
         ("cat .netrc", "ไฟล์รหัสผ่าน .netrc"),
         ("cat credentials.json", "ไฟล์ credentials"),
         ("cat .env", "ไฟล์ .env"),
+        ("cat /home/test/.config/gh/hosts.yml", "GitHub CLI token file"),
+        ("cat /home/test/.docker/config.json", "Docker registry credentials"),
+        ("cat /home/test/.kube/config", "Kubernetes credentials"),
+        ("cat /home/test/.gitconfig", "Git user config may contain credentials"),
+        ("cat /home/test/.bash_history", "shell history may contain credentials"),
         ("ls -la /root", "โฟลเดอร์ /root"),
         ("cat /etc/hosts", "โฟลเดอร์ /etc"),
         ("ls /proc", "โฟลเดอร์ /proc"),
     ]:
         allowed, reason = commands.check_command(bad)
         report.check(f"บล็อก: {label}", not allowed, reason)
+    report.check("อนุญาต ps เฉพาะรูปแบบ pid/comm ที่ไม่แสดง arguments",
+                 commands.check_command("ps -eo pid,comm")[0]
+                 and not commands.check_command("ps aux")[0])
+
+    sensitive_settings_path = os.path.join(temp_dir, "settings.local")
+    harmless_alias_path = os.path.join(temp_dir, "notes.txt")
+    with open(sensitive_settings_path, "w", encoding="utf-8") as handle:
+        handle.write("fixture-only-secret")
+    symlink_check = True
+    relative_symlink_check = True
+    symlink_created = False
+    try:
+        os.symlink(sensitive_settings_path, harmless_alias_path)
+        symlink_created = True
+        symlink_check = not commands.check_command(f"cat {harmless_alias_path}")[0]
+        relative_symlink_check = not commands.check_command("cat notes.txt", cwd=temp_dir)[0]
+    except (NotImplementedError, OSError):
+        pass
+    report.check("บล็อก settings.local ผ่าน symlink ทั้ง absolute และ relative cwd",
+                 not commands.check_command(f"cat {sensitive_settings_path}")[0]
+                 and symlink_check and relative_symlink_check)
+    date_sensitive_path_check = (
+        not commands.check_command(f"date -f {sensitive_settings_path}")[0]
+        and (not symlink_created or not commands.check_command("date --file=notes.txt", cwd=temp_dir)[0])
+        and (not symlink_created or not commands.check_command("date -f notes.txt", cwd=temp_dir)[0])
+    )
+    report.check("date -f/--file: บล็อกการอ่าน settings.local แม้ผ่าน symlink alias",
+                 date_sensitive_path_check)
 
     run_ok = commands.run("echo hello-ai-again")
-    report.check("รันคำสั่งปลอดภัยได้จริง", run_ok["ok"] and "hello-ai-again" in run_ok["output"])
+    report.check("รันคำสั่งปลอดภัยได้จริงและนับ output bytes ที่รับจาก pipe",
+                 run_ok["ok"] and "hello-ai-again" in run_ok["output"]
+                 and run_ok.get("output_bytes") == len(b"hello-ai-again\n"))
+    with mock.patch.object(commands, "MAX_OUTPUT_BYTES", 4):
+        capped_result = commands.run("echo output-cap-fixture")
+    report.check("Output cap: หยุด process และวัด byte ที่รับก่อนตัด output",
+                 capped_result.get("reason") == "output_limit"
+                 and capped_result.get("output_bytes", 0) > 4)
+    with mock.patch.dict(os.environ, {"GIT_DIR": temp_dir, "GIT_CONFIG_COUNT": "0"}):
+        git_read_result = commands.run("git status --short", cwd=C.BASE_DIR)
+    report.check("Git read-only runner clears caller GIT_* overrides and still works",
+                 git_read_result["ok"] and "GIT_DIR" not in commands._safe_git_environment()
+                 and commands._safe_git_environment().get("PATH") == commands.SAFE_EXECUTABLE_PATH)
+    path_shadow_safe = os.name != "posix"
+    if os.name == "posix":
+        fake_bin = os.path.join(temp_dir, "fake-bin")
+        os.makedirs(fake_bin, exist_ok=True)
+        fake_marker = os.path.join(temp_dir, "fake-git-ran")
+        fake_git = os.path.join(fake_bin, "git")
+        with open(fake_git, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nprintf fake > " + shlex.quote(fake_marker) + "\n")
+        os.chmod(fake_git, 0o700)
+        with mock.patch.dict(os.environ, {"PATH": fake_bin, "GIT_DIR": temp_dir}):
+            path_shadow_result = commands.run("git --version", cwd=C.BASE_DIR)
+        path_shadow_safe = (
+            path_shadow_result.get("ok")
+            and path_shadow_result.get("output", "").startswith("git version ")
+            and not os.path.exists(fake_marker)
+        )
+    report.check("Safe Shell: PATH ปลอมไม่สามารถแทนที่ executable ใน whitelist ได้", path_shadow_safe)
+    history_fixture_dir = os.path.join(temp_dir, "safe-shell-history")
+    os.makedirs(history_fixture_dir, exist_ok=True)
+    history_target = os.path.join(history_fixture_dir, "do-not-overwrite.txt")
+    history_tmp_link = os.path.join(history_fixture_dir, "shell_history.json.tmp")
+    with open(history_target, "w", encoding="utf-8") as handle:
+        handle.write("preserve-history-target")
+    history_link_created = False
+    try:
+        os.symlink(history_target, history_tmp_link)
+        history_link_created = True
+    except (NotImplementedError, OSError):
+        pass
+    saved_memory_dir = C.MEMORY_DIR
+    try:
+        C.MEMORY_DIR = history_fixture_dir
+        commands._log_history("echo PRIVATE-ARGUMENT-MUST-NOT-BE-STORED", False, "ok", 0)
+        history_fixture_path = commands._history_path()
+        with open(history_fixture_path, "r", encoding="utf-8") as handle:
+            history_fixture_text = handle.read()
+        with open(history_target, "r", encoding="utf-8") as handle:
+            preserved_history_target = handle.read()
+        history_is_private = os.name != "posix" or (os.stat(history_fixture_path).st_mode & 0o077) == 0
+        history_atomic_safe = (
+            "PRIVATE-ARGUMENT-MUST-NOT-BE-STORED" not in history_fixture_text
+            and history_is_private
+            and (not history_link_created or os.path.islink(history_tmp_link))
+            and preserved_history_target == "preserve-history-target"
+        )
+    finally:
+        C.MEMORY_DIR = saved_memory_dir
+    report.check("Shell history: ไม่เก็บ arguments, mode owner-only และไม่ตาม symlink temp ที่ถูกปลูกไว้",
+                 history_atomic_safe)
+    external_diff_safe = os.name != "posix"
+    blame_contents_safe = os.name != "posix"
+    if os.name == "posix":
+        import subprocess
+
+        fixture_repo = os.path.join(temp_dir, "git-external-diff")
+        os.makedirs(fixture_repo, exist_ok=True)
+        git_executable = commands._resolve_executable("git")
+        setup_env = commands._safe_git_environment()
+        isolated_global_config = os.path.join(temp_dir, "git-fixture-global.config")
+        with open(isolated_global_config, "w", encoding="utf-8"):
+            pass
+        setup_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": isolated_global_config})
+        setup_git = lambda *args: subprocess.run(
+            [git_executable, "-C", fixture_repo, *args], cwd=fixture_repo,
+            env=setup_env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+        )
+        tracked_file = os.path.join(fixture_repo, "tracked.txt")
+        filter_file = os.path.join(fixture_repo, "tracked.filter")
+        process_file = os.path.join(fixture_repo, "tracked.process")
+        textconv_file = os.path.join(fixture_repo, "tracked.conv")
+        with open(tracked_file, "w", encoding="utf-8") as handle:
+            handle.write("before\n")
+        with open(filter_file, "w", encoding="utf-8") as handle:
+            handle.write("before-filter\n")
+        with open(process_file, "w", encoding="utf-8") as handle:
+            handle.write("before-process\n")
+        with open(textconv_file, "w", encoding="utf-8") as handle:
+            handle.write("before-textconv\n")
+        with open(os.path.join(fixture_repo, ".gitattributes"), "w", encoding="utf-8") as handle:
+            handle.write(
+                "tracked.filter filter=review-cleaner\n"
+                "tracked.process filter=review-processor\n"
+                "tracked.conv diff=review-textconv\n"
+            )
+        external_marker = os.path.join(temp_dir, "external-diff-ran")
+        external_helper = os.path.join(temp_dir, "unsafe-diff-helper")
+        clean_marker = os.path.join(temp_dir, "clean-filter-ran")
+        process_marker = os.path.join(temp_dir, "process-filter-ran")
+        textconv_marker = os.path.join(temp_dir, "textconv-ran")
+        clean_helper = os.path.join(temp_dir, "unsafe-clean-filter")
+        process_helper = os.path.join(temp_dir, "unsafe-process-filter")
+        textconv_helper = os.path.join(temp_dir, "unsafe-textconv-helper")
+        with open(external_helper, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nprintf invoked > " + shlex.quote(external_marker) + "\n")
+        for helper_path, marker_path in (
+            (clean_helper, clean_marker),
+            (process_helper, process_marker),
+            (textconv_helper, textconv_marker),
+        ):
+            with open(helper_path, "w", encoding="utf-8") as handle:
+                handle.write(
+                    "#!/bin/sh\nprintf invoked >> " + shlex.quote(marker_path) + "\n"
+                    "cat\n"
+                )
+            os.chmod(helper_path, 0o700)
+        os.chmod(external_helper, 0o700)
+        try:
+            setup_git("init", "-q")
+            setup_git("config", "user.name", "fixture")
+            setup_git("config", "user.email", "fixture@example.invalid")
+            setup_git("config", "diff.external", external_helper)
+            setup_git("add", ".")
+            setup_git("-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid",
+                      "-c", "commit.gpgsign=false", "commit", "-qm", "baseline")
+            # Add hostile filter/textconv config only after the baseline commit so
+            # the setup itself does not execute any of the fixture helpers.
+            setup_git("config", "filter.review-cleaner.clean", clean_helper)
+            setup_git("config", "filter.review-cleaner.required", "true")
+            setup_git("config", "filter.review-processor.process", process_helper)
+            setup_git("config", "filter.review-processor.required", "true")
+            setup_git("config", "diff.review-textconv.textconv", textconv_helper)
+            with open(tracked_file, "w", encoding="utf-8") as handle:
+                handle.write("after\n")
+            with open(filter_file, "w", encoding="utf-8") as handle:
+                handle.write("after-filter\n")
+            with open(process_file, "w", encoding="utf-8") as handle:
+                handle.write("after-process\n")
+            with open(textconv_file, "w", encoding="utf-8") as handle:
+                handle.write("after-textconv\n")
+            blame_contents_probe = commands.run(
+                f"git blame --contents {harmless_alias_path} -- tracked.txt", cwd=fixture_repo,
+            )
+            blame_contents_safe = (
+                blame_contents_probe.get("blocked")
+                and "fixture-only-secret" not in blame_contents_probe.get("output", "")
+            )
+            safe_status = commands.run("git status --short", cwd=fixture_repo)
+            filter_status_safe = (
+                safe_status.get("ok")
+                and "tracked.filter" in safe_status.get("output", "")
+                and "tracked.process" in safe_status.get("output", "")
+                and not os.path.exists(clean_marker)
+                and not os.path.exists(process_marker)
+            )
+            safe_diff = commands.run("git diff", cwd=fixture_repo)
+            external_diff_safe = (
+                safe_diff.get("ok")
+                and "diff --git" in safe_diff.get("output", "")
+                and not os.path.exists(external_marker)
+            )
+            safe_show_patch = commands.run("git show --oneline -p HEAD", cwd=fixture_repo)
+            safe_log_patch = commands.run("git log --oneline -p -1", cwd=fixture_repo)
+            textconv_safe = (
+                safe_diff.get("ok")
+                and "before-textconv" in safe_diff.get("output", "")
+                and safe_show_patch.get("ok")
+                and safe_log_patch.get("ok")
+                and not os.path.exists(textconv_marker)
+                and not os.path.exists(external_marker)
+                and not os.path.exists(clean_marker)
+                and not os.path.exists(process_marker)
+            )
+        except (OSError, subprocess.SubprocessError):
+            external_diff_safe = False
+            blame_contents_safe = False
+            filter_status_safe = False
+            textconv_safe = False
+    report.check("Git: diff.external จาก repo config ไม่รัน executable ภายนอก", external_diff_safe)
+    report.check("Git status/diff: neutralize clean/process filters ของ repo ก่อนอ่าน worktree",
+                 filter_status_safe)
+    report.check("Git diff/log/show: --no-textconv ป้องกัน configured textconv command", textconv_safe)
+    report.check("Git blame: --contents ไม่อ่าน settings.local ผ่าน symlink alias", blame_contents_safe)
+
+    signature_safe = os.name != "posix"
+    if os.name == "posix":
+        signature_repo = os.path.join(temp_dir, "git-signature-config")
+        os.makedirs(signature_repo, exist_ok=True)
+        signature_marker = os.path.join(temp_dir, "gpg-verifier-ran")
+        signature_helper = os.path.join(temp_dir, "unsafe-gpg-verifier")
+        with open(signature_helper, "w", encoding="utf-8") as handle:
+            handle.write("#!/bin/sh\nprintf invoked > " + shlex.quote(signature_marker) + "\nexit 1\n")
+        os.chmod(signature_helper, 0o700)
+
+        def signature_git(*args, input_data=None, check=False):
+            kwargs = {
+                "cwd": signature_repo,
+                "env": setup_env,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+            }
+            if input_data is None:
+                kwargs["stdin"] = subprocess.DEVNULL
+            else:
+                kwargs["input"] = input_data
+            return subprocess.run([git_executable, "-C", signature_repo, *args], check=check, **kwargs)
+
+        try:
+            with open(os.path.join(signature_repo, "tracked.txt"), "w", encoding="utf-8") as handle:
+                handle.write("signed fixture\n")
+            signature_git("init", "-q", check=True)
+            signature_git("config", "user.name", "fixture", check=True)
+            signature_git("config", "user.email", "fixture@example.invalid", check=True)
+            signature_git("add", "tracked.txt", check=True)
+            signature_git("-c", "commit.gpgsign=false", "commit", "-qm", "unsigned baseline", check=True)
+            baseline = signature_git("cat-file", "commit", "HEAD", check=True).stdout
+            header, message = baseline.split(b"\n\n", 1)
+            signed_object = (
+                header
+                + b"\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n -----END PGP SIGNATURE-----\n\n"
+                + message
+            )
+            signed_oid = signature_git("hash-object", "-t", "commit", "-w", "--stdin",
+                                       input_data=signed_object, check=True).stdout.decode().strip()
+            signature_git("update-ref", "refs/heads/signed", signed_oid, check=True)
+            signature_git("config", "log.showSignature", "true", check=True)
+            signature_git("config", "gpg.program", signature_helper, check=True)
+            signature_git("config", "format.pretty", "format:%GS", check=True)
+            signature_git("config", "pretty.unsafe", "format:%GS", check=True)
+            safe_show = commands.run("git show --oneline signed", cwd=signature_repo)
+            safe_default_log = commands.run("git log -1 signed", cwd=signature_repo)
+            blocked_custom_log = commands.run("git log --format=%GS -1 signed", cwd=signature_repo)
+            blocked_custom_rev_list = commands.run("git rev-list --format=%GS signed", cwd=signature_repo)
+            blocked_named_pretty = commands.run("git show --pretty=unsafe signed", cwd=signature_repo)
+            signature_safe = (
+                safe_show.get("ok")
+                and safe_default_log.get("ok")
+                and blocked_custom_log.get("blocked")
+                and blocked_custom_rev_list.get("blocked")
+                and blocked_named_pretty.get("blocked")
+                and not os.path.exists(signature_marker)
+            )
+        except (OSError, ValueError, subprocess.SubprocessError):
+            signature_safe = False
+    report.check("Git show/log: repo config cannot invoke a GPG verifier", signature_safe)
+    nonzero_result = commands.run(f"wc {os.path.join(temp_dir, 'missing-shell-file.txt')}")
+    report.check("Safe Shell reports non-zero exit status instead of reason=ok",
+                 not nonzero_result["ok"] and nonzero_result["returncode"] == 1
+                 and nonzero_result["reason"] == "exit 1")
     run_blocked = commands.run("rm -rf /")
     report.check("รันคำสั่งอันตราย → ถูกบล็อก", run_blocked["blocked"] is True)
 
@@ -2786,6 +3735,285 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     report.check("เกินเวลาแล้วหยุดโปรเซสและคืนผล",
                  timed["reason"].startswith("timeout") and timed["returncode"] is not None)
 
+    # ---------------- 8ข) Autonomous shell task runner ----------------
+    print("\n[8ข] Auto Shell: fixed plans, confidence gate, stability and resource metrics")
+    status_plan = commands.plan_task("ตรวจสถานะ repository")
+    overview_plan = commands.plan_task("สำรวจโปรเจกต์")
+    selftest_plan = commands.plan_task("run tests")
+    report.check("Planner: แปลงคำขอที่รู้จักเป็นแผน read-only ด้วย confidence สูง",
+                 status_plan.get("task") == "repository_status"
+                 and status_plan.get("confidence", 0) >= commands.TASK_MIN_CONFIDENCE
+                 and overview_plan.get("task") == "project_overview"
+                 and selftest_plan.get("steps", [{}])[0].get("kind") == "selftest")
+    unsafe_plan = commands.plan_task("delete files and show repository status")
+    unclear_plan = commands.plan_task("do something completely unspecified")
+    report.check("Planner: บล็อกงานเขียน/ลบ และไม่รันเมื่อเป้าหมายไม่ชัด",
+                 unsafe_plan.get("status") == "blocked"
+                 and unclear_plan.get("status") == "needs_clarification")
+
+    task_secret = "TASK-PRIVATE-PROMPT-DO-NOT-STORE-4831"
+    task_calls: list[tuple[str, str | None, float]] = []
+
+    def fake_task_run(command, cwd=None, timeout=commands.TIMEOUT_SECONDS):
+        task_calls.append((command, cwd, timeout))
+        fixture_output = {
+            "pwd": cwd or "/fixture/repo",
+            "ls -la": "README.md\nmain.py",
+            "git status --short": " M main.py",
+            "git diff --stat": " 1 file changed",
+            "git log -1 --oneline": "fixture-commit latest",
+            "git --version": "git version 2.40.fixture",
+        }.get(command, "ok")
+        return {"ok": True, "blocked": False, "returncode": 0, "reason": "ok", "output": fixture_output}
+
+    with mock.patch.object(commands, "run", side_effect=fake_task_run):
+        overview_result = commands.run_task("inspect project " + task_secret)
+    history_text = ""
+    try:
+        with open(commands._task_history_path(), "r", encoding="utf-8") as handle:
+            history_text = handle.read()
+    except OSError:
+        pass
+    report.check("Executor: ทำครบทุกขั้นใน cwd ที่กำหนด และไม่ส่ง/บันทึกข้อความเป้าหมาย",
+                 overview_result.get("status") == "completed"
+                 and overview_result.get("executed_steps") == overview_result.get("planned_steps") == 5
+                 and len(task_calls) == 5
+                 and all(call[1] == os.path.realpath(C.BASE_DIR) for call in task_calls)
+                 and task_secret not in repr(overview_result)
+                 and task_secret not in history_text)
+    report.check("Metrics: มีเวลา, CPU, output bytes, RSS/resource snapshot และ redacted history",
+                 overview_result.get("metrics", {}).get("elapsed_seconds", -1) >= 0
+                 and overview_result.get("metrics", {}).get("output_bytes", -1) > 0
+                 and overview_result.get("metrics", {}).get("process_cpu_seconds") is not None
+                 and len(commands.task_history()) >= 1)
+
+    def fake_stable_run(command, cwd=None, timeout=commands.TIMEOUT_SECONDS):
+        output = "/fixture/repo" if command == "pwd" else "git version 2.40.fixture"
+        return {"ok": True, "blocked": False, "returncode": 0, "reason": "ok", "output": output}
+
+    with mock.patch.object(commands, "run", side_effect=fake_stable_run):
+        stability_result = commands.run_task("test shell stability")
+    report.check("Stability: ทำซ้ำ 3 รอบแล้วคำนวณความคงที่ของ output ได้",
+                 stability_result.get("status") == "completed"
+                 and stability_result.get("metrics", {}).get("stability_score") == 100.0
+                 and stability_result.get("metrics", {}).get("stability_consistent") is True)
+
+    def fail_second_step(command, cwd=None, timeout=commands.TIMEOUT_SECONDS):
+        if command == "git diff --stat":
+            return {"ok": False, "blocked": False, "returncode": 2, "reason": "fixture failure", "output": "failed"}
+        return {"ok": True, "blocked": False, "returncode": 0, "reason": "ok", "output": "clean"}
+
+    with mock.patch.object(commands, "run", side_effect=fail_second_step):
+        failed_task = commands.run_task("repository status")
+    report.check("Reliability: หยุดเมื่อ step ล้มเหลวและเก็บผล failed โดยไม่ทำซ้ำ",
+                 failed_task.get("status") == "failed"
+                 and failed_task.get("executed_steps") == 2
+                 and failed_task.get("successful_steps") == 1)
+
+    with mock.patch.object(commands, "_run_selftest_step", return_value={
+        "ok": True, "blocked": False, "returncode": 0, "reason": "ok",
+        "output": "ผลลัพธ์: ผ่านทั้งหมด 439/439", "output_bytes": 35,
+    }) as selftest_runner:
+        selftest_result = commands.run_task("run tests")
+    report.check("Self-test: executor เรียกเฉพาะ entry point ที่กำหนดและรายงาน exit result",
+                 selftest_result.get("status") == "completed" and selftest_runner.call_count == 1)
+    resource_result = commands.run_task("วัดทรัพยากรเครื่อง")
+    report.check("Resources: วัด process/system ได้โดยไม่รันคำสั่ง shell จากข้อความผู้ใช้",
+                 resource_result.get("status") == "completed"
+                 and resource_result.get("steps", [{}])[0].get("kind") == "resource_snapshot")
+
+    import main as main_for_auto_shell
+    auto_app = main_for_auto_shell.App(
+        db, osiris_context=None, online_research=False,
+        online_google_search=False, online_public_ai=False,
+    )
+    before_auto_calls = len(task_calls)
+    with mock.patch.object(commands, "run", side_effect=fake_task_run):
+        auto_reply, _ = auto_app.handle("/run inspect project")
+    auto_steps = len(task_calls) - before_auto_calls
+    before_plain_shell_calls = len(task_calls)
+    with mock.patch.object(commands, "run", side_effect=fake_task_run):
+        plain_shell_reply, _ = auto_app.handle("/shell inspect project")
+    plain_shell_steps = len(task_calls) - before_plain_shell_calls
+    with mock.patch.object(commands, "run", side_effect=fake_task_run):
+        refusal_reply, _ = auto_app.handle("/shell auto delete files")
+        unclear_reply, _ = auto_app.handle("/shell auto do an unknown thing")
+    metrics_reply, _ = auto_app.handle("/shell metrics")
+    with mock.patch.object(commands, "run", return_value={
+        "ok": False, "blocked": False, "returncode": None,
+        "reason": "missing executable", "output": "",
+    }):
+        shell_error_reply, _ = auto_app.handle("/shell ping example.org")
+    with mock.patch.object(commands, "run", return_value={
+        "ok": True, "blocked": False, "returncode": 0,
+        "reason": "ok", "output": "\x1b[31mclean\x1b[0m\u202e hidden",
+    }):
+        shell_sanitized_reply, _ = auto_app.handle("/shell echo fixture")
+    report.check("CLI: งานอัตโนมัติ/metrics, shell error และ output sanitization ทำงานครบ",
+                 "Auto Shell" in auto_reply
+                 and "Auto Shell" in plain_shell_reply
+                 and "สถิติ Auto Shell" in metrics_reply
+                 and "read-only" in refusal_reply
+                 and "ยังไม่เริ่ม" in unclear_reply
+                 and "missing executable" in shell_error_reply
+                 and "\x1b" not in shell_sanitized_reply
+                 and "\u202e" not in shell_sanitized_reply
+                 and auto_steps == 5
+                 and plain_shell_steps == 5
+                 and len(task_calls) == before_auto_calls + 10)
+
+    # ---------------- 8ค) Offline system support ----------------
+    print("\n[8ค] Offline support: local checks, bundled manuals, troubleshooting and package plans")
+    import offline_support
+
+    with mock.patch.object(offline_support.subprocess, "run", side_effect=AssertionError("offline check ran subprocess")), \
+            mock.patch.object(offline_support.subprocess, "Popen", side_effect=AssertionError("offline check spawned process")):
+        offline_status = offline_support.system_check_text()
+    termux_manual = offline_support.manual_text("termux")
+    windows_manual = offline_support.manual_text("powershell")
+    unknown_manual = offline_support.manual_text("unknown-tool")
+    dpkg_diagnosis = offline_support.diagnose_text("dpkg was interrupted, you must manually run dpkg --configure -a")
+    pip_diagnosis = offline_support.diagnose_text("error: externally-managed-environment")
+    report.check("Offline check: แสดง OS/Python/cache โดยไม่ต้องเรียก network",
+                 "ระบบ:" in offline_status and "Python:" in offline_status
+                 and "แคช/โฟลเดอร์ offline" in offline_status)
+    report.check("Offline manuals: มีคู่มือ Termux/pkg และ Windows PowerShell/winget",
+                 "Termux" in termux_manual and "--no-download" in termux_manual
+                 and "PowerShell" in windows_manual and "winget" in windows_manual)
+    report.check("Offline troubleshooting: จับ dpkg interruption และ PEP 668 ได้",
+                 "dpkg --configure -a" in dpkg_diagnosis
+                 and "virtual environment" in pip_diagnosis)
+    report.check("Offline manuals: หัวข้อที่ไม่รู้จักไม่แสดงคู่มือระบบผิดตัว",
+                 "ไม่พบคู่มือ" in unknown_manual and "powershell" in unknown_manual)
+
+    review_dir = os.path.join(temp_dir, "offline review fixture")
+    os.makedirs(os.path.join(review_dir, "tests"), exist_ok=True)
+    os.makedirs(os.path.join(review_dir, "node_modules", "third-party"), exist_ok=True)
+    os.makedirs(os.path.join(review_dir, "memory"), exist_ok=True)
+    with open(os.path.join(review_dir, "README.md"), "w", encoding="utf-8") as handle:
+        handle.write("Fixture project docs\n")
+    with open(os.path.join(review_dir, "tests", "test_smoke.py"), "w", encoding="utf-8") as handle:
+        handle.write("def test_ok():\n    return True\n")
+    with open(os.path.join(review_dir, "broken.py"), "w", encoding="utf-8") as handle:
+        handle.write("def broken(:\n    pass\n")
+    secret_fixture_value = "a1b2c3d4" + "e5f6g7h8i9"
+    with open(os.path.join(review_dir, "unsafe.py"), "w", encoding="utf-8") as handle:
+        handle.write(
+            "import subprocess\n"
+            "def shared(values=[]):\n    return values\n"
+            "def launch(command):\n    subprocess.run(command, shell=True)\n"
+            "def parse(source):\n    return eval(source)\n"
+            "try:\n    risky()\nexcept Exception:\n    pass\n"
+            f'api_key = "{secret_fixture_value}"\n'
+        )
+    with open(os.path.join(review_dir, "app.js"), "w", encoding="utf-8") as handle:
+        handle.write(
+            "function render(value) {\n"
+            "  element.innerHTML = value;\n"
+            "  eval(value);\n"
+            "  debugger;\n"
+            "  console.log(value);\n"
+            "}\n"
+        )
+    with open(os.path.join(review_dir, "package.json"), "w", encoding="utf-8") as handle:
+        handle.write('{"name":"fixture",}')
+    with open(os.path.join(review_dir, "oversized.py"), "w", encoding="utf-8") as handle:
+        handle.write("#" * (offline_support.MAX_REVIEW_FILE_BYTES + 1))
+    with open(os.path.join(review_dir, "memory", "private.py"), "w", encoding="utf-8") as handle:
+        handle.write("eval(private_secret)\n")
+    with open(os.path.join(review_dir, "node_modules", "third-party", "unsafe.js"), "w", encoding="utf-8") as handle:
+        handle.write("eval(third_party_code)\n")
+    with mock.patch.object(commands, "run", side_effect=AssertionError("offline code review ran shell")):
+        with mock.patch.object(offline_support.subprocess, "run", side_effect=AssertionError("review ran subprocess")):
+            with mock.patch.object(offline_support.subprocess, "Popen", side_effect=AssertionError("review spawned process")):
+                review_result = offline_support.review_project(review_dir)
+                review_text = offline_support.code_review_text(review_dir)
+    review_codes = {item["code"] for item in review_result.get("findings", [])}
+    report.check("Offline code review: Python/JSON syntax, bug/security heuristics พร้อม location และไม่เปิดเผย secret",
+                 review_result.get("ok") is True
+                 and {"PY_SYNTAX", "JSON_SYNTAX", "PY_MUTABLE_DEFAULT", "PY_SHELL_TRUE",
+                      "PY_DYNAMIC_EXEC", "PY_SWALLOWED_EXCEPTION", "POSSIBLE_SECRET",
+                      "JS_INNERHTML", "JS_EVAL", "JS_DEBUGGER"}.issubset(review_codes)
+                 and secret_fixture_value not in review_text
+                 and "unsafe.py:" in review_text)
+    report.check("Offline code review: จำกัดขอบเขต ไม่อ่าน memory/node_modules และให้ roadmap tests/CI/lockfile",
+                 not any("private.py" in item["file"] or "third-party" in item["file"]
+                         for item in review_result.get("findings", []))
+                 and review_result.get("scan_truncated") is False
+                 and review_result.get("skipped_large") == 1
+                 and any("CI" in item for item in review_result.get("recommendations", []))
+                 and any("lockfile" in item for item in review_result.get("recommendations", []))
+                 and "ไม่แก้ไฟล์ให้อัตโนมัติ" in review_text)
+
+    dpkg_repair = offline_support.repair_plan("dpkg was interrupted")
+    venv_repair = offline_support.repair_plan("externally-managed-environment")
+    lock_repair = offline_support.repair_plan("Could not get lock")
+    unknown_repair = offline_support.repair_plan("an unknown error")
+    report.check("Offline repair: สร้าง preview สำหรับ dpkg/venv พร้อมเตือนผลกระทบ ไม่ยกระดับสิทธิ์เอง",
+                 "dpkg --configure -a" in dpkg_repair and "ยังไม่ได้รัน" in dpkg_repair
+                 and "maintainer scripts" in dpkg_repair and "sudo" not in dpkg_repair
+                 and ".venv" in venv_repair and "--break-system-packages" in venv_repair)
+    report.check("Offline repair: lock/อาการที่ไม่รู้จักไม่เดาคำสั่งซ่อม",
+                 "ห้ามลบ lock" in lock_repair and "ไม่มีคำสั่ง" in lock_repair
+                 and "สร้างแผนซ่อมที่ปลอดภัย" in unknown_repair)
+
+    apt_plan = offline_support.package_install_plan("apt", "nano")
+    pkg_plan = offline_support.package_install_plan("pkg", "python")
+    pip_plan = offline_support.package_install_plan("pip", "requests")
+    npm_plan = offline_support.package_install_plan("npm", "lodash")
+    choco_plan = offline_support.package_install_plan("choco", "git")
+    report.check("Offline install plans: apt/pkg/pip/npm/choco จำกัดแหล่ง local/offline และไม่ข้าม prompt ยืนยัน",
+                 "apt-get --no-download install nano" in apt_plan
+                 and "--no-download" in pkg_plan and "--assume-yes" not in apt_plan
+                 and "--isolated" in pip_plan and "--no-index" in pip_plan and "wheelhouse" in pip_plan
+                 and "--offline" in npm_plan and "--ignore-scripts" in npm_plan
+                 and "--source" in choco_plan and "--yes" not in choco_plan
+                 and "ยังไม่ได้รัน" in choco_plan)
+    winget_plan = offline_support.package_install_plan("winget", "Microsoft.VCRedist.2015+.x64")
+    unsafe_package_plan = offline_support.package_install_plan("pip", "requests; whoami")
+    report.check("Offline install: winget ไม่อ้างว่า offline โดยไม่มี local source; package input ปลอดภัย",
+                 "local MSIX/MSI" in winget_plan
+                 and "ไม่รับ option" in unsafe_package_plan
+                 and "คำสั่งติดตั้งอัตโนมัติไม่ได้" in winget_plan
+                 and "\n   winget install" not in winget_plan)
+    with mock.patch.object(offline_support.os, "name", "nt"):
+        with mock.patch.dict(os.environ, {"PSModulePath": "C:/Windows/System32/WindowsPowerShell/v1.0/Modules"}):
+            powershell_command = offline_support._quote_argv([
+                "C:/Program Files/Python/python.exe", "-m", "pip", "it's package",
+            ])
+        with mock.patch.dict(os.environ):
+            os.environ.pop("PSModulePath", None)
+            cmd_command = offline_support._quote_argv([
+                "python", "-m", "pip", "C:/Cache with spaces/wheels",
+            ])
+            unsafe_cmd_command = offline_support._quote_argv([
+                "python", "-m", "pip", "C:/Cache & data/wheels",
+            ])
+    report.check("Offline plans: PowerShell quotes arguments; CMD refuses shell meta-characters in paths",
+                 powershell_command is not None and powershell_command.startswith("& '")
+                 and "'it''s package'" in powershell_command
+                 and cmd_command is not None and '"C:/Cache with spaces/wheels"' in cmd_command
+                 and unsafe_cmd_command is None)
+    with mock.patch.object(commands, "run", side_effect=AssertionError("offline support must not execute shell")):
+        offline_reply, _ = auto_app.handle("/offline check")
+        support_manual_reply, _ = auto_app.handle("/support manual pip")
+        offline_diagnose_reply, _ = auto_app.handle("/offline diagnose ENOTCACHED")
+        offline_repair_reply, _ = auto_app.handle("/offline repair dpkg was interrupted")
+        offline_install_reply, _ = auto_app.handle("/offline install npm lodash")
+        offline_review_reply, _ = auto_app.handle("/offline review " + review_dir)
+        offline_help_reply, _ = auto_app.handle("/help")
+    report.check("CLI: /offline และ /support เปิด check/manual/diagnose/repair/install/review โดยไม่รัน shell",
+                 "ตรวจระบบแบบ offline" in offline_reply
+                 and "pip offline" in support_manual_reply
+                 and "npm cache" in offline_diagnose_reply
+                 and "dpkg --configure -a" in offline_repair_reply
+                 and "ยังไม่ได้รัน" in offline_repair_reply
+                 and "--offline" in offline_install_reply
+                 and "ยังไม่ได้รัน" in offline_install_reply
+                 and "Offline code review" in offline_review_reply
+                 and "[PY_SYNTAX]" in offline_review_reply
+                 and "/offline [check|manual|diagnose|repair|install|review]" in offline_help_reply)
+
     # ---------------- 9) ความจำแชท ----------------
     print("\n[9] ความจำแชท (ชั้นที่ 1)")
     for index in range(30):
@@ -2850,6 +4078,60 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     import hashlib as _hashlib
 
     import supabase_sync
+
+    redirect_request = supabase_sync.urllib.request.Request(
+        "https://example.supabase.co/rest/v1/rpc/test",
+        data=b"{}",
+        method="POST",
+        headers={"apikey": "fixture-key", "Authorization": "Bearer fixture-key"},
+    )
+    redirect_target = supabase_sync._NoRedirectHandler().redirect_request(
+        redirect_request, None, 302, "Found", {}, "https://attacker.invalid/capture",
+    )
+    captured_rpc_request: dict = {}
+
+    class _FixtureResponse:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self):
+            return b"{}"
+
+    class _FixtureOpener:
+        def open(self, request, timeout):
+            captured_rpc_request["url"] = request.full_url
+            captured_rpc_request["headers"] = request.header_items()
+            captured_rpc_request["timeout"] = timeout
+            return _FixtureResponse()
+
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_SUPABASE_URL": "https://example.supabase.co",
+        "AI_AGAIN_SUPABASE_KEY": "fixture-key",
+        "AI_AGAIN_DEVICE_ID": "fixture-device",
+        "AI_AGAIN_DEVICE_TOKEN": "x" * 32,
+    }):
+        with mock.patch.object(
+            supabase_sync.urllib.request, "build_opener", return_value=_FixtureOpener(),
+        ) as build_rpc_opener:
+            rpc_fixture_result = supabase_sync._rpc("ai_again_stats", {})
+            redirect_handler_installed = any(
+                isinstance(handler, supabase_sync._NoRedirectHandler)
+                for handler in build_rpc_opener.call_args.args
+            )
+    captured_headers = {
+        name.casefold(): value for name, value in captured_rpc_request.get("headers", [])
+    }
+    report.check("Transport: Supabase RPC ใช้ no-redirect opener ไม่ส่ง credential headers ต่อไปยัง host อื่น",
+                 redirect_target is None
+                 and redirect_handler_installed
+                 and rpc_fixture_result == {}
+                 and captured_rpc_request.get("url") == "https://example.supabase.co/rest/v1/rpc/ai_again_stats"
+                 and captured_rpc_request.get("timeout") == supabase_sync.TIMEOUT_SECONDS
+                 and captured_headers.get("apikey") == "fixture-key"
+                 and captured_headers.get("authorization") == "Bearer fixture-key")
 
     os.environ.update({
         "AI_AGAIN_SUPABASE_URL": "https://example.supabase.co",
@@ -2953,8 +4235,22 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
                  supabase_sync.pending_count() >= 1 and len(db["knowledge"]["items"]) > 0)
     supabase_sync.save_queue([])
 
-    report.check("ตรวจการตั้งค่า: จับค่าไม่ครบได้",
-                 "configured" in supabase_sync.config_status())
+    valid_cloud_status = supabase_sync.config_status()
+    embedded_url_secret = "URL-EMBEDDED-SECRET-TEST"
+    with mock.patch.dict(os.environ, {
+        "AI_AGAIN_SUPABASE_URL": f"https://user:{embedded_url_secret}@example.supabase.co?token={embedded_url_secret}",
+        "AI_AGAIN_SUPABASE_KEY": "test-key",
+        "AI_AGAIN_DEVICE_ID": "test-device",
+        "AI_AGAIN_DEVICE_TOKEN": "x" * 32,
+    }):
+        invalid_cloud_status = supabase_sync.config_status()
+    report.check("Config: ตรวจ environment URL แบบ root และไม่เผย userinfo/query secrets",
+                 valid_cloud_status.get("configured") is True
+                 and invalid_cloud_status.get("configured") is False
+                 and not invalid_cloud_status.get("url")
+                 and any(item.startswith("AI_AGAIN_SUPABASE_URL")
+                         for item in invalid_cloud_status.get("missing", []))
+                 and embedded_url_secret not in repr(invalid_cloud_status))
     report.check("สร้าง device token ได้ (32 ไบต์)",
                  len(supabase_sync.token_sha256(supabase_sync.generate_device_token())) == 64)
     for name in ("AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY",
@@ -3041,7 +4337,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     import codescan
 
     # --- อ่านไฟล์โค้ดได้ ---
-    report.check("รู้จักไฟล์ .ts", codescan.is_readable("server.ts"))
+    report.check("รู้จักไฟล์เว็บและภาษา source ทั่วไป", all(codescan.is_readable(name) for name in ("server.ts", "main.go", "lib.rs", "app.cs")))
     report.check("รู้จักไฟล์ .json", codescan.is_readable("package.json"))
     report.check("รู้จักไฟล์ .toml", codescan.is_readable("wrangler.toml"))
     report.check("ไม่แตะ lockfile", not codescan.is_readable("package-lock.json"))
@@ -3625,6 +4921,8 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     _run_google_search_suite(temp_dir, report)
     _run_public_ai_suite(temp_dir, report)
     _run_future_media_suite(temp_dir, report)
+    _run_motozmo_suite(temp_dir, report)
+    _run_user_settings_suite(temp_dir, report)
 
 
 def run() -> int:
@@ -3636,6 +4934,8 @@ def run() -> int:
     original_google_setting = os.environ.get("AI_AGAIN_GOOGLE_SEARCH")
     had_public_ai_setting = "AI_AGAIN_PUBLIC_AI" in os.environ
     original_public_ai_setting = os.environ.get("AI_AGAIN_PUBLIC_AI")
+    had_motozmo_setting = "AI_AGAIN_MOTOZMO" in os.environ
+    original_motozmo_setting = os.environ.get("AI_AGAIN_MOTOZMO")
     had_public_image_setting = "AI_AGAIN_PUBLIC_IMAGE" in os.environ
     original_public_image_setting = os.environ.get("AI_AGAIN_PUBLIC_IMAGE")
     had_whisper_bin_setting = "AI_AGAIN_WHISPER_BIN" in os.environ
@@ -3646,6 +4946,7 @@ def run() -> int:
     os.environ["AI_AGAIN_WIKIPEDIA"] = "0"
     os.environ["AI_AGAIN_GOOGLE_SEARCH"] = "0"
     os.environ["AI_AGAIN_PUBLIC_AI"] = "0"
+    os.environ["AI_AGAIN_MOTOZMO"] = "0"
     os.environ["AI_AGAIN_PUBLIC_IMAGE"] = "0"
     os.environ["AI_AGAIN_WHISPER_BIN"] = ""
     os.environ["AI_AGAIN_WHISPER_MODEL"] = ""
@@ -3683,6 +4984,10 @@ def run() -> int:
             os.environ["AI_AGAIN_PUBLIC_AI"] = original_public_ai_setting or ""
         else:
             os.environ.pop("AI_AGAIN_PUBLIC_AI", None)
+        if had_motozmo_setting:
+            os.environ["AI_AGAIN_MOTOZMO"] = original_motozmo_setting or ""
+        else:
+            os.environ.pop("AI_AGAIN_MOTOZMO", None)
         if had_public_image_setting:
             os.environ["AI_AGAIN_PUBLIC_IMAGE"] = original_public_image_setting or ""
         else:

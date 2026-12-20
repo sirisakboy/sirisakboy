@@ -8,7 +8,7 @@ brain.py — สมองกลางของ RCMB (Central Brain)
   ขั้น 1 เข้าใจเจตนา (understand)   — ทักทาย? ถาม? สั่งงาน? เล่าเรื่อง?
   ก่อนค้นความจำ                   — วัน/เวลาจากระบบ และ brief ปัจจุบันที่ตรง intent
   ขั้น 2 ค้นความจำ (recall)         — ค้น knowledge + skills (หลายคำ, ให้คะแนน)
-  ขั้น 3 ฐานพื้นฐาน / Wikipedia / Google — ตอบจากข้อมูลและ excerpt ที่ผ่านกติกา
+  ขั้น 3 ฐานพื้นฐาน / Motozmo (ซ่อมมอเตอร์ไซค์) / Wikipedia / Google — ตอบพร้อมแหล่งที่มา
   ขั้น 4 AI สาธารณะเป็น fallback สุดท้าย — ไม่ส่งประวัติ/ความจำ และไม่บันทึกคำตอบ
 
 หลักการที่ต้องยึด:
@@ -31,6 +31,7 @@ import config as C
 import fundamentals
 import google_search
 import learner
+import motozmo
 import osiris
 import public_ai
 import wikipedia_research
@@ -77,6 +78,7 @@ class Brain:
         online_research: bool = False,
         online_google_search: bool = False,
         online_public_ai: bool = False,
+        online_motozmo: bool = False,
     ):
         self.db = db
         # Ephemeral OSIRIS context loaded when App starts; never written to db.
@@ -85,6 +87,7 @@ class Brain:
         self.online_research = bool(online_research)
         self.online_google_search = bool(online_google_search)
         self.online_public_ai = bool(online_public_ai)
+        self.online_motozmo = bool(online_motozmo)
         self.last_thought: dict = {}
 
     # ==========================================================
@@ -350,6 +353,34 @@ class Brain:
                 self.last_thought = result
                 return result
 
+        # --- คู่มือซ่อมมอเตอร์ไซค์จาก Motozmo (opt-in; local MCP; ไม่บันทึกเป็นคำสอน) ---
+        if (
+            not recall["found"]
+            and self.online_motozmo
+            and motozmo.is_motorcycle_repair_query(text)
+        ):
+            try:
+                motozmo_result = motozmo.research(text, allow_network=True)
+            except Exception:  # noqa: BLE001 — optional source must not stop the assistant
+                motozmo_result = {"status": "unavailable"}
+            motozmo_status = motozmo_result.get("status") if isinstance(motozmo_result, dict) else None
+            if motozmo_status == "found":
+                steps.append("2ค) ไม่พบความรู้เจ้าของ/ฐานพื้นฐาน → ใช้ excerpt จากคู่มือ Motozmo พร้อมเครดิต (ไม่ auto-learn)")
+                result["reply"] = motozmo.format_result(motozmo_result)
+                result["sources"] = [{
+                    "id": f"motozmo:{motozmo_result.get('url', '')}",
+                    "topic": motozmo_result.get("title", ""),
+                    "url": motozmo_result.get("url", ""),
+                    "date": motozmo_result.get("date", ""),
+                    "source": motozmo_result.get("source", motozmo.MOTOZMO_SOURCE),
+                    "evidence_type": motozmo_result.get("evidence_type", "external_article_excerpt"),
+                }]
+                result["topic_hint"] = motozmo_result.get("title", "")
+                self.last_thought = result
+                return result
+            if motozmo_status in {"not_found", "unavailable", "not_configured"}:
+                steps.append("2ค) Motozmo ไม่มีคู่มือที่ใช้ได้/ยังไม่พร้อม → ไปค้น Wikipedia ต่อ")
+
         # --- ค้น Wikipedia แบบไม่ใช้ API key เมื่อยังไม่พบคำตอบคงที่ ---
         wiki_result = None
         if not recall["found"]:
@@ -360,7 +391,7 @@ class Brain:
             wiki_status = wiki_result.get("status") if isinstance(wiki_result, dict) else None
             if wiki_status in {"saved", "updated", "cached", "stale", "not_saved"}:
                 item = wiki_result.get("item") or wiki_result.get("page") or {}
-                steps.append("2ค) ไม่พบในคลังเจ้าของ/ฐานพื้นฐาน → ตรวจและค้น Wikipedia; เก็บเฉพาะผล evergreen ที่ผ่านกฎ")
+                steps.append("2ง) ไม่พบในคลังเจ้าของ/ฐานพื้นฐาน → ตรวจและค้น Wikipedia; เก็บเฉพาะผล evergreen ที่ผ่านกฎ")
                 result["reply"] = wikipedia_research.format_result(wiki_result, text, compact=True)
                 if isinstance(item, dict):
                     result["sources"] = [{
@@ -375,7 +406,7 @@ class Brain:
                 self.last_thought = result
                 return result
             if wiki_status == "ambiguous":
-                steps.append("2ค) Wikipedia พบหลายบทความใกล้เคียง → ยังไม่บันทึก เลือกแหล่งก่อน")
+                steps.append("2ง) Wikipedia พบหลายบทความใกล้เคียง → ยังไม่บันทึก เลือกแหล่งก่อน")
                 result["reply"] = wikipedia_research.format_result(wiki_result, text)
                 result["sources"] = [
                     {"id": f"wikipedia:{page.get('language', '')}:{page.get('pageid', '')}",
@@ -385,17 +416,17 @@ class Brain:
                 self.last_thought = result
                 return result
             if wiki_status == "unsafe_query":
-                steps.append("2ค) คำค้นไม่ปลอดภัย → ไม่ส่งคำค้นออกไปยังผู้ให้บริการ")
+                steps.append("2ง) คำค้นไม่ปลอดภัย → ไม่ส่งคำค้นออกไปยังผู้ให้บริการ")
                 result["reply"] = wikipedia_research.format_result(wiki_result, text)
                 result["topic_hint"] = C.one_line(text, 50)
                 self.last_thought = result
                 return result
             if wiki_status == "expired":
-                steps.append("2ค) สำเนา Wikipedia หมดอายุ → ไม่ใช้ข้อมูลเก่า; ลอง Google Search ต่อ")
+                steps.append("2ง) สำเนา Wikipedia หมดอายุ → ไม่ใช้ข้อมูลเก่า; ลอง Google Search ต่อ")
             if wiki_status == "offline_miss":
-                steps.append("2ค) Wikipedia ไม่มีสำเนา offline ที่ใช้ได้")
+                steps.append("2ง) Wikipedia ไม่มีสำเนา offline ที่ใช้ได้")
             if wiki_status in {"unavailable", "not_found"}:
-                steps.append("2ค) Wikipedia ไม่มีผลที่ผ่านเกณฑ์หรือค้นไม่ได้")
+                steps.append("2ง) Wikipedia ไม่มีผลที่ผ่านเกณฑ์หรือค้นไม่ได้")
 
         # --- ขั้น 3: Google API แล้วอ่านข้อความจากหน้าเว็บผลค้นได้ไม่เกิน 2 หน้า ---
         if not recall["found"]:

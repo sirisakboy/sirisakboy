@@ -45,7 +45,12 @@ CODE_EXT = (
     ".sh", ".bash", ".zsh", ".bat", ".ps1", ".service",
     # มือถือ / เนทีฟ
     ".kts", ".gradle", ".java", ".kt", ".swift", ".xml", ".plist",
-    ".sql", ".graphql", ".gql", ".proto",
+    # Common native/server and framework source
+    ".go", ".rs", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".php",
+    ".rb", ".dart", ".vue", ".svelte", ".astro", ".lua", ".pl", ".pm",
+    ".ex", ".exs", ".scala", ".sc", ".clj", ".cljs", ".cljc", ".r", ".jl",
+    # Infrastructure and schemas
+    ".tf", ".hcl", ".sql", ".graphql", ".gql", ".proto",
     # อื่น ๆ ที่เป็นข้อความ
     ".gitignore", ".gitattributes", ".nvmrc", ".editorconfig",
 )

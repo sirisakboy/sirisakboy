@@ -23,9 +23,11 @@ main.py — จุดเริ่มต้นของ RCMB v2.0.0 (Entry + CLI 
 from __future__ import annotations
 
 import argparse
+import getpass
 import os
 import sys
 import textwrap
+import warnings
 
 # ให้ import ได้ทั้งรันตรง ๆ (python main.py) และ import เป็นโมดูล
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -39,9 +41,12 @@ import ingester
 import isan
 import learner
 import maintenance
+import motozmo
+import offline_support
 import osiris
 import public_ai
 import storage
+import user_settings
 import wikipedia_research
 
 # ---------------------------------------------------------------
@@ -108,6 +113,73 @@ def banner(db: dict) -> None:
 # ตัวจัดการสถานะ (db + brain + session context จาก cache/live OSIRIS)
 # ===============================================================
 _LOAD_OSIRIS_CONTEXT = object()
+_SETTINGS_TOGGLES = {
+    "wiki": "AI_AGAIN_WIKIPEDIA",
+    "wikipedia": "AI_AGAIN_WIKIPEDIA",
+    "วิกิ": "AI_AGAIN_WIKIPEDIA",
+    "google": "AI_AGAIN_GOOGLE_SEARCH",
+    "google-search": "AI_AGAIN_GOOGLE_SEARCH",
+    "deep-search": "AI_AGAIN_GOOGLE_DEEP_SEARCH",
+    "google-deep-search": "AI_AGAIN_GOOGLE_DEEP_SEARCH",
+    "หน้าเว็บ": "AI_AGAIN_GOOGLE_DEEP_SEARCH",
+    "อ่านหน้าเว็บ": "AI_AGAIN_GOOGLE_DEEP_SEARCH",
+    "motozmo": "AI_AGAIN_MOTOZMO",
+    "public-ai": "AI_AGAIN_PUBLIC_AI",
+    "ai": "AI_AGAIN_PUBLIC_AI",
+    "image": "AI_AGAIN_PUBLIC_IMAGE",
+    "public-image": "AI_AGAIN_PUBLIC_IMAGE",
+    "ภาพ": "AI_AGAIN_PUBLIC_IMAGE",
+    "วาดรูป": "AI_AGAIN_PUBLIC_IMAGE",
+}
+_SETTINGS_TOGGLE_LABELS = {
+    "AI_AGAIN_WIKIPEDIA": "ค้น Wikipedia",
+    "AI_AGAIN_GOOGLE_SEARCH": "Google Search snippets",
+    "AI_AGAIN_GOOGLE_DEEP_SEARCH": "อ่านข้อความหน้าเว็บผลค้น Google",
+    "AI_AGAIN_MOTOZMO": "Motozmo motorcycle repair (opt-in)",
+    "AI_AGAIN_PUBLIC_AI": "AI Horde public chat (opt-in)",
+    "AI_AGAIN_PUBLIC_IMAGE": "AI Horde image generation (opt-in)",
+}
+_SETTINGS_VALUES = {
+    "google-key": "GOOGLE_API_KEY",
+    "google-api-key": "GOOGLE_API_KEY",
+    "google-cse": "GOOGLE_CSE_ID",
+    "google-cse-id": "GOOGLE_CSE_ID",
+    "supabase-url": "AI_AGAIN_SUPABASE_URL",
+    "supabase-key": "AI_AGAIN_SUPABASE_KEY",
+    "supabase-publishable-key": "AI_AGAIN_SUPABASE_KEY",
+    "device-id": "AI_AGAIN_DEVICE_ID",
+    "device-token": "AI_AGAIN_DEVICE_TOKEN",
+    "whisper-bin": "AI_AGAIN_WHISPER_BIN",
+    "whisper-model": "AI_AGAIN_WHISPER_MODEL",
+    "motozmo-server": "AI_AGAIN_MOTOZMO_SERVER",
+    "motozmo-node": "AI_AGAIN_MOTOZMO_NODE",
+    "osiris-url": "AI_AGAIN_OSIRIS_URL",
+}
+_SETTINGS_VALUES.update(
+    {
+        key.casefold().replace("_", "-"): key
+        for key in user_settings.ALLOWED_KEYS
+        if key not in user_settings.TOGGLE_DEFAULTS
+    }
+)
+_SETTINGS_LABELS = {
+    "GOOGLE_API_KEY": "Google API key",
+    "GOOGLE_CSE_ID": "Google CSE ID",
+    "AI_AGAIN_SUPABASE_URL": "Supabase URL",
+    "AI_AGAIN_SUPABASE_KEY": "Supabase publishable key",
+    "AI_AGAIN_DEVICE_ID": "Supabase device ID",
+    "AI_AGAIN_DEVICE_TOKEN": "Supabase device token",
+    "AI_AGAIN_WHISPER_BIN": "whisper.cpp executable path",
+    "AI_AGAIN_WHISPER_MODEL": "whisper.cpp model path",
+    "AI_AGAIN_MOTOZMO_SERVER": "Motozmo MCP server.js path",
+    "AI_AGAIN_MOTOZMO_NODE": "Node.js executable",
+    "AI_AGAIN_OSIRIS_URL": "OSIRIS public map URL",
+}
+
+
+def _settings_token(value: str) -> str:
+    """Normalize menu names without interpreting any supplied setting value."""
+    return "-".join(str(value or "").strip().casefold().replace("_", "-").split())
 
 
 class App:
@@ -118,8 +190,14 @@ class App:
         online_research: bool | None = None,
         online_google_search: bool | None = None,
         online_public_ai: bool | None = None,
+        online_motozmo: bool | None = None,
     ):
         self.db = db
+        self.settings_load_error = ""
+        try:
+            user_settings.load(C.MEMORY_DIR)
+        except user_settings.SettingsError:
+            self.settings_load_error = "อ่าน settings.local ไม่ได้หรือรูปแบบไม่ถูกต้อง"
         if online_research is None:
             online_research = os.environ.get("AI_AGAIN_WIKIPEDIA", "1").strip().casefold() not in {
                 "0", "false", "off", "no",
@@ -128,9 +206,12 @@ class App:
             online_google_search = google_search.is_enabled()
         if online_public_ai is None:
             online_public_ai = public_ai.is_enabled()
+        if online_motozmo is None:
+            online_motozmo = motozmo.is_enabled()
         self.online_research = bool(online_research)
         self.online_google_search = bool(online_google_search)
         self.online_public_ai = bool(online_public_ai)
+        self.online_motozmo = bool(online_motozmo)
         if osiris_context is _LOAD_OSIRIS_CONTEXT:
             try:
                 # Load cached/fresh briefs and the selected public map layers once at startup.
@@ -144,6 +225,7 @@ class App:
             online_research=self.online_research,
             online_google_search=self.online_google_search,
             online_public_ai=self.online_public_ai,
+            online_motozmo=self.online_motozmo,
         )
 
     # ---------- บันทึก ----------
@@ -252,7 +334,9 @@ class App:
                 ("/วิกิ รีเฟรช [คำถาม]", "ค้นแหล่งออนไลน์ใหม่แทน/อัปเดตสำเนา offline"),
                 ("/wiki [question]", "alias ภาษาอังกฤษสำหรับค้น Wikipedia"),
                 ("/วิกิ สถานะ", "ดูจำนวนสำเนา offline ที่ใช้ได้/หมดอายุ"),
+                ("/ตั้งค่า", "ดูสถานะ; เปิด/ปิดแหล่ง; ตั้ง/ล้าง keys ด้วย prompt ซ่อนการพิมพ์ เช่น /ตั้งค่า ตั้ง google-key"),
                 ("Google Search", "อ่าน title/snippet และข้อความจากหน้า HTTPS ผลค้นไม่เกิน 2 หน้า พร้อม citations; บันทึกผล evergreen อัตโนมัติเมื่อเปิดใช้"),
+                ("Motozmo (opt-in)", "ค้นคู่มือซ่อมมอเตอร์ไซค์ผ่าน local MCP เมื่อไม่พบความรู้เจ้าของ; อ้างลิงก์และไม่บันทึกเป็นคำสอน"),
                 ("AI สาธารณะ (opt-in)", "แชต/เนื้อเพลงผ่าน AI Horde; ปิดเป็นค่าเริ่มต้น, ส่งข้อความไปบริการ/worker ภายนอก และไม่บันทึกคำตอบ"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
                 ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
@@ -296,7 +380,10 @@ class App:
             ("🛡️ อื่น ๆ", [
                 ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
                 ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ RCMB สร้างเอง"),
-                ("/shell [คำสั่ง]", "รันคำสั่ง shell ที่อยู่ใน whitelist; rm ทั่วไปยังถูกบล็อก"),
+                ("/offline [check|manual|diagnose|repair|install|review]", "ตรวจระบบ/เปิดคู่มือ/วิเคราะห์ซ่อม ติดตั้ง หรือ review source แบบ offline; ไม่รันคำสั่งหรือแก้ไฟล์ให้"),
+                ("/shell [คำสั่ง]", "รัน shell เดี่ยวใน whitelist; ภาษาคนจะเข้าแผนอัตโนมัติ read-only ที่รู้จัก"),
+                ("/shell auto [งาน] หรือ /run [งาน]", "วางแผน/รันงานที่มั่นใจโดยไม่ถามซ้ำ; มีงบเวลาและรายงานผล/CPU/RAM"),
+                ("/shell metrics", "ดูอัตราสำเร็จ เวลา CPU/RAM ของงานอัตโนมัติย้อนหลัง"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
@@ -1028,20 +1115,151 @@ class App:
                 lines.append(f"   • {key}: {value}")
         return "\n".join(lines), False
 
-    # ---------------- คำสั่ง: /shell ----------------
+    # ---------------- คำสั่ง: /shell และ autonomous task runner ----------------
+    def _format_shell_task_result(self, result: dict) -> str:
+        status = result.get("status", "failed")
+        if status == "needs_clarification":
+            return (
+                "ยังไม่เริ่มครับ — เป้าหมายยังไม่ตรงกับแผน read-only ที่มั่นใจพอ\n"
+                "ใช้ได้เลย: /shell auto ตรวจสถานะ repo | /shell auto สำรวจโปรเจกต์ | "
+                "/shell auto ทดสอบระบบ | /shell auto วัดทรัพยากร | /shell auto ทดสอบเสถียรภาพ\n"
+                "งานที่ต้องแก้/ลบ/ติดตั้ง/ส่งข้อมูลจะไม่ถูกรันอัตโนมัติครับ"
+            )
+        if status == "blocked":
+            reason = result.get("reason")
+            if reason == "autonomous_mode_is_read_only":
+                return "🚫 ยังไม่รันครับ — Auto Shell ทำได้เฉพาะงานตรวจสอบแบบ read-only; งานแก้ไข/ลบ/ติดตั้งต้องใช้คำสั่งเฉพาะที่มีการยืนยัน"
+            if reason == "goal_too_long":
+                return "🚫 เป้าหมายยาวเกินกำหนด; สรุปงานให้สั้นและชัดอีกครั้งครับ"
+            return "🚫 แผนถูกบล็อกโดยขีดจำกัดความปลอดภัยครับ"
+
+        state_label = {
+            "completed": "✅ เสร็จ",
+            "failed": "⚠️ หยุดเมื่อขั้นตอนล้มเหลว",
+            "unstable": "🟡 คำสั่งสำเร็จแต่ผลซ้ำไม่คงที่",
+            "budget_exceeded": "⏱️ หยุดเมื่อครบงบเวลา",
+        }.get(status, status)
+        lines = [
+            f"🤖 Auto Shell: {result.get('label', 'งานตรวจสอบ')} — {state_label}",
+            f"   แผนตรงกับเป้าหมาย {result.get('confidence', 0.0) * 100:.0f}% · "
+            f"ทำสำเร็จ {result.get('successful_steps', 0)}/{result.get('planned_steps', 0)} ขั้น",
+        ]
+        for step in result.get("steps", []):
+            marker = "✅" if step.get("ok") else ("🚫" if step.get("blocked") else "❌")
+            lines.append(f"   {marker} {step.get('label', 'ขั้นตอน')} · {step.get('duration_seconds', 0):.3f}s")
+            output = str(step.get("output") or "").strip()
+            if output:
+                lines.extend("      " + line for line in output[:1200].splitlines()[:12])
+            if not step.get("ok") and step.get("reason"):
+                lines.append(f"      เหตุผล: {C.one_line(step['reason'], 120)}")
+        metrics = result.get("metrics") or {}
+        lines.append("")
+        lines.append(
+            f"📈 เวลา {metrics.get('elapsed_seconds', 0):.3f}s · "
+            f"CPU โดยประมาณ {metrics.get('cpu_core_percent', 0) or 0:.1f}% ของ 1 core · "
+            f"output {metrics.get('output_bytes', 0)} bytes"
+        )
+        if metrics.get("process_peak_rss_mb") is not None:
+            lines.append(f"   RAM process high-water {metrics['process_peak_rss_mb']:.1f} MiB (ค่าสะสม ไม่ใช่ delta ของงานนี้)")
+        if metrics.get("child_peak_rss_mb") is not None:
+            lines.append(f"   RAM child high-water {metrics['child_peak_rss_mb']:.1f} MiB")
+        resource_values = []
+        if metrics.get("memory_available_mb") is not None:
+            resource_values.append(f"RAM เครื่องว่าง {metrics['memory_available_mb']:.0f} MiB")
+        if metrics.get("load_1m") is not None:
+            resource_values.append(f"load 1m {metrics['load_1m']:.2f}")
+        if metrics.get("disk_free_mb") is not None:
+            resource_values.append(f"disk ว่าง {metrics['disk_free_mb']:.0f} MiB")
+        if resource_values:
+            lines.append("   ภาพระบบหลังงาน: " + " · ".join(resource_values))
+        if metrics.get("stability_score") is not None:
+            lines.append(f"   ผลซ้ำคงที่ {metrics['stability_score']:.1f}%")
+        lines.append("   สรุปสถิติย้อนหลัง: /shell metrics")
+        return "\n".join(lines)
+
+    def cmd_offline(self, arg: str = "") -> tuple[str, bool]:
+        """Offline-only checks, manuals, repair/install previews and static code review."""
+        text = str(arg or "").strip()
+        if not text:
+            return offline_support.offline_menu_text(), False
+        action, separator, rest = text.partition(" ")
+        action = action.casefold()
+        rest = rest.strip() if separator else ""
+
+        if action in {"check", "ตรวจ", "เช็ค", "สถานะ", "status"}:
+            return offline_support.system_check_text(), False
+        if action in {"manual", "คู่มือ", "help", "วิธีใช้"}:
+            return offline_support.manual_text(rest), False
+        if action in {"diagnose", "troubleshoot", "analyze", "วิเคราะห์", "แก้ปัญหา"}:
+            return offline_support.diagnose_text(rest), False
+        if action in {"repair", "fix", "ซ่อม", "ซ่อมแซม"}:
+            return offline_support.repair_plan(rest), False
+        if action in {"review", "code", "ตรวจโค้ด", "รีวิว"}:
+            return offline_support.code_review_text(rest), False
+        if action in {"install", "ติดตั้ง"}:
+            fields = rest.split(None, 1)
+            if len(fields) != 2:
+                return (
+                    "รูปแบบ: /offline install <apt|pkg|pip|npm|choco|winget> <package>\n"
+                    "จะแสดงคำสั่ง offline ให้ตรวจและรันเองเท่านั้น; ไม่ติดตั้งให้อัตโนมัติครับ",
+                    False,
+                )
+            return offline_support.package_install_plan(fields[0], fields[1]), False
+        return (
+            "ไม่รู้จักหัวข้อครับ ใช้ /offline check, /offline manual <ระบบ>, "
+            "/offline diagnose <error>, /offline repair <error>, /offline install <manager> <package> "
+            "หรือ /offline review [โฟลเดอร์]",
+            False,
+        )
+
     def cmd_shell(self, arg: str) -> tuple[str, bool]:
-        if not arg:
-            return commands.policy_text() + "\n\nพิมพ์: /shell [คำสั่ง] เช่น /shell ls -la", False
-        result = commands.run(arg)
-        if result["blocked"]:
+        text = str(arg or "").strip()
+        if not text:
+            return (
+                commands.policy_text()
+                + "\n\nคำสั่งเดี่ยว: /shell ls -la"
+                + "\nงานอัตโนมัติ: /shell auto [เป้าหมาย] เช่น ตรวจสถานะ repo, สำรวจโปรเจกต์, ทดสอบระบบ, วัดทรัพยากร"
+                + "\nสถิติ: /shell metrics",
+                False,
+            )
+        head, separator, rest = text.partition(" ")
+        head_key = head.casefold()
+        if head_key in {"metrics", "metric", "stats", "สถิติ", "วัดผล"}:
+            return commands.task_metrics_text(), False
+        if head_key in {"auto", "agent", "task", "งาน", "อัตโนมัติ"}:
+            if not separator or not rest.strip():
+                return "ระบุเป้าหมายครับ เช่น /shell auto ตรวจสถานะ repo หรือ /shell auto ทดสอบระบบ", False
+            return self._format_shell_task_result(commands.run_task(rest.strip())), False
+
+        allowed, _reason = commands.check_command(text)
+        if allowed:
+            result = commands.run(text)
+            if result.get("blocked"):
+                return f"🚫 บล็อกครับพี่: {result.get('reason', 'คำสั่งไม่ผ่านนโยบาย')}", False
+            display_command = commands.clean_task_output(text, limit=500)
+            output = commands.clean_task_output(
+                result.get("output", ""), limit=commands.MAX_OUTPUT_BYTES,
+            )
+            lines = [f"$ {display_command}"]
+            if output:
+                lines.append(output)
+            elif result.get("ok"):
+                lines.append("(ไม่มีผลลัพธ์)")
+            if not result.get("ok"):
+                reason = commands.clean_task_output(
+                    result.get("reason") or "รันคำสั่งไม่สำเร็จ", limit=512,
+                )
+                if reason == "ok" and result.get("returncode") not in (None, 0):
+                    reason = f"จบด้วยรหัส {result['returncode']}"
+                lines.append(f"⚠️ {C.one_line(reason, 160)}")
+            return "\n".join(lines), False
+        if commands.is_shell_command_attempt(text):
+            result = commands.run(text)
             message = f"🚫 บล็อกครับพี่: {result['reason']}"
             if "rm -rf /" in result["reason"]:
                 message += "\n   ถ้าต้องการล้าง temp ที่ RCMB สร้าง ใช้ /cleanup ดูรายการ แล้ว /cleanup ยืนยันครับ"
             return message, False
-        if result.get("returncode") not in (0, None) and not result["output"]:
-            return f"⚠️ คำสั่งจบด้วยรหัส {result['returncode']}: {result['reason']}", False
-        output = result["output"] or "(ไม่มีผลลัพธ์)"
-        return f"$ {arg}\n{output}", False
+        return self._format_shell_task_result(commands.run_task(text)), False
 
     def cmd_policy(self, arg: str = "") -> tuple[str, bool]:
         return commands.policy_text(), False
@@ -2092,6 +2310,198 @@ class App:
         lines.append(f"   หาแผนที่: /อีซียู หา {path}")
         return "\n".join(lines), False
 
+    def _refresh_online_settings(self, changed_key: str) -> None:
+        """Apply only the selected toggle so explicit App overrides remain intact."""
+        attributes = {
+            "AI_AGAIN_WIKIPEDIA": "online_research",
+            "AI_AGAIN_GOOGLE_SEARCH": "online_google_search",
+            "AI_AGAIN_PUBLIC_AI": "online_public_ai",
+            "AI_AGAIN_MOTOZMO": "online_motozmo",
+        }
+        attribute = attributes.get(changed_key)
+        if attribute is None:
+            return
+        enabled = user_settings.effective_toggle(changed_key)
+        setattr(self, attribute, enabled)
+        setattr(self.brain, attribute, enabled)
+
+    def _settings_menu(self) -> tuple[str, bool]:
+        lines = [
+            "⚙️ ตั้งค่า RCMB (เก็บใน memory/settings.local ของเครื่องนี้)",
+            "คีย์/โทเคนจะแสดงเพียงสถานะตั้งแล้ว/ยังไม่ตั้ง — ไม่แสดงค่าจริง",
+            "ไฟล์ local ไม่ได้เข้ารหัส; จำกัด permission เท่าที่ระบบรองรับและปกป้องเครื่อง/backup ด้วยครับ",
+        ]
+        if self.settings_load_error:
+            lines.append("⚠️ อ่าน settings.local เดิมไม่ได้หรือรูปแบบไม่ถูกต้อง; ตรวจไฟล์ในเครื่องก่อนแก้ค่า")
+
+        lines.extend(["", "แหล่งข้อมูล:"])
+        for key, label in _SETTINGS_TOGGLE_LABELS.items():
+            state = "เปิด" if user_settings.effective_toggle(key) else "ปิด"
+            if key == "AI_AGAIN_MOTOZMO":
+                detail = " — ต้องเปิดเอง; ใช้ local MCP เฉพาะงานซ่อม/บำรุง"
+            elif key == "AI_AGAIN_PUBLIC_AI":
+                detail = " — ส่งคำถามปัจจุบันไปบริการ/worker ภายนอก"
+            elif key == "AI_AGAIN_PUBLIC_IMAGE":
+                detail = " — prompt ภาพส่งไปบริการภายนอก"
+            elif key == "AI_AGAIN_GOOGLE_DEEP_SEARCH":
+                detail = " — แยกจากการค้น snippets"
+            else:
+                detail = ""
+            lines.append(f"   • {label}: {state}{detail}")
+
+        lines.extend(["", "คีย์/ค่าการเชื่อมต่อ:"])
+        value_order = (
+            "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "AI_AGAIN_SUPABASE_URL",
+            "AI_AGAIN_SUPABASE_KEY", "AI_AGAIN_DEVICE_ID", "AI_AGAIN_DEVICE_TOKEN",
+            "AI_AGAIN_WHISPER_BIN", "AI_AGAIN_WHISPER_MODEL",
+            "AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE", "AI_AGAIN_OSIRIS_URL",
+        )
+        for key in value_order:
+            configured = user_settings.is_set(key)
+            if user_settings.is_secret(key):
+                state = "ตั้งแล้ว (ซ่อนค่า)" if configured else "ยังไม่ตั้ง"
+            elif key == "AI_AGAIN_OSIRIS_URL" and not configured:
+                state = "ไม่ได้ override (ใช้ค่าเริ่มต้น)"
+            else:
+                state = "ตั้งแล้ว" if configured else "ยังไม่ตั้ง"
+            lines.append(f"   • {_SETTINGS_LABELS[key]}: {state}")
+
+        lines.extend([
+            "",
+            "คำสั่ง:",
+            "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image>",
+            "   /ตั้งค่า ปิด <ชื่อแหล่ง>",
+            "   /ตั้งค่า ตั้ง <google-key|google-cse-id|supabase-url|supabase-key|device-id|device-token|whisper-bin|whisper-model|motozmo-server|motozmo-node|osiris-url>",
+            "   /ตั้งค่า ล้าง <ชื่อค่า>  — ลบเฉพาะค่าที่บันทึกในเครื่อง",
+            "การตั้ง key ใช้ prompt ที่ซ่อนการพิมพ์; ห้ามใส่ค่าต่อท้ายคำสั่งหรือส่ง key ในแชต",
+            "ค่าใน environment ของ shell มีสิทธิ์เหนือค่าที่บันทึกไว้เมื่อเริ่มโปรแกรมใหม่",
+        ])
+        return "\n".join(lines), False
+
+    def _settings_error(self, exc: user_settings.SettingsError) -> str:
+        messages = {
+            "invalid_value": "รูปแบบค่าไม่ถูกต้อง; ตรวจ URL/ความยาว แล้วลองใหม่ครับ (ค่าที่พิมพ์ไม่ถูกแสดง)",
+            "invalid_settings": "ไฟล์ settings.local อ่านไม่ได้หรือมีรูปแบบไม่ถูกต้อง; ยังไม่ได้บันทึกค่า",
+            "unknown_key": "ไม่รู้จักชื่อนี้ ดูรายการที่รองรับด้วย /ตั้งค่า ครับ",
+            "settings_io": "บันทึก settings.local ไม่สำเร็จ; ตรวจสิทธิ์เขียนในโฟลเดอร์ memory",
+        }
+        return messages.get(exc.code, "จัดการการตั้งค่าไม่สำเร็จครับ")
+
+    def _settings_toggle_key(self, value: str) -> str | None:
+        token = _settings_token(value)
+        aliases = {_settings_token(key): key for key in user_settings.TOGGLE_DEFAULTS}
+        return _SETTINGS_TOGGLES.get(token) or aliases.get(token)
+
+    def _settings_value_key(self, value: str) -> str | None:
+        return _SETTINGS_VALUES.get(_settings_token(value))
+
+    def _set_settings_toggle(self, key: str, enabled: bool) -> tuple[str, bool]:
+        try:
+            user_settings.set_value(key, "1" if enabled else "0", C.MEMORY_DIR)
+        except user_settings.SettingsError as exc:
+            return self._settings_error(exc), False
+        self.settings_load_error = ""
+        self._refresh_online_settings(key)
+        if key == "AI_AGAIN_MOTOZMO" and not enabled:
+            motozmo.close()
+        state = "เปิด" if enabled else "ปิด"
+        message = f"บันทึกแล้ว: {_SETTINGS_TOGGLE_LABELS[key]} {state} ครับ"
+        if enabled and key == "AI_AGAIN_PUBLIC_AI":
+            message += "\n⚠️ คำถามปัจจุบันจะถูกส่งไปบริการและ worker ภายนอก; อย่าส่งข้อมูลลับ"
+        elif enabled and key == "AI_AGAIN_PUBLIC_IMAGE":
+            message += "\n⚠️ prompt ภาพถูกส่งไปบริการภาพภายนอก; อย่าใช้ prompt ที่มีข้อมูลลับ"
+        elif enabled and key == "AI_AGAIN_MOTOZMO":
+            message += "\nต้องติดตั้ง Node.js 20+/แพ็กเกจ MCP ในเครื่องก่อน; ระบบยังจำกัดไว้เฉพาะคำถามซ่อม/บำรุง"
+        return message, False
+
+    def _prompt_settings_value(self, key: str) -> tuple[str, bool]:
+        if not getattr(sys.stdin, "isatty", lambda: False)():
+            return (
+                "รับค่าได้เฉพาะใน terminal แบบโต้ตอบ เพื่อซ่อนการพิมพ์ครับ; "
+                "เปิด `python main.py` แล้วใช้ /ตั้งค่า ตั้ง "
+                + _settings_token(key).replace("-", "_")
+                + " (ห้ามใส่ key ใน command line)",
+                False,
+            )
+        prompt = f"{_SETTINGS_LABELS[key]} (พิมพ์แบบซ่อน; Enter เพื่อยกเลิก): "
+        try:
+            with warnings.catch_warnings():
+                # Treat getpass's echo-enabled fallback as a hard failure; never read a key visibly.
+                warnings.simplefilter("error", getpass.GetPassWarning)
+                value = getpass.getpass(prompt)
+        except getpass.GetPassWarning:
+            return "terminal นี้ซ่อนการพิมพ์ไม่ได้; ไม่ได้บันทึกค่า ลองใช้ terminal ปกติครับ", False
+        except (EOFError, OSError, KeyboardInterrupt):
+            return "ยกเลิกการตั้งค่าแล้วครับ; ไม่ได้บันทึกค่า", False
+        if not value.strip():
+            return "ยกเลิกการตั้งค่าแล้วครับ; ไม่ได้บันทึกค่า", False
+        try:
+            user_settings.set_value(key, value, C.MEMORY_DIR)
+        except user_settings.SettingsError as exc:
+            return self._settings_error(exc), False
+        self.settings_load_error = ""
+        if key in {"AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE"}:
+            motozmo.close()
+        message = f"บันทึก {_SETTINGS_LABELS[key]} แล้วครับ (จะไม่แสดงค่าจริง)"
+        if key == "AI_AGAIN_OSIRIS_URL":
+            message += "\nค่า URL จะมีผลกับ OSIRIS snapshot เมื่อเริ่ม session ใหม่ครับ"
+        return message, False
+
+    def _clear_settings_value(self, key: str) -> tuple[str, bool]:
+        try:
+            removed = user_settings.clear_value(key, C.MEMORY_DIR)
+        except user_settings.SettingsError as exc:
+            return self._settings_error(exc), False
+        self.settings_load_error = ""
+        if key in {"AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE"}:
+            motozmo.close()
+        if not removed:
+            message = f"ไม่มีค่า local ของ {_SETTINGS_LABELS[key]} ให้ลบ; ค่า environment เดิมไม่ได้เปลี่ยนครับ"
+        else:
+            message = f"ลบค่า local ของ {_SETTINGS_LABELS[key]} แล้วครับ (ค่า environment ของ shell เดิมยังมีสิทธิ์เหนือกว่า)"
+        if key == "AI_AGAIN_OSIRIS_URL":
+            message += "\nค่า URL จะมีผลกับ OSIRIS snapshot เมื่อเริ่ม session ใหม่ครับ"
+        return message, False
+
+    def cmd_settings(self, arg: str = "") -> tuple[str, bool]:
+        """Show source settings or edit an allowlisted setting through a hidden prompt."""
+        text = str(arg or "").strip()
+        if not text:
+            return self._settings_menu()
+        action, separator, rest = text.partition(" ")
+        action_key = _settings_token(action)
+        rest = rest.strip() if separator else ""
+        if action_key in {"status", "show", "list", "menu", "help", "สถานะ", "ดู", "รายการ", "ช่วยเหลือ"}:
+            return self._settings_menu()
+
+        if action_key in {"เปิด", "enable", "on", "เปิดใช้"}:
+            key = self._settings_toggle_key(rest)
+            if not key:
+                return "ระบุแหล่งที่ต้องการเปิด: /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image> ครับ", False
+            return self._set_settings_toggle(key, True)
+        if action_key in {"ปิด", "disable", "off", "ปิดใช้"}:
+            key = self._settings_toggle_key(rest)
+            if not key:
+                return "ระบุแหล่งที่ต้องการปิด: /ตั้งค่า ปิด <wiki|google|deep-search|motozmo|public-ai|image> ครับ", False
+            return self._set_settings_toggle(key, False)
+        if action_key in {"ตั้ง", "set", "configure", "config"}:
+            key = self._settings_value_key(rest)
+            if not key:
+                return "ระบุชื่อ setting เท่านั้น; ค่าจะถูกถามแบบซ่อน เช่น /ตั้งค่า ตั้ง google-key ครับ", False
+            return self._prompt_settings_value(key)
+        if action_key in {"ล้าง", "ลบ", "clear", "unset", "remove"}:
+            key = self._settings_value_key(rest)
+            if not key:
+                return "ระบุชื่อค่า เช่น /ตั้งค่า ล้าง google-key ครับ", False
+            return self._clear_settings_value(key)
+
+        # Also accept `/ตั้งค่า motozmo เปิด` and the reverse `... ปิด` form.
+        key = self._settings_toggle_key(action)
+        state = _settings_token(rest)
+        if key and state in {"เปิด", "on", "enable", "เปิดใช้", "ปิด", "off", "disable", "ปิดใช้"}:
+            return self._set_settings_toggle(key, state in {"เปิด", "on", "enable", "เปิดใช้"})
+        return "พิมพ์ /ตั้งค่า เพื่อดูเมนู หรือใช้ เปิด/ปิด/ตั้ง/ล้าง ตามตัวอย่างครับ", False
+
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
 
@@ -2122,10 +2532,18 @@ class App:
             lines.append("   🟡 opt-in แล้ว — AI Horde สาธารณะ (ตรวจโมเดล/คิวเมื่อใช้; fallback สุดท้าย)")
         else:
             lines.append("   ⏸️ ปิดอยู่ — AI สาธารณะ (ค่าเริ่มต้น; ตั้ง AI_AGAIN_PUBLIC_AI=1 เพื่อ opt-in)")
+        moto_status = motozmo.config_status()
+        if moto_status["status"] == "ready":
+            lines.append("   ✅ พร้อม — Motozmo motorcycle repair (local MCP; ใช้เฉพาะคำถามซ่อม/บำรุง)")
+        elif moto_status["status"] == "opt_in_required":
+            lines.append("   ⏸️ ปิดอยู่ — Motozmo motorcycle repair (ค่าเริ่มต้น; ตั้ง AI_AGAIN_MOTOZMO=1 หลังติดตั้ง)")
+        else:
+            lines.append(f"   ⏳ ยังไม่พร้อม — Motozmo motorcycle repair ({moto_status['detail']})")
         lines.append("")
         lines.append("   ใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์, /แต่งเพลง (offline)")
         lines.append("   /เสียง เป็น local-only เมื่อมี whisper.cpp + model; /วาดรูป ต้อง opt-in แยก")
-        lines.append("   ตั้งค่า Google Search ด้วย environment ของเครื่องเท่านั้น; ห้ามส่ง API key ในแชต")
+        lines.append("   ตั้ง API keys/แหล่งข้อมูลได้ด้วย /ตั้งค่า; ค่าจริงจะไม่แสดงและห้ามส่ง key ในแชต")
+        lines.append("   Motozmo ทำงานเป็น Node local MCP; คำค้นไม่ส่งไปเว็บ Motozmo และ excerpt จะไม่ถูกบันทึกเป็นคำสอน")
         lines.append("   AI สาธารณะจะส่งคำถามปัจจุบันไปยังบริการภายนอกและ worker ชุมชน; อย่าส่งข้อมูลลับ")
         lines.append("   นโยบาย privacy ที่ตรวจพบยังไม่ระบุ retention ชัดเจนสำหรับ text/chat prompts; ดู README ก่อน opt-in")
         lines.append("   ภาพ anonymous อาจถูกแชร์เพื่อปรับปรุงชุดข้อมูลตาม API ของ Horde; อย่าส่ง prompt ลับ")
@@ -2316,6 +2734,9 @@ COMMANDS = {
     "วิกิ": App.cmd_wikipedia,
     "wiki": App.cmd_wikipedia,
     "wikipedia": App.cmd_wikipedia,
+    "ตั้งค่า": App.cmd_settings,
+    "settings": App.cmd_settings,
+    "config": App.cmd_settings,
     # ค้นความจำ
     "ถาม": App.cmd_ask,
     "ask": App.cmd_ask,
@@ -2356,7 +2777,12 @@ COMMANDS = {
     "think": App.cmd_think,
     "cleanup": App.cmd_cleanup,
     "ล้างชั่วคราว": App.cmd_cleanup,
+    "offline": App.cmd_offline,
+    "support": App.cmd_offline,
+    "system": App.cmd_offline,
+    "ระบบ": App.cmd_offline,
     "shell": App.cmd_shell,
+    "run": App.cmd_shell,
     "รัน": App.cmd_shell,
     "นโยบาย": App.cmd_policy,
     "policy": App.cmd_policy,
@@ -2478,7 +2904,10 @@ def run_cli(db: dict) -> int:
                 return 0
             say("")
     finally:
-        app.save_all()
+        try:
+            app.save_all()
+        finally:
+            motozmo.close()
 
 
 # ===============================================================
@@ -2486,10 +2915,13 @@ def run_cli(db: dict) -> int:
 # ===============================================================
 def run_once(db: dict, text: str) -> int:
     app = App(db)
-    reply, _ = app.handle(text)
-    ai_say(reply)
-    app.save_all()
-    return 0
+    try:
+        reply, _ = app.handle(text)
+        ai_say(reply)
+        app.save_all()
+        return 0
+    finally:
+        motozmo.close()
 
 
 def run_selftest(db: dict) -> int:

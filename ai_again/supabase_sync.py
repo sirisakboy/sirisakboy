@@ -31,8 +31,10 @@ import json
 import os
 import secrets
 import ssl
+import unicodedata
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 
 import config as C
 import storage
@@ -51,17 +53,40 @@ _ENV_TOKEN = "AI_AGAIN_DEVICE_TOKEN"
 # 1) การตั้งค่า
 # ==============================================================
 def config_status() -> dict:
-    """ตรวจว่าตั้งค่าครบหรือยัง (ไม่โชว์ค่าจริงของ token)"""
-    url = (os.environ.get(_ENV_URL) or "").strip().rstrip("/")
+    """ตรวจว่าตั้งค่าครบหรือยัง โดยไม่คืน token หรือ URL ที่ฝังข้อมูลลับ"""
+    raw_url = (os.environ.get(_ENV_URL) or "").strip()
     key = (os.environ.get(_ENV_KEY) or "").strip()
     device = (os.environ.get(_ENV_DEVICE) or "").strip()
     token = (os.environ.get(_ENV_TOKEN) or "").strip()
 
+    url = ""
+    url_valid = False
+    if raw_url and not any(
+        char.isspace() or unicodedata.category(char) in {"Cc", "Cs", "Cf"}
+        for char in raw_url
+    ):
+        try:
+            parts = urlsplit(raw_url)
+            url_valid = bool(
+                parts.scheme.casefold() == "https"
+                and parts.hostname
+                and not parts.username
+                and not parts.password
+                and parts.port in (None, 443)
+                and parts.path in ("", "/")
+                and not parts.query
+                and not parts.fragment
+                and "?" not in raw_url
+                and "#" not in raw_url
+            )
+        except ValueError:
+            url_valid = False
+    if url_valid:
+        url = raw_url.rstrip("/")
+
     missing = []
-    if not url:
-        missing.append(_ENV_URL)
-    elif not url.startswith("https://"):
-        missing.append(_ENV_URL + " (ต้องขึ้นต้นด้วย https://)")
+    if not url_valid:
+        missing.append(_ENV_URL + " (ต้องเป็น HTTPS root URL ไม่มี userinfo/query/fragment)")
     if not key:
         missing.append(_ENV_KEY)
     if not device:
@@ -74,7 +99,7 @@ def config_status() -> dict:
         "missing": missing,
         "url": url,
         "device_id": device,
-        "token_hint": (token[:4] + "…" + token[-4:]) if len(token) > 12 else ("ตั้งแล้ว" if token else ""),
+        "token_hint": "ตั้งแล้ว" if token else "",
     }
 
 
@@ -96,6 +121,13 @@ def token_sha256(token: str) -> str:
 # ==============================================================
 class SyncError(RuntimeError):
     """ข้อผิดพลาดที่ผู้ใช้ควรเห็นข้อความ"""
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never forward Supabase API/device credentials to a redirected host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def _rpc(function_name: str, payload: dict) -> dict:
@@ -121,10 +153,20 @@ def _rpc(function_name: str, payload: dict) -> dict:
     )
 
     context = ssl.create_default_context()
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=context),
+    )
     try:
-        with urllib.request.urlopen(request, timeout=TIMEOUT_SECONDS, context=context) as response:
+        with opener.open(request, timeout=TIMEOUT_SECONDS) as response:
             raw = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
+        if 300 <= exc.code < 400:
+            try:
+                exc.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise SyncError("Supabase ส่ง redirect; คำขอถูกบล็อกเพื่อป้องกันส่ง credentials ต่อ") from None
         detail = ""
         try:
             detail = exc.read().decode("utf-8", "replace")[:300]
