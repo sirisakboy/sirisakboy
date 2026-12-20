@@ -4,12 +4,13 @@
 > เรียนรู้จากเจ้าของ เก็บข้อมูลในเครื่อง และตอบไทยกันเองลงท้าย "ครับพี่"
 
 RCMB เก็บบทสนทนาส่วนตัวไว้เป็นบริบทในเครื่อง (จำกัด 20 ข้อความ) — **ไม่รับหรือเก็บข้อความลูกค้า**
-เมื่อยังไม่มีคำตอบ ระบบจะค้น Wikipedia และ Google Programmable Search JSON API; AI Horde เป็น fallback สุดท้ายแบบ opt-in (ค่าเริ่มต้นปิด)
+เมื่อยังไม่มีคำตอบ ระบบเลือก Motozmo สำหรับคำถามซ่อม/บำรุงมอเตอร์ไซค์ (ต้อง opt-in และติดตั้ง Node.js), แล้วจึงใช้ Wikipedia และ Google Programmable Search JSON API; AI Horde เป็น fallback สุดท้ายแบบ opt-in (ค่าเริ่มต้นปิด)
+Motozmo ทำงานเป็น MCP process ในเครื่องและค้นจากบทความสาธารณะที่ดึงไว้; คำถามไม่ถูกส่งไปเว็บ Motozmo. excerpt ที่ตอบมีลิงก์อ้างอิง ไม่ถูกบันทึกเป็นความรู้/คำสอนของเจ้าของ และแสดงชัดว่าเป็นแหล่งภายนอก
 เมื่อเจ้าของเปิดใช้ AI Horde จะได้รับเฉพาะคำถามปัจจุบันที่ผ่านตัวกรอง ไม่ได้รับประวัติ/ความรู้เจ้าของ; เป็นการส่งข้อมูลไปบริการภายนอกและ worker อาสาสมัคร จึงห้ามส่งข้อมูลลับ. คำตอบ AI ไม่ถูกบันทึกเป็นความรู้ถาวร และความรู้ที่เจ้าของสอนมาก่อนมีสิทธิ์เหนือ fallback ทุกชนิด
 RCMB จะไม่ถามให้สอนอัตโนมัติ — หากต้องการเพิ่มความรู้เอง ใช้คำสั่ง `/สอน` ได้ทุกเมื่อ
 
 > 🚧 **สถานะ: อยู่ระหว่างพัฒนา — ยังไม่มีส่วนไหนให้ลูกค้าใช้งาน**
-> ความรู้ที่สอนใช้งานออฟไลน์ได้; ตอนเริ่ม session ใช้ OSIRIS world brief ที่ cache แยกและอายุไม่เกิน 48 ชม. (stale จะ retry จนแทนสำเร็จ), ค้น Wikipedia แบบ public API และ Google Programmable Search JSON API (ถ้าตั้งค่า); AI Horde public chat เป็น fallback แบบ opt-in ที่ปิดไว้จนกว่าเจ้าของจะเปิด และซิงค์ Supabase เป็นทางเลือกที่ต้องตั้งค่าโดยเจ้าของก่อน
+> ความรู้ที่สอนใช้งานออฟไลน์ได้; ตอนเริ่ม session ใช้ OSIRIS world brief ที่ cache แยกและอายุไม่เกิน 48 ชม. (stale จะ retry จนแทนสำเร็จ), Motozmo local MCP สำหรับคำถามซ่อมมอเตอร์ไซค์ (opt-in/ต้องติดตั้ง Node.js), Wikipedia แบบ public API และ Google Programmable Search JSON API (ถ้าตั้งค่า); AI Horde public chat เป็น fallback แบบ opt-in ที่ปิดไว้จนกว่าเจ้าของจะเปิด และซิงค์ Supabase เป็นทางเลือกที่ต้องตั้งค่าโดยเจ้าของก่อน
 
 ---
 
@@ -45,7 +46,7 @@ python main.py
 พี่บอย ▸
 ```
 
-> 📦 ใช้ Python มาตรฐานล้วน — **ไม่ต้อง pip install อะไรเลย** รันใน Termux มือถือได้ทันที
+> 📦 ตัวแอปหลักใช้ Python มาตรฐานล้วน — **ไม่ต้อง pip install อะไรเลย**; Motozmo เป็นส่วนเสริมที่ต้องติดตั้ง Node.js 20+ และ opt-in แยก
 
 ---
 
@@ -68,21 +69,26 @@ python main.py
       └─ ไม่เจอ + เปิดค้นออนไลน์
           │
           ▼
-4. Wikipedia API → คัดกรองและเก็บ evergreen ตามกติกาเดิม
+4. Motozmo local MCP → เฉพาะคำถามซ่อม/บำรุงมอเตอร์ไซค์ (opt-in)
+      ├─ พบคู่มือ ──────────────→ excerpt สั้น + URL; ไม่ auto-learn
+      └─ ไม่เกี่ยวข้อง/ไม่พบ/ปิด/ไม่พร้อม
+          │
+          ▼
+5. Wikipedia API → คัดกรองและเก็บ evergreen ตามกติกาเดิม
       ├─ ผ่านเกณฑ์ ─────────────→ เก็บ public_knowledge.json (TTL 365 วัน)
       └─ ยังไม่พบ
           │
           ▼
-5. Google Programmable Search API → อ่าน title/snippet/link และข้อความจากผลค้นไม่เกิน 2 หน้า
+6. Google Programmable Search API → อ่าน title/snippet/link และข้อความจากผลค้นไม่เกิน 2 หน้า
       ├─ พบ ────────────────────→ ตอบ extractive + citations; เก็บถาวรความมั่นใจต่ำ
       └─ ไม่พบ/ปิด/ไม่ได้ตั้งค่า
           │
           ▼
-6. AI Horde public chat (opt-in; ค่าเริ่มต้นปิด) → fallback สุดท้าย; ไม่บันทึกคำตอบ
+7. AI Horde public chat (opt-in; ค่าเริ่มต้นปิด) → fallback สุดท้าย; ไม่บันทึกคำตอบ
       └─ ไม่ opt-in/ไม่พร้อม/ข้อมูลสด → ไม่เดา; เจ้าของใช้ /สอน เองได้
 ```
 
-คำสั่ง `/คิด [คำถาม]` และ alias `/think [question]` แสดง trace เดียวกับที่ระบบใช้: **จำแนกเจตนา → ตรวจข้อมูลวัน/เวลาและ context → ค้นความรู้เจ้าของ → ฐานพื้นฐาน → Wikipedia → Google Search/อ่านข้อความหน้าเว็บผลค้นแบบจำกัด → AI Horde สาธารณะ (เฉพาะเมื่อ opt-in) → ไม่เดาเมื่อ fallback ใช้ไม่ได้**. ผลค้น Google ไม่ทำให้ระบบถามให้สอนอัตโนมัติ; คำสั่ง `/สอน` ยังคงใช้ได้ตามเดิม. ปัจจุบันเป็น logic แบบ rule-based ใน Python ไม่ใช่ LLM และไม่ได้วนคิดซ้ำ 100 รอบ; คำว่า “ULTRATHINK” เป็นชื่อโหมดอธิบาย ไม่ใช่การรับประกันความฉลาดเพิ่ม 100 เท่า.
+คำสั่ง `/คิด [คำถาม]` และ alias `/think [question]` แสดง trace เดียวกับที่ระบบใช้: **จำแนกเจตนา → ตรวจข้อมูลวัน/เวลาและ context → ค้นความรู้เจ้าของ → ฐานพื้นฐาน → Motozmo เฉพาะคำถามซ่อมมอเตอร์ไซค์ (opt-in/local) → Wikipedia → Google Search/อ่านข้อความหน้าเว็บผลค้นแบบจำกัด → AI Horde สาธารณะ (เฉพาะเมื่อ opt-in) → ไม่เดาเมื่อ fallback ใช้ไม่ได้**. Motozmo แสดง excerpt กับ URL และไม่เขียนเป็นความรู้เจ้าของ; ผลค้น Google ไม่ทำให้ระบบถามให้สอนอัตโนมัติ. คำสั่ง `/สอน` ยังคงใช้ได้ตามเดิม. ปัจจุบันเป็น logic แบบ rule-based ใน Python ไม่ใช่ LLM และไม่ได้วนคิดซ้ำ 100 รอบ; คำว่า “ULTRATHINK” เป็นชื่อโหมดอธิบาย ไม่ใช่การรับประกันความฉลาดเพิ่ม 100 เท่า.
 
 ### 🧱 ฐานความรู้พื้นฐานที่ติดมากับโปรแกรม
 
@@ -95,9 +101,31 @@ python main.py
 
 นี่เป็นจุดเริ่มต้นแบบคัดเฉพาะเรื่องที่ตอบได้แน่นอน **ไม่ใช่สารานุกรมหรือความรู้มนุษย์ทั้งหมด**. ถ้าอยู่นอกขอบเขตนี้ RCMB จะลองค้นแหล่งสาธารณะตามกติกาด้านล่าง; ถ้ายังไม่ได้คำตอบที่เชื่อถือได้จะไม่เดา และพี่สอนเองได้ด้วย `/สอน`
 
+### 🏍️ คู่มือซ่อมมอเตอร์ไซค์จาก Motozmo — local MCP (opt-in)
+
+เมื่อไม่พบความรู้ที่เจ้าของสอนหรือฐานพื้นฐาน และคำถามมีลักษณะเป็นงานซ่อม/บำรุงมอเตอร์ไซค์ ระบบใช้ [`motozmo-mcp@1.0.5`](https://npm.im/motozmo-mcp) ผ่าน MCP `stdio` ในเครื่องเท่านั้น; ไม่ต้องมี public/hosted MCP URL. Node.js 20+ เป็นส่วนเสริม ไม่จำเป็นกับการใช้ RCMB ส่วนอื่น
+
+ติดตั้งจาก lockfile ที่ pin เวอร์ชันแล้ว (ไม่รัน npm lifecycle scripts) และเปิดใช้โดยสมัครใจด้วย environment หรือ `/ตั้งค่า เปิด motozmo`:
+
+```bash
+cd ai_again
+npm ci --ignore-scripts --no-audit --no-fund
+export AI_AGAIN_MOTOZMO=1
+python main.py
+```
+
+ปิดได้ทันทีด้วย `AI_AGAIN_MOTOZMO=0` หรือ `unset AI_AGAIN_MOTOZMO`; ค่าเริ่มต้นคือ **ปิด**. ตรวจความพร้อมและสถานะได้ที่ `/channels`. หากติดตั้งแพ็กเกจไว้ที่อื่น ตั้ง `AI_AGAIN_MOTOZMO_SERVER` เป็น path ของ `server.js` ในแพ็กเกจ `motozmo-mcp@1.0.5`; เปลี่ยน Node executable ได้ด้วย `AI_AGAIN_MOTOZMO_NODE`.
+
+- ใช้เฉพาะคำถามซ่อม/บำรุงและอาการ เช่น `วิธีเปลี่ยนน้ำมันเครื่องมอเตอร์ไซค์`, `มอเตอร์ไซค์สตาร์ทไม่ติด`, `How do I adjust a motorcycle chain?`; ไม่ใช้กับข่าว/ราคา/รีวิวอุปกรณ์หรือบทสนทนาทั่วไป. ความรู้/สกิลที่พี่สอนไว้มาก่อนยังชนะทุกแหล่งสาธารณะ
+- Python เรียก `search_guides`, แล้วอ่าน `get_guide` ของผลอันดับแรก. คำถามไทยถูกย่อเป็นชุด keyword อังกฤษทั่วไปก่อนส่งผ่าน pipe ในเครื่องไปยัง Node process; ข้อความเต็ม, ประวัติแชต, profile และความรู้เจ้าของ **ไม่ถูกส่งไปเว็บ Motozmo**. คำค้นไม่ถูกต่อท้าย URL
+- แพ็กเกจดึงบทความสาธารณะจาก WordPress REST API ของ `motozmo.com` และเก็บในหน่วยความจำของ MCP process 6 ชั่วโมง. การโหลดครั้งแรกเกิดตอนมีคำถามซ่อมที่เข้าเงื่อนไขและอาจใช้เวลามากกว่าเดิมเพราะอุ่น cache ของบทความ; หลังปิด RCMB process/cache นี้จบ และอาจดึงใหม่ใน session ถัดไป. การดึงเป็น read-only; Node มี JavaScript heap cap 256 MiB (ไม่ใช่ hard cap ของ RSS ทั้ง process)
+- แสดง excerpt ที่ sanitize และจำกัดไม่เกิน 1,200 อักขระ พร้อมชื่อบทความ/วันที่/ลิงก์ HTTPS ต้นฉบับ. ข้อความถือเป็น **เนื้อหาภายนอกที่ไม่ผ่านการตรวจข้อเท็จจริงอิสระ**; ระบบระบุชัดว่าไม่ใช่คำสอนจากพี่บอย และไม่บันทึกลง `knowledge.json`, `skills.json` หรือ Wikipedia cache. คำตอบยังอาจอยู่ใน rolling chat memory ตามการทำงานปกติของ RCMB
+- อ่านบทความเต็มที่ลิงก์ก่อนทำตาม. ตรวจคู่มือผู้ผลิตให้ตรงรุ่น/ปี/ตลาด; งานเบรก เชื้อเพลิง ระบบไฟ หรือจุดเสี่ยงควรให้ช่างที่มีคุณสมบัติตรวจ. หากไม่พบคู่มือ/แพ็กเกจไม่พร้อม ระบบจะไป Wikipedia/Google fallback ตามการตั้งค่าเดิม
+- การรัน local `server.js` คือการรันโค้ด npm package ภายใต้สิทธิ์ของบัญชีผู้ใช้เดียวกัน; `--ignore-scripts` ปิดเฉพาะ install hooks ไม่ได้ sandbox ตัวโปรแกรม. ติดตั้งและเปิดใช้เฉพาะเมื่อเชื่อถือแพ็กเกจ; child process ได้รับ environment แบบจำกัดโดยไม่ส่งต่อ API keys ของ RCMB
+
 ### 🌐 ค้นความรู้สาธารณะจาก Wikipedia (ไม่ใช้ API key)
 
-เมื่อไม่พบคำตอบในความรู้ที่พี่สอนหรือฐานพื้นฐาน RCMB ใช้ MediaWiki API แบบอ่านอย่างเดียวของ `th.wikipedia.org` (คำถามภาษาไทย) หรือ `en.wikipedia.org` ได้ โดยไม่ต้องมี API key. Wikipedia ยังคงเป็น fallback เดิมและเก็บเฉพาะสำเนา evergreen ตามตัวกรอง ส่วน Google Search อธิบายแยกด้านล่าง
+เมื่อไม่พบคำตอบในความรู้ที่พี่สอนหรือฐานพื้นฐาน/Motozmo ที่เข้าเงื่อนไข RCMB ใช้ MediaWiki API แบบอ่านอย่างเดียวของ `th.wikipedia.org` (คำถามภาษาไทย) หรือ `en.wikipedia.org` ได้ โดยไม่ต้องมี API key. Wikipedia ยังคงเป็น fallback และเก็บเฉพาะสำเนา evergreen ตามตัวกรอง ส่วน Google Search อธิบายแยกด้านล่าง
 
 - แชตจะค้นเมื่อเปิด `AI_AGAIN_WIKIPEDIA` (ค่าเริ่มต้นเปิด); ตั้ง `AI_AGAIN_WIKIPEDIA=0` เพื่อปิดการค้นออนไลน์ แต่ยังอ่านสำเนา offline ที่ไม่หมดอายุได้
 - คำสั่ง `/วิกิ [คำถาม]` ค้น/ใช้สำเนาที่มี, `/วิกิ รีเฟรช [คำถาม]` บังคับตรวจ Wikipedia ใหม่, `/วิกิ สถานะ` แสดงจำนวนสำเนาที่ยังใช้ได้และหมดอายุ; `/wiki` เป็น alias ภาษาอังกฤษ
@@ -122,7 +150,9 @@ python main.py
 - คำถามข้อมูลสด/เปลี่ยนเร็ว (เช่น ราคา อากาศ หรือข่าวล่าสุด) อาจค้นเพื่ออ้างแหล่งได้ แต่จะไม่ถูกเก็บเป็นความรู้ถาวร; หน้าเว็บหรือ snippets อาจเก่า ต้องตรวจผู้ให้บริการปัจจุบันก่อนตัดสินใจ
 - เมื่อไม่มีผล/ปิดการค้น/ยังไม่ได้ตั้งค่า API ระบบจะลอง AI สาธารณะตัวสุดท้ายเฉพาะเมื่อเปิด `AI_AGAIN_PUBLIC_AI=1`; ถ้ายังใช้ไม่ได้จะไม่เดาและ **ไม่ถามให้สอนอัตโนมัติ**. หากต้องการเติมความรู้ใช้ `/สอน` ได้เอง
 
-ตั้งค่าคีย์และ Search Engine ID ใน environment ของเครื่องเท่านั้น (ห้ามส่ง key ในแชต):
+ตั้ง Google API key และ Search Engine ID ได้จาก terminal ด้วย `/ตั้งค่า ตั้ง google-key` และ `/ตั้งค่า ตั้ง google-cse-id` — โปรแกรมถามผ่าน prompt ที่ซ่อนการพิมพ์ ห้ามส่ง key ในแชตหรือใส่ต่อท้ายคำสั่ง. `/ตั้งค่า` แสดงเพียงสถานะตั้งแล้ว/ยังไม่ตั้ง ไม่แสดงค่าจริง; ค่าที่บันทึกใน `memory/settings.local` เป็น local-only, ไม่ได้เข้ารหัส และตั้ง permission owner-only เมื่อระบบรองรับ; ปกป้องอุปกรณ์และ backup ด้วย. environment ของ shell ยังใช้ได้ และมีสิทธิ์เหนือค่าที่บันทึกเมื่อเริ่มโปรแกรมใหม่.
+
+หรือกำหนดค่าใน environment ของเครื่องโดยตรง:
 
 ```bash
 export GOOGLE_API_KEY="คีย์จาก Google Cloud"
@@ -133,7 +163,7 @@ export AI_AGAIN_GOOGLE_SEARCH=1
 export AI_AGAIN_GOOGLE_DEEP_SEARCH=1
 ```
 
-เมื่อเริ่มใหม่ก็ต้องโหลด environment เหล่านี้จาก shell profile/ตัวจัดการ secret ของเครื่อง. ถ้ายังไม่มี API key หรือ Search Engine ID Google fallback จะรายงานว่ายังไม่ได้ตั้งค่าและไม่ส่งคำค้นออกไป
+ถ้าใช้ environment ให้โหลดค่าจาก shell profile/ตัวจัดการ secret ของเครื่องเมื่อเริ่มใหม่; ค่าที่บันทึกด้วย `/ตั้งค่า` จะถูกโหลดจากไฟล์ local อัตโนมัติ. ถ้ายังไม่มี API key หรือ Search Engine ID Google fallback จะรายงานว่ายังไม่ได้ตั้งค่าและไม่ส่งคำค้นออกไป
 
 ### 🤖 AI สาธารณะไม่ใช้ API key — AI Horde
 
@@ -342,8 +372,16 @@ brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโ�
 | `/คิด [คำถาม]` หรือ `/think [question]` | โชว์บันทึกการตัดสินใจ 4 ขั้น |
 | `/cleanup` | preview ไฟล์ชั่วคราวเก่าที่ RCMB รู้จัก |
 | `/cleanup ยืนยัน` | ลบเฉพาะไฟล์ที่ preview ระบุและผ่านกฎอายุ/ชนิดไฟล์ |
-| `/shell [คำสั่ง]` | รันคำสั่งใน whitelist; `rm` ทั่วไปยังถูกบล็อก |
+| `/offline check` | ตรวจ OS, Python, package managers, disk space และการมีอยู่ของ cache ในเครื่อง |
+| `/offline manual <ระบบ>` | เปิดคู่มือ Termux, Debian, Ubuntu, Linux, Windows CMD/PowerShell หรือ package manager แบบ bundled |
+| `/offline diagnose <error>` / `/offline repair <error>` | วิเคราะห์ปัญหาและแสดง repair plan ที่รู้จัก; preview เท่านั้น |
+| `/offline install <manager> <package>` | สร้างคำสั่งติดตั้งจาก local cache/feed; ไม่ execute และไม่มี winget online command |
+| `/offline review [folder]` | ตรวจ source/config, syntax และ bug/security heuristics; แนะนำ fix/roadmap โดยไม่แก้ไฟล์ |
+| `/shell [คำสั่ง]` | รันคำสั่งใน whitelist; ภาษาคนที่รองรับจะเข้า Auto Shell read-only |
+| `/shell auto [เป้าหมาย]` หรือ `/run [เป้าหมาย]` | วางแผนและรันงานที่มั่นใจโดยอัตโนมัติ พร้อมผลและ metrics |
+| `/shell metrics` | ดูอัตราสำเร็จ เวลา CPU/RAM และสถิติงานอัตโนมัติย้อนหลัง |
 | `/นโยบาย` | ดูนโยบาย Safe Shell |
+| `/ตั้งค่า` | ดูสถานะ และเปิด/ปิดแหล่งข้อมูลหรือจัดการ API keys ผ่าน prompt ซ่อนการพิมพ์; ใช้ `/ตั้งค่า ตั้ง google-key` หรือ `/ตั้งค่า ล้าง google-key` |
 | `/ช่องทาง` | ดูสถานะจริงของช่องทาง (รวมการตั้งค่า public AI และ local STT) |
 | `/วาดรูป [คำอธิบาย]` | สร้างภาพ SFW ผ่าน AI Horde แบบ anonymous เมื่อ opt-in (ค่าเริ่มต้นปิด) |
 | `/แต่งเพลง [เรื่อง]` | สร้างเนื้อเพลงเต็มแบบ offline; หากเปิด public AI จะใช้ Horde ช่วยร่าง (ไม่สร้างไฟล์เสียง) |
@@ -365,7 +403,7 @@ brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโ�
 | `skills.json` | 3 | สกิล / ขั้นตอนการทำงาน | ถาวร |
 | `user.json` | 4 | โปรไฟล์ รสนิยม สไตล์ของพี่บอย | ถาวร |
 
-`public_knowledge.json` เป็น **cache แยก ไม่ใช่ชั้นความจำเจ้าของ**: เก็บข้อความนำ Wikipedia พร้อม citation/เวลาที่ดึง/วันหมดอายุ 365 วัน; หมดอายุแล้วจะไม่ใช้ตอบจนกว่าจะค้นออนไลน์ใหม่. ไฟล์นี้อาจมีคำค้นของผู้ใช้ จึงถูก ignore ใน Git และไม่ควรแชร์/ซิงค์เป็นคลังสอน
+`public_knowledge.json` เป็น **cache แยก ไม่ใช่ชั้นความจำเจ้าของ**: เก็บข้อความนำ Wikipedia พร้อม citation/เวลาที่ดึง/วันหมดอายุ 365 วัน; หมดอายุแล้วจะไม่ใช้ตอบจนกว่าจะค้นออนไลน์ใหม่. Motozmo ไม่เขียนบทความลงไฟล์ cache หรือคลังสอน; excerpt ที่ตอบอาจอยู่ใน rolling chat memory 20 ข้อความเท่านั้น. ไฟล์ Wikipedia cache อาจมีคำค้นของผู้ใช้ จึงถูก ignore ใน Git และไม่ควรแชร์/ซิงค์เป็นคลังสอน
 
 ### หน้าตาของความรู้ 1 รายการ (`knowledge.json`)
 
@@ -861,17 +899,41 @@ AI อ่านได้ 4 รูปแบบอัตโนมัติ:
 
 ---
 
+## 🧰 Offline System Support — ตรวจ/วิเคราะห์/ซ่อมแบบมี preview
+
+เครื่องมืออยู่ใน `offline_support.py` และทำงานจาก Python/runtime metadata, ไฟล์ OS ที่อ่านได้ และ cache directory ในเครื่องเท่านั้น — **RCMB ไม่เรียก network, shell, package manager หรือ installer และไม่เปลี่ยนระบบให้เอง**. คู่มือฝังในโปรแกรมจึงเปิดได้แม้ offline:
+
+```text
+/offline check
+/offline manual termux       # หรือ debian, ubuntu, linux, windows, cmd, powershell
+/offline manual python       # หรือ pip, apt, pkg, npm, choco, winget
+/offline diagnose ENOTCACHED
+/offline repair "dpkg was interrupted"
+/offline install pip requests
+/offline install npm lodash
+/offline review ./my-project
+```
+
+`review` เดิน source/config ที่รองรับในโฟลเดอร์ที่ระบุ (ไม่ระบุ = current directory), ตัด dependencies/build/cache/private `memory/` ออก และมีเพดานไฟล์/ขนาดเพื่อไม่ให้ค้าง. ตรวจ Python/JSON syntax ด้วย parser ในเครื่อง และให้ตำแหน่งพร้อมแนวทางสำหรับ pattern ที่พบบ่อย เช่น `shell=True`, dynamic `eval`, mutable defaults, error ที่ถูกกลืน และ `innerHTML`; report ไม่แสดงค่า credential ที่อาจพบ. มีคำแนะนำต่อเรื่อง tests, CI, lint/type-check, lockfile และ docs. ผลเป็น heuristic ไม่ใช่ semantic review/bug-free guarantee; ไม่รัน build/tests, shell, network หรือแก้ source. ใช้ report เป็น patch plan แล้วตรวจ diff และทดสอบเองก่อนรับ fix.
+
+- `check` แสดง OS/shell/Python, executable ของ package managers ที่พบ, พื้นที่ว่าง และจำนวน cache entries ระดับบนแบบมีขีดจำกัด; **ไม่ได้อ่าน/ตรวจลายเซ็นไฟล์แพ็กเกจ**.
+- `diagnose` จับคู่ error ที่พบบ่อยกับแนวทาง offline; `repair` สร้าง preview เฉพาะเคสที่รู้จัก เช่น dpkg ค้างหรือ Python PEP 668. คำสั่งซ่อมบางอย่างเปลี่ยนระบบ/รัน package maintainer scripts จึงให้ตรวจผลกระทบและยืนยันเอง; ถ้าต้อง offline อย่างเคร่งครัด ผู้ใช้ต้องตัด network เองก่อนรัน.
+- `install` รองรับ `apt`, Termux `pkg`, `pip`, `npm`, Chocolatey `choco` และ `winget`. apt/pkg ใช้ `--no-download` และยังแสดง prompt; pip ใช้ `--isolated --no-index` กับ wheelhouse `memory/offline_support/wheels`; npm ใช้ cache-only `--offline --ignore-scripts` ใน path แยก; choco จำกัด `--source` เป็น local feed `memory/offline_support/choco` และไม่ใส่ `--yes`.
+- winget ไม่ได้สร้าง `winget install` เพราะ source อาจออนไลน์; คู่มือบอกวิธีใช้ local MSIX/MSI หลังตรวจผู้ผลิต/ลายเซ็น. ต้องมี package/dependencies ครบใน cache/feed; ถ้าขาด เครื่องมือจะไม่แก้ด้วยการดาวน์โหลด.
+- คำสั่งที่แสดงเป็นข้อความให้ตรวจ/คัดลอกและยืนยันเองเท่านั้น. `--ignore-scripts` ลดการรัน hook ตอนติดตั้ง npm แต่ไม่ได้ sandbox package; Chocolatey scripts, dpkg maintainer scripts และ metadata ของแพ็กเกจอาจมี side effects. หากต้อง offline แบบเคร่งครัด ให้ตัด network ด้วย OS ก่อนรันคำสั่งใด ๆ; RCMB ไม่รับประกันพฤติกรรมของ package ที่ผู้ใช้เลือกเอง. อย่ารัน package ที่ไม่เชื่อถือ, ลบ lock, ปิด checksum/signature หรือยกสิทธิ์ admin แบบเดาสุ่ม.
+- การวิเคราะห์เป็น rule-based ไม่ใช่การสแกน/ซ่อมครบทุก OS; ก่อนแชร์ error ให้ลบ token, key, URL ภายใน, username และ path ส่วนตัว.
+
 ## 🛡️ Safe Shell — ปลอดภัยแค่ไหน
 
 AI รันคำสั่ง shell ได้ แต่ **อนุญาตเฉพาะที่อยู่ในรายการ** (whitelist):
 
 ```
 ✅ อนุญาต: ls, pwd, whoami, date, cat, echo, head, tail, wc, ping,
-           uname, df, free, ps, git, gh
+           uname, df, free, ps -eo pid,comm, git/gh เฉพาะคำสั่งอ่าน
 
-❌ บล็อก: curl และคำสั่ง/รูปแบบเขียนทับหรือทำลายระบบ เช่น rm, sudo, dd,
-          การเขียนทับ /dev/…, fork bomb, คำสั่งต่อด้วย ; | && , git push --force,
-          path executable ที่เลียนแบบคำสั่ง และไฟล์ .git/config
+❌ บล็อก: curl และคำสั่ง/รูปแบบเขียนหรือทำลายระบบ เช่น rm, sudo, dd, git push/commit,
+          gh pr merge/repo delete, การเขียนทับ /dev/…, fork bomb, ; | &&,
+          path executable ที่เลียนแบบคำสั่ง, .git/config, memory/settings.local และไฟล์คีย์
 ```
 
 `rm -rf /` ยังถูกบล็อกเสมอ — `/` ไม่ใช่ไฟล์ชั่วคราวของ RCMB. ถ้าต้องการเก็บกวาดไฟล์ที่โปรแกรมสร้างเอง ใช้ `/cleanup` ดูรายการก่อน แล้ว `/cleanup ยืนยัน`:
@@ -880,15 +942,34 @@ AI รันคำสั่ง shell ได้ แต่ **อนุญาตเ
 - ต้องเป็นไฟล์ปกติ ไม่ตาม symlink, ไม่ลบโฟลเดอร์, และต้องเก่ากว่า 1 ชั่วโมง; ตอนเริ่มโปรแกรมล้างเฉพาะไฟล์ที่เก่ากว่า 24 ชั่วโมง.
 - ไม่แตะความรู้, skills, chat memory, OSIRIS cache, `.bak` หรือ `.broken-*` (ไฟล์หลักฐานกู้คืน).
 
+### 🤖 Auto Shell — รับเป้าหมาย วางแผน ลงมือ และรายงาน
+
+ใช้ `/shell auto [เป้าหมาย]` หรือ `/run [เป้าหมาย]`; คำขอภาษาคนที่เข้าแผน read-only ที่รู้จักก็ส่งตรงผ่าน `/shell [เป้าหมาย]` ได้ ระบบจะเริ่มทำทันทีเมื่อ rule-based planner ให้ความมั่นใจอย่างน้อย 85% — ไม่ถามยืนยันซ้ำ. ตัวอย่าง:
+
+```text
+/shell auto ตรวจสถานะ repo
+/shell auto สำรวจโปรเจกต์
+/shell auto ทดสอบระบบ
+/shell auto วัดทรัพยากรเครื่อง
+/shell auto ทดสอบเสถียรภาพและทรัพยากร
+/shell metrics
+```
+
+- Planner สร้างได้เฉพาะแผนตายตัว เช่น `git status`, ภาพรวม repo, self-test ของ AI Again และการทดสอบซ้ำ `pwd`/`git --version`; **ไม่เอาข้อความเป้าหมายไปต่อเป็น shell command, path หรือ URL**. self-test รันใน process แยกด้วย entry point ที่กำหนด, ไม่ใช้เครือข่าย และมีเวลาสูงสุด 45 วินาที
+- แต่ละงานมีงบสูงสุด 45 วินาที, ไม่เกิน 8 ขั้น, shell step ไม่เกิน 8 วินาที (และยังใช้ output/resource limits เดิม). ถ้าขั้นใดล้มเหลวหรือหมดเวลา จะหยุดตรงนั้น รายงานเหตุผลและไม่ลองซ้ำเองแบบวนไม่จบ
+- งานที่ไม่รู้จักจะไม่รันและขอเป้าหมายที่ชัดเจนเพียงครั้งเดียว; งานแก้ไข/ลบ/ติดตั้ง/ส่งข้อมูลถูกบล็อกใน Auto Shell. ใช้ workflow เฉพาะ เช่น `/cleanup` ที่ยังมี preview/การยืนยัน แทนการขยายสิทธิ์ shell ทั่วไป
+- ทุกงานรายงาน confidence, แผน/จำนวนขั้น, เวลา, CPU โดยประมาณ, จำนวน output bytes ที่อ่านได้ก่อนถึงขีดจำกัด/หยุด process และ resource ที่ระบบเปิดเผยได้ (RSS, RAM ว่าง, load, disk ว่าง). stability benchmark คำนวณความคงที่ของผลซ้ำ; `/shell metrics` แสดงอัตราสำเร็จและค่าเฉลี่ยย้อนหลัง
+- CPU/OS metrics เป็น best-effort; RSS ที่รายงานเป็น high-water mark ของ process/child ไม่ใช่ RAM เพิ่มเฉพาะงานแบบละเอียด. ประวัติ `memory/shell_task_history.json` เก็บเฉพาะรหัสงาน/สถานะ/metrics, ไม่เก็บเป้าหมาย arguments หรือ output, ตั้ง owner-only เมื่อรองรับ และถูก ignore ใน Git
+
 **7 ชั้นป้องกัน:**
 
-1. Whitelist เฉพาะชื่อคำสั่ง (ไม่รับ path executable ที่เลียนแบบชื่อในรายการ)
+1. Whitelist ชื่อคำสั่ง; resolve executable จาก trusted system PATH ที่กำหนดไว้ ไม่เชื่อ PATH ของผู้เรียก; Git/GitHub จำกัด subcommand เป็น read-only
 2. ห้ามอักขระเชื่อมคำสั่ง `; | & \` $ ( ) { } < > * ? [ ] ! ~`
-3. แบนรูปแบบอันตรายตรง ๆ (fork bomb, `> /dev/sda` ฯลฯ)
-4. ใช้ subprocess โดยไม่เปิด shell
+3. แบนรูปแบบอันตรายและ path ลับ; ตรวจ target ของ symlink ในไฟล์ที่อ่านได้
+4. ใช้ subprocess โดยไม่เปิด shell; Git ล้าง env overrides, ปิด fsmonitor/optional locks, neutralize clean/smudge/process filters ก่อน status/diff, ปิด external diff/textconv, ปิด GPG signature display, บังคับ pretty format เริ่มต้นที่ปลอดภัยและบล็อก custom signature formats, รวมถึงบล็อก `git blame --contents`, `git grep --file` และ Git help/man viewer ที่อาจอ่านไฟล์หรือเรียกคำสั่งภายนอก
 5. จำกัด CPU / ขนาดไฟล์ / จำนวนโปรเซส ผ่าน `resource` เมื่อระบบรองรับ
-6. จำกัดเวลาและอ่าน output แบบ stream ไม่สะสมทั้งหมดใน RAM
-7. ประวัติ shell เก็บชื่อคำสั่ง แต่ไม่เก็บ arguments หรือ URL; ไม่มี `curl` ใน whitelist
+6. จำกัดเวลา อ่าน output แบบ stream และ sanitize ANSI/bidi ก่อนแสดง
+7. ประวัติ shell เก็บชื่อคำสั่ง แต่ไม่เก็บ arguments หรือ URL; เขียน atomic/owner-only และ ignore ใน Git; ไม่มี `curl` ใน whitelist
 
 ลองได้เลย:
 
@@ -914,12 +995,14 @@ drwxr-xr-x ...
 python main.py --selftest
 ```
 
-รันทดสอบ **399 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper; ไม่เรียก provider, ffmpeg หรือ whisper จริง และไม่แตะข้อมูลจริง):
+รันทดสอบ **506 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
 [2] การสอนความรู้           [7ข] ภาษาอีสาน (คลังสอนเอง)
 [3] สกิล (Skills)           [8] Safe Shell (whitelist)
+[8ข] Auto Shell: fixed plans, refusals, stability/resource metrics, CLI and self-test
+[8ค] Offline support: local checks, manuals, diagnosis/repair previews and install plans
 [4] Google Search / ไม่ถามสอนอัตโนมัติ      [9] ความจำแชท
 [5] ค้นความจำ               [5ข] ฐานพื้นฐาน/วันเวลา/คำนวณ
 [10] Export / โปรไฟล์ / สรุป
@@ -932,6 +1015,9 @@ python main.py --selftest
 [16] Google JSON API: bounded page reads, SSRF/redirect/size guards, citations and persistence/manual precedence (mock)
 [17] AI Horde public chat: no-key transport, opt-in/default-off, data disclosure, privacy/volatile guards, queue failure handling and no persistence (mock)
 [18] Image/lyrics/voice: opt-in async generation and bounded polling, inline-image storage, offline lyrics, local whisper.cpp/ffmpeg mocks, command/help/status wiring
+[19] Motozmo MCP: local stdio, explicit opt-in, source citations, privacy and owner-precedence (mock; no Node/network)
+[20] /ตั้งค่า: allowlisted local settings, hidden API-key prompts, validation, toggles, shell precedence and secret-free status
+[21] Offline system support/code review: local checks, manuals, diagnosis/repair/install previews, static syntax/security hints, suggested fixes/roadmap and no-execution wiring
 ```
 
 ---
@@ -941,6 +1027,8 @@ python main.py --selftest
 มือถือคือต้นทางเสมอ — **เน็ตหลุด AI ก็ยังเรียนรู้ได้ปกติ** ซิงค์เป็นแค่การสำรอง+กระจายความรู้
 
 ### ตั้งค่าครั้งเดียว
+
+กำหนดค่าใน shell ได้ตามตัวอย่าง หรือใช้ `/ตั้งค่า ตั้ง supabase-url`, `/ตั้งค่า ตั้ง supabase-key`, `/ตั้งค่า ตั้ง device-id` และ `/ตั้งค่า ตั้ง device-token` เพื่อพิมพ์ทีละค่าผ่าน prompt ที่ซ่อนการพิมพ์. ห้ามส่ง publishable key/device token ในแชต; `/ตั้งค่า` ไม่แสดงค่าจริงและไฟล์ local ถูก ignore ใน Git.
 
 ```bash
 export AI_AGAIN_SUPABASE_URL="https://whomuaclbjixxnttpdbs.supabase.co"
@@ -980,7 +1068,7 @@ export AI_AGAIN_DEVICE_TOKEN="<token ที่สุ่มให้>"
 > เป็นระบบ "อ่านเว็บ" คนละหน้าที่กับ RCMB ที่ "ฟังเจ้าของ"
 > จึงไม่มีทางชนกันกับ worker/cron ของ Study Library
 
-### หลักความปลอดภัย 6 ข้อ
+### หลักความปลอดภัย 8 ข้อ
 
 1. **RLS เปิดทุกตาราง + ไม่มี policy** → anon/authenticated อ่านตารางตรง ๆ ไม่ได้เลย
 2. เข้าถึงได้ทาง RPC ที่ตรวจ **device token** เท่านั้น
@@ -990,6 +1078,7 @@ export AI_AGAIN_DEVICE_TOKEN="<token ที่สุ่มให้>"
 6. **โควตาต่อวัน** กันการใช้งานผิดปกติ + `visibility` คุมว่าอะไรให้ลูกค้าเห็น
 7. **ล็อกไว้ระหว่างพัฒนา** — `anon`/`authenticated` ไม่มีสิทธิ์อ่าน view หรือตารางเลย
    (`has_table_privilege` = false ทั้งหมด) ต้องสั่งเปิดอย่างตั้งใจจึงจะมีข้อมูลออกไป
+8. RPC รับเฉพาะ HTTPS root URL และปฏิเสธ redirects เพื่อไม่ส่ง API key/device credentials ต่อไปยัง host อื่น
 
 > 🔑 ใช้แค่ **publishable key** เท่านั้น — อย่าเอา `service_role` / `sb_secret_…`
 > ไปวางในมือถือหรือในโค้ดเด็ดขาด
@@ -1119,7 +1208,7 @@ ai_again/
 ├── xdf.py           อ่าน .xdf (คำจำกัดความตาราง TunerPro)
 ├── cpuid.py         ตรวจ CPU ของ firmware (34 ตระกูล)
 ├── data/            ฐานข้อมูล CPU (จาก ECU-ArchID, MIT)
-├── selftest.py      ชุดทดสอบ 399 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice mocks ไม่ออกเน็ต)
+├── selftest.py      ชุดทดสอบ 506 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review mocks ไม่ออกเน็ต)
 ├── ai.sh            ตัวเปิดใช้บน Termux
 ├── memory/          ข้อมูลจริง (JSON หลัก 4 ไฟล์ + คลังภาษาอีสานแยก)
 │   ├── memory.json

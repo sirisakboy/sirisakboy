@@ -3,6 +3,7 @@
 
 # ไฟล์ชั่วคราวจากการเขียนแบบ atomic
 *.json.tmp
+.settings-*.tmp
 *.json.bak
 *.json.bak2
 
@@ -21,8 +22,17 @@ memory/generated_images/
 # lock ของ session
 .lock
 
+# ประวัติคำสั่ง Safe Shell (เฉพาะชื่อ executable/สถานะ ไม่เก็บ arguments)
+shell_history.json
+
+# สรุป metrics งาน shell อัตโนมัติ (เก็บเฉพาะเครื่อง ไม่เก็บเป้าหมาย)
+shell_task_history.json
+
 # ไฟล์สำรองที่ export เอง (สร้างใหม่ได้ตลอดด้วย /export)
 knowledge_backup.txt
+
+# Node runtime for optional local Motozmo MCP provider
+node_modules/
 
 # Python
 __pycache__/
@@ -41,3 +51,6 @@ fix_cases.json
 
 # ประวัติงานจูน ECU (เฉพาะเครื่อง)
 ecu_sessions.json
+
+# Offline package caches/local feeds (may contain third-party packages)
+memory/offline_support/

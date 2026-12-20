@@ -1,0 +1,17 @@
+{
+  "name": "ai-again-motozmo-mcp-runtime",
+  "private": true,
+  "version": "1.0.0",
+  "description": "Optional local MCP runtime for AI Again's Motozmo motorcycle-repair source",
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "motozmo-mcp": "1.0.5"
+  },
+  "overrides": {
+    "@hono/node-server": "2.1.13",
+    "@modelcontextprotocol/sdk": "1.32.3",
+    "zod": "4.6.7"
+  }
+}
