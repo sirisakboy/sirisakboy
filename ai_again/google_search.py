@@ -87,6 +87,23 @@ def is_deep_search_enabled() -> bool:
     return os.environ.get(DEEP_SEARCH_ENV, "1").strip().casefold() not in {"0", "false", "off", "no"}
 
 
+def _credential_status() -> dict:
+    """Expose presence flags only; never return API key or CSE ID values."""
+    api_key_set = bool(os.environ.get(API_KEY_ENV, "").strip())
+    engine_id_set = bool(os.environ.get(ENGINE_ID_ENV, "").strip())
+    missing = []
+    if not api_key_set:
+        missing.append(API_KEY_ENV)
+    if not engine_id_set:
+        missing.append(ENGINE_ID_ENV)
+    return {
+        "api_key_set": api_key_set,
+        "engine_id_set": engine_id_set,
+        "missing_credentials": missing,
+        "configured": not missing,
+    }
+
+
 def _credentials() -> tuple[str, str] | None:
     key = os.environ.get(API_KEY_ENV, "").strip()
     engine_id = os.environ.get(ENGINE_ID_ENV, "").strip()
@@ -94,13 +111,13 @@ def _credentials() -> tuple[str, str] | None:
 
 
 def config_status() -> dict:
-    credentials = _credentials()
+    credential_status = _credential_status()
     enabled = is_enabled()
     return {
         "enabled": enabled,
-        "configured": credentials is not None,
+        **credential_status,
         "deep_search_enabled": is_deep_search_enabled(),
-        "ready": enabled and credentials is not None,
+        "ready": enabled and credential_status["configured"],
     }
 
 
@@ -481,8 +498,10 @@ def enrich_result_pages(
 
 
 def _decode_results(payload: object) -> list[dict]:
-    if not isinstance(payload, dict) or payload.get("error"):
+    if not isinstance(payload, dict):
         raise GoogleSearchError("invalid_response")
+    if payload.get("error"):
+        raise GoogleSearchError(_google_api_error_code(payload))
     raw_items = payload.get("items")
     if not isinstance(raw_items, list):
         raw_items = []
@@ -506,6 +525,64 @@ def _decode_results(payload: object) -> list[dict]:
             break
 
     return results
+
+
+def _google_api_error_code(payload: object, http_status: int | None = None) -> str:
+    """Map Google error metadata to an allowlisted code; never retain provider text or secrets."""
+    error = payload.get("error") if isinstance(payload, dict) else None
+    tokens: list[str] = []
+    if isinstance(error, dict):
+        for collection_name in ("errors", "details"):
+            collection = error.get(collection_name)
+            if isinstance(collection, list):
+                for item in collection[:8]:
+                    if isinstance(item, dict) and isinstance(item.get("reason"), str):
+                        tokens.append(item["reason"])
+        if isinstance(error.get("status"), str):
+            tokens.append(error["status"])
+
+    normalized = [re.sub(r"[^a-z0-9]", "", token.casefold()) for token in tokens]
+    reason_map = {
+        "apikeyinvalid": "api_key_invalid",
+        "keyinvalid": "api_key_invalid",
+        "invalidapikey": "api_key_invalid",
+        "keyexpired": "api_key_invalid",
+        "apikeyhttpreferrerblocked": "api_key_restricted",
+        "apikeyipaddressblocked": "api_key_restricted",
+        "apikeyserviceblocked": "api_key_restricted",
+        "referernotallowed": "api_key_restricted",
+        "iprefererblocked": "api_key_restricted",
+        "accessnotconfigured": "api_not_enabled",
+        "servicedisabled": "api_not_enabled",
+        "serviceisdisabled": "api_not_enabled",
+        "dailylimitexceeded": "quota_exceeded",
+        "quotaexceeded": "quota_exceeded",
+        "userratelimitexceeded": "quota_exceeded",
+        "ratelimitexceeded": "quota_exceeded",
+        "resourceexhausted": "quota_exceeded",
+        "invalidargument": "invalid_request",
+        "badrequest": "invalid_request",
+        "notfound": "engine_not_found",
+        "permissiondenied": "permission_denied",
+        "unauthenticated": "api_key_invalid",
+    }
+    for token in normalized:
+        if token in reason_map:
+            return reason_map[token]
+
+    if http_status == 401:
+        return "api_key_invalid"
+    if http_status == 403:
+        return "permission_denied"
+    if http_status == 404:
+        return "engine_not_found"
+    if http_status == 400:
+        return "invalid_request"
+    if http_status == 429:
+        return "quota_exceeded"
+    if http_status is not None and 500 <= http_status <= 599:
+        return "provider_unavailable"
+    return "invalid_response"
 
 
 def _fetch_payload(query: str, api_key: str, engine_id: str) -> dict:
@@ -538,8 +615,20 @@ def _fetch_payload(query: str, api_key: str, engine_id: str) -> dict:
             return payload
     except GoogleSearchError:
         raise
-    except (HTTPError, URLError, socket.timeout, TimeoutError, OSError):
-        raise GoogleSearchError("unavailable") from None
+    except HTTPError as exc:
+        payload = None
+        try:
+            raw = exc.read(MAX_RESPONSE_BYTES + 1)
+            if len(raw) <= MAX_RESPONSE_BYTES:
+                payload = json.loads(raw.decode("utf-8-sig"))
+        except (OSError, UnicodeDecodeError, ValueError):
+            pass
+        raise GoogleSearchError(_google_api_error_code(payload, exc.code)) from None
+    except (URLError, socket.timeout, TimeoutError, OSError) as exc:
+        reason = getattr(exc, "reason", None)
+        if isinstance(exc, (socket.timeout, TimeoutError)) or isinstance(reason, (socket.timeout, TimeoutError)):
+            raise GoogleSearchError("network_timeout") from None
+        raise GoogleSearchError("network_unavailable") from None
 
 
 def search(
@@ -775,4 +864,32 @@ def format_result(result: dict, query: str = "", *, compact: bool = False) -> st
         return "ยังไม่ได้ตั้ง Google Programmable Search ครับ ตั้ง GOOGLE_API_KEY และ GOOGLE_CSE_ID ใน environment ของเครื่องก่อน (ไม่ต้องส่ง key ในแชต)"
     if status == "not_found":
         return "Google Search ไม่พบ snippets ที่แสดงได้สำหรับคำค้นนี้ครับ ลองปรับคำค้น; ผมจะไม่เดาหรือขอให้สอนอัตโนมัติ"
+    if status == "unavailable":
+        error_messages = {
+            "api_key_invalid": (
+                "Google ปฏิเสธ API key ครับ ตรวจว่าเป็น key จาก Google Cloud ที่ใช้กับ Custom Search JSON API "
+                "ไม่ใช่ Gemini API key และ key ยังใช้งานได้; อย่าส่ง key ในแชต"
+            ),
+            "api_key_restricted": (
+                "Google ปฏิเสธ API key ตามข้อจำกัดของ key ครับ ตรวจ API/application restrictions "
+                "ใน Google Cloud ให้ใช้กับ Custom Search JSON API และการเรียกจากเครื่องนี้ได้"
+            ),
+            "api_not_enabled": (
+                "Google Cloud ยังไม่ได้เปิด Custom Search JSON API สำหรับ project ของ key หรือ key อยู่คนละ project "
+                "กับ API ที่เปิดไว้ครับ"
+            ),
+            "quota_exceeded": "Google Search ใช้ quota หรือ rate limit ถึงขีดจำกัดแล้วครับ ตรวจ quota ใน Google Cloud แล้วลองใหม่ภายหลัง",
+            "engine_not_found": "Google ไม่พบหรือไม่อนุญาตให้ใช้ CSE ID นี้ครับ ตรวจ Search Engine ID ใน Programmable Search Engine",
+            "invalid_request": "Google ปฏิเสธคำขอครับ ตรวจ CSE ID และการตั้งค่า Programmable Search Engine",
+            "permission_denied": "Google ปฏิเสธสิทธิ์คำขอครับ ตรวจว่าเปิด Custom Search JSON API และข้อจำกัดของ API key ถูกต้อง",
+            "provider_unavailable": "Google Custom Search API ขัดข้องชั่วคราวครับ ลองใหม่ภายหลัง",
+            "network_timeout": "เชื่อมต่อ customsearch.googleapis.com แล้วหมดเวลารอครับ ตรวจเครือข่าย/DNS/VPN ของ Termux แล้วลองใหม่",
+            "network_unavailable": "ติดต่อ customsearch.googleapis.com ไม่ได้ครับ แม้เน็ตใช้ได้ทั่วไป ให้ตรวจ DNS/VPN/firewall หรือการเข้าถึง host นี้",
+            "invalid_response": "Google ส่งผลตอบกลับที่ RCMB อ่านไม่ได้ครับ ตรวจ API key, CSE ID และการตั้งค่า Custom Search JSON API",
+        }
+        return error_messages.get(
+            str(result.get("error") or ""),
+            "Google Search ติดต่อไม่ได้หรือผลตอบกลับใช้ไม่ได้ครับ สถานะ ‘ตั้งแล้ว’ ตรวจแค่ว่ามีค่า ไม่ได้ยืนยันว่า key ใช้ได้; "
+            "ตรวจ API key, Custom Search JSON API, CSE ID, quota และข้อจำกัดใน Google Cloud โดยไม่ส่ง key ในแชต",
+        )
     return "Google Search ติดต่อไม่ได้หรือผลตอบกลับใช้ไม่ได้ครับ ยังไม่บันทึกความรู้และจะไม่เดาคำตอบ"

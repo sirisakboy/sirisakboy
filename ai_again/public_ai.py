@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """
-public_ai.py — final, no-user-key fallback via AI Horde's public chat front.
-============================================================================
+public_ai.py — opt-in, no-user-key analysis via AI Horde's public chat front.
+=============================================================================
 
 - Uses the documented OpenAI-compatible endpoint at oai.aihorde.net.
 - Sends no Authorization header and reads live model IDs from the public model catalog.
@@ -36,7 +36,7 @@ MAX_CHAT_RESPONSE_BYTES = 256 * 1024
 MAX_ANSWER_CHARS = 4_000
 MODEL_TIMEOUT_SECONDS = 10
 CHAT_TIMEOUT_SECONDS = 60
-USER_AGENT = "RCMB/2.0.0 (optional public AI fallback; no user API key)"
+USER_AGENT = "RCMB/2.0.0 (opt-in public AI; no user API key)"
 SYSTEM_PROMPT = (
     "Answer in the same language as the user's question. Be concise and clear. "
     "Do not claim to have checked live sources. If uncertain, say so."
