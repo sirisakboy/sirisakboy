@@ -58,6 +58,11 @@ REQUEST_TIMEOUT_SECONDS = 5
 GOOGLE_SOURCE = "google_search"
 GOOGLE_CONFIDENCE = 35
 USER_AGENT = "RCMB/2.0.0 (Google Search result page text; no link crawling)"
+GOOGLE_API_KEYS_GUIDE_URL = "https://cloud.google.com/docs/authentication/api-keys"
+GOOGLE_CREDENTIALS_CONSOLE_URL = "https://console.cloud.google.com/apis/credentials"
+GOOGLE_SEARCH_API_GUIDE_URL = "https://developers.google.com/custom-search/v1/overview"
+GOOGLE_SEARCH_API_ENABLE_URL = "https://console.cloud.google.com/apis/library/customsearch.googleapis.com"
+GOOGLE_PSE_CONSOLE_URL = "https://programmablesearchengine.google.com/controlpanel/all"
 _PAGE_CONTENT_TYPES = {"text/html", "application/xhtml+xml", "text/plain"}
 _PAGE_REDIRECT_CODES = {301, 302, 303, 307, 308}
 _PAGE_SKIP_TAGS = {
@@ -809,6 +814,24 @@ def save_to_knowledge(db: dict, result: dict) -> dict:
     return {"status": status, "item": item}
 
 
+def _setup_links(*, key: bool = False, api: bool = False, cse: bool = False) -> str:
+    """Return only the official setup links relevant to a Google Search error."""
+    links: list[str] = []
+    if key:
+        links.append(
+            f"สร้าง/จำกัด API key: {GOOGLE_API_KEYS_GUIDE_URL} "
+            f"(หน้า Credentials: {GOOGLE_CREDENTIALS_CONSOLE_URL})"
+        )
+    if api:
+        links.append(f"เปิด Custom Search JSON API: {GOOGLE_SEARCH_API_ENABLE_URL}")
+        links.append(f"เอกสาร API: {GOOGLE_SEARCH_API_GUIDE_URL}")
+    if cse:
+        links.append(f"สร้าง/ตรวจ CSE ID: {GOOGLE_PSE_CONSOLE_URL}")
+    if not links:
+        return ""
+    return " ตั้งค่า: " + " · ".join(links)
+
+
 def format_result(result: dict, query: str = "", *, compact: bool = False) -> str:
     """Extract a short answer from API snippets/page text and show citations."""
     status = str(result.get("status") or "unavailable")
@@ -861,35 +884,55 @@ def format_result(result: dict, query: str = "", *, compact: bool = False) -> st
     if status == "disabled":
         return "ปิด Google Search ไว้ครับ เปิดได้ด้วย AI_AGAIN_GOOGLE_SEARCH=1 และตั้ง GOOGLE_API_KEY กับ GOOGLE_CSE_ID ในเครื่อง"
     if status == "not_configured":
-        return "ยังไม่ได้ตั้ง Google Programmable Search ครับ ตั้ง GOOGLE_API_KEY และ GOOGLE_CSE_ID ใน environment ของเครื่องก่อน (ไม่ต้องส่ง key ในแชต)"
+        return (
+            "ยังไม่ได้ตั้ง Google Programmable Search ครับ ตั้ง GOOGLE_API_KEY และ GOOGLE_CSE_ID ในเครื่องก่อน "
+            "(ไม่ต้องส่ง key ในแชต). "
+            + _setup_links(key=True, api=True, cse=True)
+        )
     if status == "not_found":
         return "Google Search ไม่พบ snippets ที่แสดงได้สำหรับคำค้นนี้ครับ ลองปรับคำค้น; ผมจะไม่เดาหรือขอให้สอนอัตโนมัติ"
     if status == "unavailable":
         error_messages = {
             "api_key_invalid": (
                 "Google ปฏิเสธ API key ครับ ตรวจว่าเป็น key จาก Google Cloud ที่ใช้กับ Custom Search JSON API "
-                "ไม่ใช่ Gemini API key และ key ยังใช้งานได้; อย่าส่ง key ในแชต"
+                "ไม่ใช่ Gemini API key และ key ยังใช้งานได้; อย่าส่ง key ในแชต. "
+                + _setup_links(key=True, api=True)
             ),
             "api_key_restricted": (
                 "Google ปฏิเสธ API key ตามข้อจำกัดของ key ครับ ตรวจ API/application restrictions "
-                "ใน Google Cloud ให้ใช้กับ Custom Search JSON API และการเรียกจากเครื่องนี้ได้"
+                "ใน Google Cloud ให้ใช้กับ Custom Search JSON API และการเรียกจากเครื่องนี้ได้. "
+                + _setup_links(key=True, api=True)
             ),
             "api_not_enabled": (
                 "Google Cloud ยังไม่ได้เปิด Custom Search JSON API สำหรับ project ของ key หรือ key อยู่คนละ project "
-                "กับ API ที่เปิดไว้ครับ"
+                "กับ API ที่เปิดไว้ครับ. "
+                + _setup_links(key=True, api=True)
             ),
             "quota_exceeded": "Google Search ใช้ quota หรือ rate limit ถึงขีดจำกัดแล้วครับ ตรวจ quota ใน Google Cloud แล้วลองใหม่ภายหลัง",
-            "engine_not_found": "Google ไม่พบหรือไม่อนุญาตให้ใช้ CSE ID นี้ครับ ตรวจ Search Engine ID ใน Programmable Search Engine",
-            "invalid_request": "Google ปฏิเสธคำขอครับ ตรวจ CSE ID และการตั้งค่า Programmable Search Engine",
-            "permission_denied": "Google ปฏิเสธสิทธิ์คำขอครับ ตรวจว่าเปิด Custom Search JSON API และข้อจำกัดของ API key ถูกต้อง",
+            "engine_not_found": (
+                "Google ไม่พบหรือไม่อนุญาตให้ใช้ CSE ID นี้ครับ ตรวจ Search Engine ID ใน Programmable Search Engine. "
+                + _setup_links(cse=True)
+            ),
+            "invalid_request": (
+                "Google ปฏิเสธคำขอครับ ตรวจ CSE ID และการตั้งค่า Programmable Search Engine. "
+                + _setup_links(cse=True)
+            ),
+            "permission_denied": (
+                "Google ปฏิเสธสิทธิ์คำขอครับ ตรวจว่าเปิด Custom Search JSON API และข้อจำกัดของ API key ถูกต้อง. "
+                + _setup_links(key=True, api=True)
+            ),
             "provider_unavailable": "Google Custom Search API ขัดข้องชั่วคราวครับ ลองใหม่ภายหลัง",
             "network_timeout": "เชื่อมต่อ customsearch.googleapis.com แล้วหมดเวลารอครับ ตรวจเครือข่าย/DNS/VPN ของ Termux แล้วลองใหม่",
             "network_unavailable": "ติดต่อ customsearch.googleapis.com ไม่ได้ครับ แม้เน็ตใช้ได้ทั่วไป ให้ตรวจ DNS/VPN/firewall หรือการเข้าถึง host นี้",
-            "invalid_response": "Google ส่งผลตอบกลับที่ RCMB อ่านไม่ได้ครับ ตรวจ API key, CSE ID และการตั้งค่า Custom Search JSON API",
+            "invalid_response": (
+                "Google ส่งผลตอบกลับที่ RCMB อ่านไม่ได้ครับ ตรวจ API key, CSE ID และการตั้งค่า Custom Search JSON API. "
+                + _setup_links(key=True, api=True, cse=True)
+            ),
         }
         return error_messages.get(
             str(result.get("error") or ""),
             "Google Search ติดต่อไม่ได้หรือผลตอบกลับใช้ไม่ได้ครับ สถานะ ‘ตั้งแล้ว’ ตรวจแค่ว่ามีค่า ไม่ได้ยืนยันว่า key ใช้ได้; "
-            "ตรวจ API key, Custom Search JSON API, CSE ID, quota และข้อจำกัดใน Google Cloud โดยไม่ส่ง key ในแชต",
+            "ตรวจ API key, Custom Search JSON API, CSE ID, quota และข้อจำกัดใน Google Cloud โดยไม่ส่ง key ในแชต. "
+            + _setup_links(key=True, api=True, cse=True),
         )
     return "Google Search ติดต่อไม่ได้หรือผลตอบกลับใช้ไม่ได้ครับ ยังไม่บันทึกความรู้และจะไม่เดาคำตอบ"

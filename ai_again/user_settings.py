@@ -30,12 +30,19 @@ TOGGLE_DEFAULTS = {
 }
 SECRET_KEYS = {
     "GOOGLE_API_KEY",
+    "GOOGLE_TRANSLATE_API_KEY",
+    "AI_AGAIN_LIBRETRANSLATE_API_KEY",
     "AI_AGAIN_SUPABASE_KEY",
     "AI_AGAIN_DEVICE_TOKEN",
 }
-URL_KEYS = {"AI_AGAIN_SUPABASE_URL"}
+URL_KEYS = {"AI_AGAIN_SUPABASE_URL", "AI_AGAIN_LIBRETRANSLATE_URL"}
+ENUM_VALUES = {
+    "AI_AGAIN_TRANSLATOR_PROVIDER": {"aws", "google", "libretranslate", "offline"},
+}
 NON_SECRET_KEYS = {
+    "AI_AGAIN_TRANSLATOR_PROVIDER",
     "GOOGLE_CSE_ID",
+    "AI_AGAIN_LIBRETRANSLATE_URL",
     "AI_AGAIN_SUPABASE_URL",
     "AI_AGAIN_DEVICE_ID",
     "AI_AGAIN_WHISPER_BIN",
@@ -151,6 +158,11 @@ def validate_value(key: str, value: str) -> str:
         if lowered in {"0", "false", "off", "no"}:
             return "0"
         raise SettingsError("invalid_value")
+    if key in ENUM_VALUES:
+        lowered = value.casefold()
+        if lowered not in ENUM_VALUES[key]:
+            raise SettingsError("invalid_value")
+        return lowered
     if key in SECRET_KEYS or key == "GOOGLE_CSE_ID" or key == "AI_AGAIN_DEVICE_ID":
         if any(char.isspace() for char in value):
             raise SettingsError("invalid_value")

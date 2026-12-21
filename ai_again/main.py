@@ -28,6 +28,7 @@ import getpass
 import os
 import sys
 import textwrap
+import unicodedata
 import warnings
 
 # ให้ import ได้ทั้งรันตรง ๆ (python main.py) และ import เป็นโมดูล
@@ -51,6 +52,7 @@ import public_ai
 import storage
 import user_settings
 import wikipedia_research
+from tools import agent_translator, aws_translator, log_filter, session_startup, translation_db, translation_store
 
 # ---------------------------------------------------------------
 # สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
@@ -67,9 +69,9 @@ class Paint:
     @classmethod
     def green(cls, t): return cls._wrap("32", t)
     @classmethod
-    def yellow(cls, t): return cls._wrap("33", t)
+    def yellow(cls, t): return cls._wrap("33;1", t)
     @classmethod
-    def red(cls, t):   return cls._wrap("31", t)
+    def red(cls, t):   return cls._wrap("31;1", t)
     @classmethod
     def gray(cls, t):  return cls._wrap("90", t)
     @classmethod
@@ -81,13 +83,249 @@ def say(text: str = "") -> None:
     sys.stdout.flush()
 
 
+_RESPONSE_RED_MARKERS = (
+    "⚠", "🚫", "❌", "⛔", "error", "failed", "warning", "danger", "unsafe",
+    "not found", "unavailable", "timeout", "invalid", "quota", "rate limit",
+    "delete", "remove", "ล้มเหลว", "ไม่สำเร็จ", "ถูกบล็อก", "ปฏิเสธ", "อันตราย",
+    "ระวัง", "คำเตือน", "ห้าม", "ลบ", "ล้าง", "ยกเลิก", "อาจผิดหรือล้าสมัย",
+    "ยังไม่มี", "ยังไม่ได้", "ยังไม่ตั้ง", "ยังตั้งค่าไม่ครบ", "ขาด ", "ไม่พบ",
+    "ใช้ไม่ได้", "ไม่ถูกต้อง", "ติดต่อไม่ได้", "อ่านไม่ได้", "ไม่สามารถ", "มีปัญหา",
+    "หมดเวลารอ", "จำกัดคำขอ", "ยังไม่พร้อม", "ไม่ใช่การยืนยัน", "อาจไม่ครบ",
+    "รีเฟรชไม่สำเร็จ", "หมดอายุแล้ว",
+)
+_RESPONSE_YELLOW_MARKERS = (
+    "🧠", "🔎", "📡", "📈", "📊", "ขั้นตอน", "วิเคราะห์", "analysis", "ประมวลผล",
+    "processing", "step", "กำลัง", "คำแนะนำ", "recommend", "สถานะ", "status",
+    "หลักฐาน", "evidence", "แหล่งข้อมูล", "แหล่งอ้างอิง", "source", "อ่านหน้าเว็บ",
+    "แผน read-only", "plan",
+)
+
+
+def _response_line_tone(line: str, fallback: str) -> str:
+    lowered = str(line or "").casefold()
+    if any(marker.casefold() in lowered for marker in _RESPONSE_RED_MARKERS):
+        return "red"
+    if fallback in {"red", "yellow"}:
+        return fallback
+    if any(marker.casefold() in lowered for marker in _RESPONSE_YELLOW_MARKERS):
+        return "yellow"
+    return "green"
+
+
+_SOURCE_HEADING_PREFIXES = (
+    "🔎 Google Search —",
+    "🔎 สรุปสั้นจาก Google Search",
+    "🔎 พบข้อความนำจาก Wikipedia",
+    "🔄 ตรวจใหม่และอัปเดตสำเนา offline จาก Wikipedia",
+    "📚 ข้อความจากสำเนา Wikipedia",
+    "📚 ปิดการค้นออนไลน์; ใช้สำเนา Wikipedia",
+    "⚠️ รีเฟรชไม่สำเร็จ; ใช้สำเนาที่ยังไม่หมดอายุ",
+    "📚 Motozmo (motozmo.com) —",
+    "แหล่งที่มา:",
+    "แหล่งอ้างอิง:",
+    "อ่านต้นฉบับ:",
+    "citation:",
+    "source:",
+)
+_WARNING_PREFIXES = (
+    "⚠", "🚫", "❌", "⛔", "warning", "error", "failed", "danger", "unsafe",
+    "คำเตือน", "ล้มเหลว", "ไม่สำเร็จ", "ถูกบล็อก", "ปฏิเสธ", "อันตราย", "ระวัง",
+    "ยังไม่มี", "ยังไม่ได้", "ยังไม่ตั้ง", "ยังตั้งค่าไม่ครบ", "ขาด ", "ไม่พบ",
+    "ใช้ไม่ได้", "ไม่ถูกต้อง", "ติดต่อไม่ได้", "อ่านไม่ได้", "ไม่สามารถ",
+    "คำตอบสร้างโดยโมเดลชุมชน", "คำค้นมีข้อมูลส่วนตัว", "ข้อมูลนี้เปลี่ยนเร็ว",
+)
+_WARNING_PHRASES = (
+    "อาจไม่ครบ", "ไม่ใช่การยืนยัน", "ไม่ใช่ llm", "อาจผิดหรือล้าสมัย", "ควรตรวจต้นทาง",
+    "google ปฏิเสธ", "supabase ปฏิเสธ", "ai horde ปฏิเสธ", "รีเฟรชไม่สำเร็จ",
+    "ไม่สำเร็จ", "ไม่พบ", "ใช้ไม่ได้", "ไม่ถูกต้อง", "ติดต่อไม่ได้", "อ่านไม่ได้",
+    "มีปัญหา", "หมดเวลารอ", "จำกัดคำขอ", "ยังไม่พร้อม", "ไม่มีโมเดลที่พร้อม",
+    "ยังไม่ได้ตั้ง", "ยังตั้งค่าไม่ครบ", "ไม่ได้ในตอนนี้",
+)
+
+
+def _is_source_heading(line: str) -> bool:
+    stripped = line.lstrip()
+    lowered = stripped.casefold()
+    if any(stripped.startswith(prefix) for prefix in _SOURCE_HEADING_PREFIXES):
+        return True
+    return stripped.startswith("(") and "จากความรู้ที่บันทึกไว้:" in lowered
+
+
+def _is_warning_line(line: str) -> bool:
+    lowered = line.lstrip().casefold()
+    return (
+        any(lowered.startswith(prefix.casefold()) for prefix in _WARNING_PREFIXES)
+        or any(phrase.casefold() in lowered for phrase in _WARNING_PHRASES)
+    )
+
+
+def _content_sections(
+    lines: list[str],
+    *,
+    normal_label: str,
+    normal_tone: str,
+) -> list[tuple[str, str, str]]:
+    """Split contiguous warning paragraphs from answer or evidence content."""
+    sections: list[tuple[str, str, str]] = []
+    current_tone: str | None = None
+    current_lines: list[str] = []
+
+    def flush() -> None:
+        nonlocal current_tone, current_lines
+        body = "\n".join(current_lines).strip()
+        if body and current_tone:
+            if current_tone == "red":
+                sections.append(("คำเตือน · ตรวจสอบก่อนใช้", body, "red"))
+            else:
+                sections.append((normal_label, body, normal_tone))
+        current_tone = None
+        current_lines = []
+
+    for line in lines:
+        if not line.strip():
+            if current_lines and current_lines[-1] != "":
+                current_lines.append("")
+            continue
+        warning = _is_warning_line(line)
+        line_tone = "red" if warning else normal_tone
+        if current_tone is not None and line_tone != current_tone:
+            flush()
+        current_tone = line_tone
+        current_lines.append(line)
+    flush()
+    return sections
+
+
+def _result_sections(lines: list[str]) -> list[tuple[str, str, str]]:
+    """Separate the answer, warnings, and external source/evidence blocks."""
+    source_index = next(
+        (index for index, line in enumerate(lines) if _is_source_heading(line)),
+        len(lines),
+    )
+    answer_lines = lines[:source_index]
+    evidence_lines = lines[source_index:]
+    sections = _content_sections(
+        answer_lines,
+        normal_label="คำตอบ",
+        normal_tone="green",
+    )
+    sections.extend(_content_sections(
+        evidence_lines,
+        normal_label="แหล่งข้อมูลประกอบ · ไม่ใช่การยืนยันคำตอบ",
+        normal_tone="yellow",
+    ))
+    if sections:
+        return sections
+    body = "\n".join(lines).strip()
+    first_line = next((line for line in lines if line.strip()), "")
+    is_alert = _response_line_tone(first_line, "green") == "red"
+    return [("แจ้งเตือน" if is_alert else "คำตอบ / ผลลัพธ์", body, "red" if is_alert else "green")]
+
+
+def response_sections(text: str) -> list[tuple[str, str, str]]:
+    """Build compact, semantically separated terminal sections for a reply."""
+    lines = str(text or "").splitlines()
+    if not any(line.strip() for line in lines):
+        return []
+
+    thought_heading = next(
+        (index for index, line in enumerate(lines) if "ULTRATHINK — บันทึกการคิด" in line),
+        None,
+    )
+    answer_marker = next(
+        (index for index, line in enumerate(lines) if line.strip().casefold() == "คำตอบ:"),
+        None,
+    )
+    if thought_heading is not None and answer_marker is not None and answer_marker > thought_heading:
+        sections: list[tuple[str, str, str]] = []
+        work_lines = lines[:answer_marker]
+        answer_lines = lines[answer_marker + 1:]
+        if any(line.strip() for line in work_lines):
+            sections.append(("ขั้นตอน / บันทึกการทำงาน · ยังไม่ใช่คำตอบ", "\n".join(work_lines).strip(), "yellow"))
+        sections.extend(_result_sections(answer_lines))
+        return sections
+    return _result_sections(lines)
+
+
+_UNSAFE_TERMINAL_FORMATTING = frozenset(
+    "\u200b\u200e\u200f\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069"
+)
+
+
+def _safe_terminal_line(line: str) -> str:
+    """Neutralize terminal control/bidi characters in stored or provider text."""
+    safe: list[str] = []
+    for char in str(line or ""):
+        if char == "\t":
+            safe.append("    ")
+        elif unicodedata.category(char) in {"Cc", "Cs"} or char in _UNSAFE_TERMINAL_FORMATTING:
+            safe.append(" ")
+        else:
+            safe.append(char)
+    return "".join(safe)
+
+
+def _paint_tone(text: str, tone: str) -> str:
+    paint = {"red": Paint.red, "yellow": Paint.yellow, "green": Paint.green}.get(tone, Paint.green)
+    return paint(text)
+
+
 def ai_say(text: str) -> None:
-    """พิมพ์ข้อความของ AI พร้อมชื่อนำหน้า (ตัดบรรทัดให้อ่านง่ายบนมือถือ)"""
-    lines = str(text).split("\n")
-    prefix = Paint.cyan("RCMB ▸ ")
-    say(prefix + lines[0])
-    for line in lines[1:]:
-        say("           " + line)
+    """Show answers, work notes, evidence, and warnings as distinct color-coded blocks."""
+    sections = response_sections(text)
+    for index, (label, body, section_tone) in enumerate(sections):
+        badge = {"red": "🔴", "yellow": "🟡", "green": "🟢"}.get(section_tone, "🟢")
+        say(Paint.gray("────────────────────"))
+        say(_paint_tone(f"RCMB ▸ {badge} {label}", section_tone))
+        for line in body.splitlines():
+            if not line.strip():
+                say("")
+                continue
+            safe_line = _safe_terminal_line(line)
+            say(_paint_tone(safe_line, _response_line_tone(line, section_tone)))
+        say(Paint.gray("────────────────────"))
+        if index + 1 < len(sections):
+            say("")
+
+
+def _processing_hint(text: str) -> str | None:
+    """Return a brief pre-result status for queries and commands that may take time."""
+    value = str(text or "").strip()
+    if not value:
+        return None
+    if not value.startswith("/"):
+        return "กำลังคิดคำตอบและตรวจแหล่งที่เปิดไว้ถ้าจำเป็น — ข้อความนี้ยังไม่ใช่คำตอบ"
+
+    command, _, argument = value[1:].partition(" ")
+    command = command.casefold()
+    argument = argument.strip()
+    if command in {"คิด", "think", "why"} and argument:
+        return "กำลังสรุปขั้นตอนก่อนคำตอบ"
+    if command in {"shell", "run", "รัน"} and argument.casefold().startswith("auto "):
+        return "กำลังตรวจแผน read-only และข้อจำกัดความปลอดภัยก่อนเริ่มงาน"
+    if command in {"วาดรูป", "draw"} and argument:
+        return "กำลังตรวจ opt-in และความปลอดภัยก่อนส่งคำขอภาพ"
+    if command in {"ข่าว", "news"} and argument:
+        return "กำลังดึงข่าวจากแหล่ง RSS ที่ตั้งไว้"
+    if command in {"วิกิ", "wiki"} and argument and argument.casefold() not in {"สถานะ", "status"}:
+        return "กำลังค้นหรือเปิดสำเนา Wikipedia"
+    cloud_action = argument.casefold().split(maxsplit=1)[0] if argument else ""
+    if command in {"คลาวด์", "cloud", "sync"} and cloud_action in {
+        "ตรวจ", "test", "status", "ส่ง", "push", "sync", "รับ", "pull", "download", "รีไทร์", "retry",
+    }:
+        return "กำลังตรวจหรือซิงค์ข้อมูลกับ Supabase ตามคำสั่ง"
+    if command in {"ai-tools", "aitools"} and argument.casefold() in {"", "models"}:
+        return "กำลังดึงเฉพาะรายชื่อโมเดลจาก PublicAI"
+    return None
+
+
+def _processing_say(progress: str) -> None:
+    """Render pre-result status as its own yellow, framed block."""
+    border = Paint.yellow("────────────────────")
+    say(border)
+    say(Paint.yellow("RCMB ▸ 🟡 กำลังประมวลผล"))
+    say(Paint.yellow(_safe_terminal_line(progress)))
+    say(border)
 
 
 def banner(db: dict) -> None:
@@ -145,6 +383,11 @@ _SETTINGS_TOGGLE_LABELS = {
 _SETTINGS_VALUES = {
     "google-key": "GOOGLE_API_KEY",
     "google-api-key": "GOOGLE_API_KEY",
+    "google-translate-key": "GOOGLE_TRANSLATE_API_KEY",
+    "google-translate-api-key": "GOOGLE_TRANSLATE_API_KEY",
+    "libretranslate-url": "AI_AGAIN_LIBRETRANSLATE_URL",
+    "libretranslate-key": "AI_AGAIN_LIBRETRANSLATE_API_KEY",
+    "libretranslate-api-key": "AI_AGAIN_LIBRETRANSLATE_API_KEY",
     "google-cse": "GOOGLE_CSE_ID",
     "google-cse-id": "GOOGLE_CSE_ID",
     "supabase-url": "AI_AGAIN_SUPABASE_URL",
@@ -167,6 +410,10 @@ _SETTINGS_VALUES.update(
 )
 _SETTINGS_LABELS = {
     "GOOGLE_API_KEY": "Google API key",
+    "GOOGLE_TRANSLATE_API_KEY": "Google Cloud Translation API key",
+    "AI_AGAIN_LIBRETRANSLATE_API_KEY": "LibreTranslate API key (optional)",
+    "AI_AGAIN_LIBRETRANSLATE_URL": "LibreTranslate HTTPS root URL",
+    "AI_AGAIN_TRANSLATOR_PROVIDER": "Translation provider",
     "GOOGLE_CSE_ID": "Google CSE ID",
     "AI_AGAIN_SUPABASE_URL": "Supabase URL",
     "AI_AGAIN_SUPABASE_KEY": "Supabase publishable key",
@@ -203,6 +450,17 @@ def _google_setup_feedback(status: dict | None = None) -> str:
         details = f"Google Search ยังตั้งค่าไม่ครบ — ขาด {', '.join(missing_labels)}"
         if setup_commands:
             details += f"; ตั้งด้วย {' และ '.join(setup_commands)}"
+        if google_search.API_KEY_ENV in missing:
+            details += (
+                "\nสร้าง/จำกัด Google Cloud API key: "
+                f"{aws_translator.GOOGLE_API_KEYS_GUIDE_URL} — เปิด Custom Search JSON API: "
+                f"{aws_translator.GOOGLE_SEARCH_API_ENABLE_URL}"
+            )
+        if google_search.ENGINE_ID_ENV in missing:
+            details += (
+                "\nสร้าง Search Engine ID ที่ Programmable Search Engine: "
+                f"{aws_translator.GOOGLE_PSE_CONSOLE_URL}"
+            )
         details += "\nGoogle API key ต้องเป็น key จาก Google Cloud ที่เปิด Custom Search JSON API; Gemini API key ใช้แทนไม่ได้ครับ"
         return details
 
@@ -416,6 +674,12 @@ class App:
                 ("/shell metrics", "ดูอัตราสำเร็จ เวลา CPU/RAM ของงานอัตโนมัติย้อนหลัง"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
+                ("/translate [ข้อความ]", "แปลไทย-อังกฤษโดยใช้คำแปล JSONL ที่อนุมัติก่อน แล้วจึงเรียก provider ที่เลือก"),
+                ("/translate-fix ไทย = English", "สอน/แก้คำแปลด้วยมือ; บันทึก source=manual, score=100, approved=1"),
+                ("/translate-logs [--date YYYY-MM-DD]", "ดูผลล่าสุด หรือ LOG ดิบรายวันที่ระบุ"),
+                ("/translate-filter [--date YYYY-MM-DD]", "คัดกรอง LOG รายวันลงไฟล์ JSONL ตามเรื่อง โดยคง LOG ดิบไว้"),
+                ("/translate-stats", "ดูจำนวนแถวต่อไฟล์, ไฟล์ใกล้เต็ม และ AWS calls ที่ประหยัด"),
+                ("/session-start", "สั่งตรวจ LOG เก่าด้วยมือ; เก็บ LOG วันเดิมไว้เสมอ"),
                 ("/ai-tools models", "ดึงเฉพาะรายชื่อ model จาก PublicAI เมื่อเรียกคำสั่ง; ไม่ส่ง prompt/ความจำ"),
                 ("/model-assets [scan <path>|findings]", "สแกน weights/ภาพในเครื่องแบบ read-only หรือดูบันทึกผลค้น MotorBoy; ไม่อัปโหลด/คัดลอกไฟล์"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
@@ -2381,11 +2645,50 @@ class App:
                 detail = ""
             lines.append(f"   • {label}: {state}{detail}")
 
+        translation_status = aws_translator.config_status()
+        provider_labels = {
+            "aws": "AWS Translate",
+            "google": "Google Cloud Translation API",
+            "libretranslate": "LibreTranslate",
+            "offline": "Offline / passthrough",
+        }
+        lines.extend([
+            "",
+            "ตัวแปลภาษา (เลือกใช้ทีละเจ้า):",
+            f"   • ที่เลือก: {provider_labels[translation_status['provider']]}",
+            "   • เลือกได้: aws | google | libretranslate | offline",
+            "   • หากเจ้าที่เลือกใช้ไม่ได้ จะคืนข้อความเดิมแบบ offline; ไม่ส่งต่อไป provider อื่น",
+            "   • AWS Translate: "
+            + ("credentials ตั้งแล้ว" if translation_status["aws_credentials_configured"] else "ยังไม่ตั้ง credentials"),
+            "   • Google Cloud Translation: "
+            + ("API key ตั้งแล้ว (ซ่อนค่า)" if translation_status["google_credentials_configured"] else "ยังไม่ตั้ง API key"),
+            "   • LibreTranslate: "
+            + ("URL ตั้งแล้ว" if translation_status["libretranslate_url_configured"] else "ยังไม่ตั้ง HTTPS URL")
+            + ("; API key ตั้งแล้ว (ซ่อนค่า)" if translation_status["libretranslate_api_key_configured"]
+               else "; API key อาจจำเป็นตาม instance — ถ้าถูกขอให้ตั้ง libretranslate-key"),
+        ])
+
+        lines.extend([
+            "",
+            "ลิงก์สร้าง key / วิธีตั้งค่า (provider ภายนอกจะรับเฉพาะข้อความที่สั่งแปล):",
+            "   • AWS Translate: " + aws_translator.PROVIDER_SETUP_HINTS["aws"],
+            "   • Google Translate: " + aws_translator.PROVIDER_SETUP_HINTS["google"],
+            "   • LibreTranslate: " + aws_translator.PROVIDER_SETUP_HINTS["libretranslate"],
+            "   • Google Search: API key " + aws_translator.GOOGLE_API_KEYS_GUIDE_URL
+            + "; เปิด Custom Search JSON API " + aws_translator.GOOGLE_SEARCH_API_ENABLE_URL,
+            "     สร้าง CSE ID: " + aws_translator.GOOGLE_PSE_CONSOLE_URL,
+            "   • Supabase: สร้าง project/key ที่ " + aws_translator.SUPABASE_PROJECTS_URL
+            + " ; คู่มือ key " + aws_translator.SUPABASE_API_KEYS_GUIDE_URL
+            + "; ใช้ publishable key ไม่ใช้ service_role; /คลาวด์ ตั้งค่า สร้าง device token ให้",
+            "   • AI Horde public-ai ไม่ต้องสร้าง API key; ใช้ /ตั้งค่า เปิด public-ai หลังอ่าน privacy ใน README",
+        ])
+
         lines.extend(["", "คีย์/ค่าการเชื่อมต่อ:"])
         value_order = (
-            "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "AI_AGAIN_SUPABASE_URL",
-            "AI_AGAIN_SUPABASE_KEY", "AI_AGAIN_DEVICE_ID", "AI_AGAIN_DEVICE_TOKEN",
-            "AI_AGAIN_WHISPER_BIN", "AI_AGAIN_WHISPER_MODEL",
+            "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "GOOGLE_TRANSLATE_API_KEY",
+            "AI_AGAIN_LIBRETRANSLATE_URL", "AI_AGAIN_LIBRETRANSLATE_API_KEY",
+            "AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY", "AI_AGAIN_DEVICE_ID",
+            "AI_AGAIN_DEVICE_TOKEN", "AI_AGAIN_WHISPER_BIN", "AI_AGAIN_WHISPER_MODEL",
             "AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE", "AI_AGAIN_OSIRIS_URL",
         )
         for key in value_order:
@@ -2407,12 +2710,73 @@ class App:
             "   /ตั้งค่า ปิด <ชื่อแหล่ง>",
             "   ตัวอย่าง: /ตั้งค่า เปิด google  หรือ  /ตั้งค่า เปิด public-ai",
             "   เปิดทีละแหล่ง; ไม่มีคำสั่งเปิดหมด เพื่อไม่เปิดบริการภายนอกโดยไม่ตั้งใจ",
-            "   /ตั้งค่า ตั้ง <google-key|google-cse-id|supabase-url|supabase-key|device-id|device-token|whisper-bin|whisper-model|motozmo-server|motozmo-node|osiris-url>",
+            "   /ตั้งค่า แปล <aws|google|libretranslate|offline> — เลือก provider แปลภาษา; ใช้ตัวที่เลือกเท่านั้น",
+            "   หาก provider ที่เลือกใช้ไม่ได้ จะคืนข้อความเดิมแบบ offline; ไม่มีการส่งต่อไปบริการอื่น",
+            "   /ตั้งค่า ตั้ง <ชื่อค่า> (ค่าจะถูกถามแบบซ่อน; aliases ที่รองรับ):",
+            "      google-key, google-cse-id, google-translate-key, libretranslate-url, libretranslate-key",
+            "      supabase-url, supabase-key, device-id, device-token, whisper-bin, whisper-model,",
+            "      motozmo-server, motozmo-node, osiris-url",
             "   /ตั้งค่า ล้าง <ชื่อค่า>  — ลบเฉพาะค่าที่บันทึกในเครื่อง",
             "การตั้ง key ใช้ prompt ที่ซ่อนการพิมพ์; ห้ามใส่ค่าต่อท้ายคำสั่งหรือส่ง key ในแชต",
             "ค่าใน environment ของ shell มีสิทธิ์เหนือค่าที่บันทึกไว้เมื่อเริ่มโปรแกรมใหม่",
         ])
         return "\n".join(lines), False
+
+    def _set_translation_provider(self, value: str) -> tuple[str, bool]:
+        token = _settings_token(value)
+        aliases = {
+            "aws": "aws",
+            "aws-translate": "aws",
+            "google": "google",
+            "google-cloud": "google",
+            "google-translate": "google",
+            "libre": "libretranslate",
+            "libretranslate": "libretranslate",
+            "public": "libretranslate",
+            "สาธารณะ": "libretranslate",
+            "offline": "offline",
+            "ออฟไลน์": "offline",
+        }
+        provider = aliases.get(token)
+        if provider is None:
+            return "เลือกได้เฉพาะ aws, google, libretranslate หรือ offline ตามเมนู /ตั้งค่า ครับ", False
+        try:
+            user_settings.set_value(
+                "AI_AGAIN_TRANSLATOR_PROVIDER",
+                provider,
+                C.MEMORY_DIR,
+            )
+        except user_settings.SettingsError as exc:
+            return self._settings_error(exc), False
+        self.settings_load_error = ""
+        provider_labels = {
+            "aws": "AWS Translate",
+            "google": "Google Cloud Translation API",
+            "libretranslate": "LibreTranslate",
+            "offline": "Offline / passthrough",
+        }
+        message = f"บันทึกตัวแปลภาษาเป็น {provider_labels[provider]} แล้วครับ"
+        if provider in {"aws", "google", "libretranslate"}:
+            message += (
+                "\nข้อความที่สั่งแปลจะถูกส่งไปยัง provider ที่เลือกเท่านั้น; "
+                "ไม่มีการส่งต่อไปเจ้าอื่นเมื่อใช้ไม่ได้"
+            )
+        status = aws_translator.config_status()
+        if provider == "aws" and not status["aws_credentials_configured"]:
+            message += "\n" + aws_translator.PROVIDER_MISSING_WARNINGS["aws"]
+        elif provider == "google" and not status["google_credentials_configured"]:
+            message += "\n" + aws_translator.PROVIDER_MISSING_WARNINGS["google"]
+        elif provider == "libretranslate" and not status["libretranslate_url_configured"]:
+            message += "\n" + aws_translator.PROVIDER_MISSING_WARNINGS["libretranslate"]
+        elif provider == "libretranslate" and not status["libretranslate_api_key_configured"]:
+            message += (
+                "\nAPI key ไม่จำเป็นทุก instance; หาก server ขอ key ให้ขอจาก operator "
+                "แล้วตั้ง /ตั้งค่า ตั้ง libretranslate-key. คู่มือ: "
+                f"{aws_translator.LIBRETRANSLATE_DOCS_URL}"
+            )
+        elif provider == "offline":
+            message += "\nไม่มีข้อความส่งออกไปยังบริการแปลภาษา"
+        return message, False
 
     def _settings_error(self, exc: user_settings.SettingsError) -> str:
         messages = {
@@ -2485,6 +2849,32 @@ class App:
         message = f"บันทึก {_SETTINGS_LABELS[key]} แล้วครับ (จะไม่แสดงค่าจริง)"
         if key in {google_search.API_KEY_ENV, google_search.ENGINE_ID_ENV}:
             message += "\n" + _google_setup_feedback()
+        if key == "GOOGLE_TRANSLATE_API_KEY":
+            message += (
+                "\nเปิด API/สร้างหรือจำกัด key ได้ที่ "
+                f"{aws_translator.GOOGLE_TRANSLATE_ENABLE_URL} และ "
+                f"{aws_translator.GOOGLE_API_KEYS_GUIDE_URL}; "
+                "ตรวจ billing แล้วเลือก /ตั้งค่า แปล google. ค่าจริงไม่ถูกแสดง"
+            )
+        elif key == "AI_AGAIN_LIBRETRANSLATE_URL":
+            message += (
+                "\nเลือก instance ที่เชื่อถือได้และดู API docs: "
+                f"{aws_translator.LIBRETRANSLATE_DOCS_URL}; "
+                "หากต้องใช้ API key ให้ขอจาก operator แล้วตั้ง /ตั้งค่า ตั้ง libretranslate-key"
+            )
+        elif key == "AI_AGAIN_LIBRETRANSLATE_API_KEY":
+            message += (
+                "\nใช้ key ของ LibreTranslate instance ที่ตั้ง URL ไว้เท่านั้น; "
+                f"คู่มือ: {aws_translator.LIBRETRANSLATE_DOCS_URL}; ค่าจริงไม่ถูกแสดง"
+            )
+        if key in {"AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY"}:
+            message += (
+                "\nสร้าง project/ดู publishable key ที่ "
+                f"{aws_translator.SUPABASE_PROJECTS_URL}; คู่มือ key: "
+                f"{aws_translator.SUPABASE_API_KEYS_GUIDE_URL}; ใช้ publishable key ไม่ใช้ service_role"
+            )
+        elif key == "AI_AGAIN_DEVICE_TOKEN":
+            message += "\nแนะนำให้ใช้ /คลาวด์ ตั้งค่า เพื่อสร้าง token ใหม่และ SQL hash ที่ตรงกัน"
         if key == "AI_AGAIN_OSIRIS_URL":
             message += "\nค่า URL จะมีผลกับ OSIRIS snapshot เมื่อเริ่ม session ใหม่ครับ"
         return message, False
@@ -2501,6 +2891,29 @@ class App:
             message = f"ไม่มีค่า local ของ {_SETTINGS_LABELS[key]} ให้ลบ; ค่า environment เดิมไม่ได้เปลี่ยนครับ"
         else:
             message = f"ลบค่า local ของ {_SETTINGS_LABELS[key]} แล้วครับ (ค่า environment ของ shell เดิมยังมีสิทธิ์เหนือกว่า)"
+        if key in {google_search.API_KEY_ENV, google_search.ENGINE_ID_ENV}:
+            message += "\n" + _google_setup_feedback()
+        if key == "GOOGLE_TRANSLATE_API_KEY":
+            message += (
+                "\nหากยังต้องการใช้ Google Translate ให้เปิด API/สร้าง key ที่ "
+                f"{aws_translator.GOOGLE_TRANSLATE_ENABLE_URL} และ "
+                f"{aws_translator.GOOGLE_API_KEYS_GUIDE_URL}; "
+                "ตั้งด้วย /ตั้งค่า ตั้ง google-translate-key"
+            )
+        elif key in {"AI_AGAIN_LIBRETRANSLATE_URL", "AI_AGAIN_LIBRETRANSLATE_API_KEY"}:
+            message += (
+                "\nตรวจคู่มือ instance ที่เชื่อถือได้: "
+                f"{aws_translator.LIBRETRANSLATE_DOCS_URL}; "
+                "หาก URL/key ไม่ครบ การแปลจะคืนข้อความเดิมแบบ offline"
+            )
+        if key in {"AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY"}:
+            message += (
+                "\nสร้าง project/ดู publishable key ที่ "
+                f"{aws_translator.SUPABASE_PROJECTS_URL}; คู่มือ key: "
+                f"{aws_translator.SUPABASE_API_KEYS_GUIDE_URL}; ใช้ publishable key ไม่ใช้ service_role"
+            )
+        elif key == "AI_AGAIN_DEVICE_TOKEN":
+            message += "\nใช้ /คลาวด์ ตั้งค่า เพื่อสร้าง token ใหม่และ SQL hash ที่ตรงกัน"
         if key == "AI_AGAIN_OSIRIS_URL":
             message += "\nค่า URL จะมีผลกับ OSIRIS snapshot เมื่อเริ่ม session ใหม่ครับ"
         return message, False
@@ -2515,6 +2928,10 @@ class App:
         rest = rest.strip() if separator else ""
         if action_key in {"status", "show", "list", "menu", "help", "สถานะ", "ดู", "รายการ", "ช่วยเหลือ"}:
             return self._settings_menu()
+        if action_key in {"แปล", "translate", "translator", "provider", "ตัวแปล"}:
+            if not rest:
+                return self._settings_menu()
+            return self._set_translation_provider(rest)
 
         if action_key in {"เปิด", "enable", "on", "เปิดใช้"}:
             key = self._settings_toggle_key(rest)
@@ -2551,6 +2968,126 @@ class App:
             return "รูปแบบ: /ai-tools models — ดึงรายชื่อ model จาก PublicAI เท่านั้นครับ", False
         result = ai_tools_cli.list_models()
         return ai_tools_cli.format_result(result), False
+
+    def cmd_translate(self, arg: str = "") -> tuple[str, bool]:
+        """Translate with topic-aware approved cache before the selected provider."""
+        topic, text, parse_error = _extract_translation_topic(str(arg or ""), default=None)
+        if parse_error:
+            return "รูปแบบ: /translate [--topic หัวข้อ] ข้อความไทยหรืออังกฤษ ครับ", False
+        if not text:
+            return "รูปแบบ: /translate [--topic หัวข้อ] ข้อความไทยหรืออังกฤษ ครับ", False
+        source = aws_translator.detect_language(text)
+        if source not in {"th", "en"}:
+            return "ตรวจภาษาไม่สำเร็จ — ระบุข้อความไทยหรืออังกฤษที่ต้องการแปลครับ", False
+        result = (
+            agent_translator.user_to_model_result(text, topic=topic)
+            if source == "th"
+            else agent_translator.model_to_user_result(text, topic=topic)
+        )
+        reply = f"คำแปล: {aws_translator._safe_terminal_text(result['text'])}"
+        if result.get("warning"):
+            reply += f"\n{aws_translator._safe_terminal_text(result['warning'])}"
+        return reply, False
+
+    def cmd_translate_fix(self, arg: str = "") -> tuple[str, bool]:
+        """Store a user's correction as an approved pair under the requested topic."""
+        topic, pair_text, parse_error = _extract_translation_topic(str(arg or ""), default="general")
+        if parse_error or topic is None:
+            return "รูปแบบ: /translate-fix [--topic หัวข้อ] ข้อความไทย = English translation ครับ", False
+        thai, separator, english = pair_text.partition("=")
+        if not separator:
+            return "รูปแบบ: /translate-fix [--topic หัวข้อ] ข้อความไทย = English translation ครับ", False
+        try:
+            saved = translation_store.save(thai, english, topic, "manual", 100)
+        except translation_store.TranslationStoreError as exc:
+            return f"บันทึกคำแปลไม่สำเร็จ ({exc}) ครับ", False
+        return (
+            "รับคำแปลที่พี่แก้แล้วครับ — "
+            f"{aws_translator._safe_terminal_text(saved['th'])} = "
+            f"{aws_translator._safe_terminal_text(saved['en'])} "
+            f"(topic={saved['topic']}, source=manual, score={saved['score']}, approved={saved['approved']})"
+        ), False
+
+    def cmd_translate_logs(self, arg: str = "") -> tuple[str, bool]:
+        """Show the latest filter decisions or one date's raw daily LOG."""
+        tokens = _split_paths(str(arg or "").strip()) if str(arg or "").strip() else []
+        if tokens:
+            if len(tokens) == 2 and tokens[0] == "--date":
+                date = tokens[1]
+            elif len(tokens) == 1 and tokens[0].startswith("--date="):
+                date = tokens[0].split("=", 1)[1]
+            else:
+                return "รูปแบบ: /translate-logs [--date YYYY-MM-DD] ครับ", False
+            try:
+                raw = log_filter.read_daily_log(date)
+            except log_filter.LogFilterError as exc:
+                return f"อ่าน raw LOG ไม่สำเร็จ ({exc}) ครับ", False
+            clock_context = aws_translator.format_log_clock_context(raw["date"])
+            if raw["error"] == "log_missing":
+                return f"{clock_context}\nไม่พบ raw LOG {raw['file']} ครับ", False
+            lines = [
+                clock_context,
+                f"=== Raw LOG {raw['date']} UTC ({raw['total_lines']} แถว) ===",
+            ]
+            for line in raw["lines"]:
+                safe_line = aws_translator._safe_terminal_text(line)
+                if len(safe_line) > 4000:
+                    safe_line = safe_line[:4000] + " … [ตัดทอนเพื่อแสดงผล]"
+                lines.append(safe_line)
+            if raw["truncated"]:
+                lines.append(f"แสดง {len(raw['lines'])} จาก {raw['total_lines']} แถว")
+            return "\n".join(lines), False
+        try:
+            rows = translation_db.get_recent_logs(20)
+        except translation_db.TranslationDBError as exc:
+            return f"อ่าน translation logs ไม่สำเร็จ ({exc}) ครับ", False
+        clock_context = aws_translator.format_log_clock_context()
+        if not rows:
+            return f"{clock_context}\nยังไม่มี translation logs ครับ", False
+        lines = [clock_context, "=== Translation logs ล่าสุด 20 รายการ ==="]
+        for row in rows:
+            lines.append(
+                f"{aws_translator._safe_terminal_text(row['created_at'])} | "
+                f"{aws_translator._safe_terminal_text(row['status'])} | "
+                f"ไทย: {aws_translator._safe_terminal_text(row['th_text'])[:200]} | "
+                f"AWS ดิบ: {aws_translator._safe_terminal_text(row['en_text_raw_from_aws'])[:200]} | "
+                f"สุดท้าย: {aws_translator._safe_terminal_text(row['en_text_final'])[:200]}"
+            )
+        return "\n".join(lines), False
+
+    def cmd_translate_filter(self, arg: str = "") -> tuple[str, bool]:
+        """Filter a selected daily raw LOG into indexed topic shards."""
+        tokens = _split_paths(str(arg or "").strip()) if str(arg or "").strip() else []
+        date: str | None = None
+        if tokens:
+            if len(tokens) == 2 and tokens[0] == "--date":
+                date = tokens[1]
+            elif len(tokens) == 1 and tokens[0].startswith("--date="):
+                date = tokens[0].split("=", 1)[1]
+            else:
+                return "รูปแบบ: /translate-filter [--date YYYY-MM-DD] ครับ", False
+        try:
+            result = log_filter.filter_daily_log(date, emit=False)
+        except log_filter.LogFilterError as exc:
+            return f"คัดกรอง raw LOG ไม่สำเร็จ ({exc}) ครับ", False
+        return aws_translator.format_filter_summary(result), False
+
+    def cmd_translate_stats(self, arg: str = "") -> tuple[str, bool]:
+        """Show per-file capacity, cache hits, AWS savings and legacy archive stats."""
+        if str(arg or "").strip():
+            return "รูปแบบ: /translate-stats ครับ", False
+        try:
+            return aws_translator.format_translation_stats(), False
+        except (translation_store.TranslationStoreError, log_filter.LogFilterError) as exc:
+            return f"อ่านสถิติ translation cache/LOG ไม่สำเร็จ ({exc}) ครับ", False
+
+    def cmd_session_start(self, arg: str = "") -> tuple[str, bool]:
+        """Manually rescan old raw logs; keep any incomplete source file."""
+        if str(arg or "").strip():
+            return "รูปแบบ: /session-start ครับ", False
+        result = session_startup.on_session_start(force=True, emit=False)
+        message = result.get("message") or "ไม่มี LOG เก่าค้าง เริ่มงานได้เลย"
+        return f"{aws_translator.format_log_clock_context()}\n{message}", False
 
     def cmd_model_assets(self, arg: str = "") -> tuple[str, bool]:
         """Inspect local model/image files or show the bundled MotorBoy search note."""
@@ -2886,6 +3423,12 @@ COMMANDS = {
     "voice": App.cmd_voice,
     "ai-tools": App.cmd_ai_tools,
     "aitools": App.cmd_ai_tools,
+    "translate": App.cmd_translate,
+    "translate-fix": App.cmd_translate_fix,
+    "translate-logs": App.cmd_translate_logs,
+    "translate-filter": App.cmd_translate_filter,
+    "translate-stats": App.cmd_translate_stats,
+    "session-start": App.cmd_session_start,
     "model-assets": App.cmd_model_assets,
     "modelassets": App.cmd_model_assets,
     "ช่องทาง": App.cmd_channels,
@@ -2951,6 +3494,38 @@ def _split_paths(text: str) -> list[str]:
         return text.split()
 
 
+def _extract_translation_topic(
+    text: str,
+    *,
+    default: str | None,
+) -> tuple[str | None, str, bool]:
+    """Remove one ``--topic`` option while preserving the remaining phrase."""
+    tokens = _split_paths(text)
+    topic = default
+    retained: list[str] = []
+    found_topic = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--topic":
+            if found_topic or index + 1 >= len(tokens) or tokens[index + 1].startswith("--"):
+                return topic, "", True
+            topic = tokens[index + 1]
+            found_topic = True
+            index += 2
+            continue
+        if token.startswith("--topic="):
+            if found_topic or not token.partition("=")[2]:
+                return topic, "", True
+            topic = token.partition("=")[2]
+            found_topic = True
+            index += 1
+            continue
+        retained.append(token)
+        index += 1
+    return topic, " ".join(retained).strip(), False
+
+
 # ===============================================================
 # ลูปหลัก
 # ===============================================================
@@ -2979,6 +3554,10 @@ def run_cli(db: dict) -> int:
             line = line.strip()
             if not line:
                 continue
+
+            progress = _processing_hint(line)
+            if progress and getattr(sys.stdout, "isatty", lambda: False)():
+                _processing_say(progress)
 
             try:
                 reply, should_exit = app.handle(line)
@@ -3027,12 +3606,30 @@ def run_selftest(db: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "session-start":
+        result = session_startup.on_session_start(force=True, emit=False)
+        print(aws_translator.format_log_clock_context())
+        print(result.get("message") or "ไม่มี LOG เก่าค้าง เริ่มงานได้เลย")
+        return 0
+    if arguments and arguments[0] in {
+        "translate", "translate-fix", "translate-logs", "translate-filter", "translate-stats",
+    }:
+        session_startup.on_session_start()
+        return agent_translator.main(arguments)
+
     parser = argparse.ArgumentParser(
         description="RCMB v2.0.0 — Self-Learning AI สำหรับ Motorboy Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
                "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"\n"
-               "  python main.py --ai-tools models",
+               "  python main.py --ai-tools models\n"
+               "  python main.py translate \"สวัสดีครับ\"\n"
+               "  python main.py translate-fix \"สวัสดีครับ\" \"Hello\"\n"
+               "  python main.py translate-logs --date 2026-12-21\n"
+               "  python main.py translate-filter --date 2026-12-21\n"
+               "  python main.py translate-stats\n"
+               "  python main.py session-start",
     )
     parser.add_argument("--once", metavar="คำถาม", help="ถามครั้งเดียวแล้วจบ")
     parser.add_argument("--teach", metavar="หัวข้อ=คำตอบ", help="สอนความรู้แล้วจบ")
@@ -3052,6 +3649,8 @@ def main(argv: list[str] | None = None) -> int:
         result = ai_tools_cli.list_models()
         print(ai_tools_cli.format_result(result))
         return 0 if result.get("status") == "ok" else 1
+
+    session_startup.on_session_start()
 
     # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
     if args.memory:

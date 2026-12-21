@@ -1437,11 +1437,24 @@ def _run_google_search_suite(temp_dir: str, report: Report) -> None:
         api_failure.get("status") == "unavailable"
         and api_failure.get("error") == "api_not_enabled"
         and "ยังไม่ได้เปิด Custom Search JSON API" in api_failure_text
+        and google_search.GOOGLE_SEARCH_API_ENABLE_URL in api_failure_text
         and raw_error_marker not in repr(api_failure)
         and raw_error_marker not in api_failure_text
         and "fixture-google-key" not in repr(api_failure)
         and "fixture-google-cse" not in repr(api_failure)
         and "fixture-google-key" not in api_failure_text,
+    )
+    invalid_key_text = google_search.format_result({"status": "unavailable", "error": "api_key_invalid"})
+    invalid_engine_text = google_search.format_result({"status": "unavailable", "error": "engine_not_found"})
+    missing_search_setup_text = google_search.format_result({"status": "not_configured"})
+    report.check(
+        "Google Search runtime warnings: มีลิงก์แก้ key/CSE ที่ผิดหรือยังไม่ตั้ง",
+        google_search.GOOGLE_API_KEYS_GUIDE_URL in invalid_key_text
+        and google_search.GOOGLE_SEARCH_API_ENABLE_URL in invalid_key_text
+        and google_search.GOOGLE_PSE_CONSOLE_URL in invalid_engine_text
+        and google_search.GOOGLE_API_KEYS_GUIDE_URL in missing_search_setup_text
+        and google_search.GOOGLE_SEARCH_API_ENABLE_URL in missing_search_setup_text
+        and google_search.GOOGLE_PSE_CONSOLE_URL in missing_search_setup_text,
     )
     report.check(
         "API errors: key/quota/invalid-engine response reasons mapped to safe codes",
@@ -2923,10 +2936,50 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
         report.check("Command: /settings เป็น alias และ Motozmo ปิดเป็นค่าเริ่มต้น",
                      "Motozmo motorcycle repair (opt-in): ปิด" in alias_menu
                      and not app.online_motozmo)
+        provider_reply, _ = app.handle("/settings translate google")
+        provider_menu, _ = app.handle("/settings")
+        invalid_provider_reply, _ = app.handle("/settings translate unknown-provider")
+        provider_file = user_settings._read_file(user_settings.settings_path(app_dir))
+        report.check(
+            "Translation settings: เลือก provider รายเดียว เก็บ local และซ่อน credential status",
+            "Google Cloud Translation API" in provider_reply
+            and "ยังไม่มี Google Cloud Translation" in provider_reply
+            and main_module.aws_translator.GOOGLE_TRANSLATE_ENABLE_URL in provider_reply
+            and "ที่เลือก: Google Cloud Translation API" in provider_menu
+            and "AI_AGAIN_TRANSLATOR_PROVIDER" not in provider_menu
+            and provider_file.get("AI_AGAIN_TRANSLATOR_PROVIDER") == "google"
+            and "GOOGLE_TRANSLATE_API_KEY" not in provider_file,
+        )
+        mocked_google_translation = {
+            "text": "Hello",
+            "translated": True,
+            "source_language": "th",
+            "target_language": "en",
+        }
+        with mock.patch.object(
+            main_module.aws_translator,
+            "_translate_google",
+            return_value=mocked_google_translation,
+        ) as google_translate:
+            selected_translation = main_module.aws_translator.th_to_en("สวัสดี")
+        report.check(
+            "Translation tool: ใช้ provider ที่เลือกใน /ตั้งค่า โดยไม่เรียก network ใน test",
+            selected_translation is mocked_google_translation
+            and google_translate.call_count == 1
+            and google_translate.call_args.args == ("สวัสดี", "th", "en"),
+        )
+        report.check(
+            "Translation settings: ปฏิเสธ provider ที่ไม่รองรับโดยไม่เปลี่ยนตัวเลือก",
+            "เลือกได้เฉพาะ aws, google, libretranslate หรือ offline" in invalid_provider_reply
+            and main_module.aws_translator.selected_translator() == "google",
+        )
         report.check("Google setup menu: อธิบายว่าต้องมี API key + CSE ID และไม่ใช้ Gemini key",
                      "Google API key" in menu
                      and "Google CSE ID" in menu
-                     and "Gemini API key ใช้แทนไม่ได้" in menu)
+                     and "Gemini API key ใช้แทนไม่ได้" in menu
+                     and main_module.aws_translator.GOOGLE_API_KEYS_GUIDE_URL in menu
+                     and main_module.aws_translator.GOOGLE_SEARCH_API_ENABLE_URL in menu
+                     and main_module.aws_translator.GOOGLE_PSE_CONSOLE_URL in menu)
         with mock.patch.dict(os.environ, {
             "AI_AGAIN_GOOGLE_SEARCH": "1",
             "GOOGLE_CSE_ID": "fixture-engine-only",
@@ -2953,6 +3006,15 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
                      "token ตั้งแล้ว" in cloud_setup
                      and cloud_token not in cloud_setup
                      and cloud_token[:4] not in cloud_setup)
+        report.check("Cloud setup: มีลิงก์สร้าง project/API key และเตือนให้ใช้ publishable key",
+                     supabase_sync.SUPABASE_PROJECTS_URL in cloud_setup
+                     and supabase_sync.SUPABASE_API_KEYS_GUIDE_URL in cloud_setup
+                     and "publishable key เท่านั้น" in cloud_setup)
+        cloud_auth_error = supabase_sync._explain_http_error(401, "")
+        report.check("Cloud auth warning: บอกวิธีตรวจ project/key และไม่แนะนำ service_role",
+                     supabase_sync.SUPABASE_API_KEYS_GUIDE_URL in cloud_auth_error
+                     and supabase_sync.SUPABASE_PROJECTS_URL in cloud_auth_error
+                     and "ไม่ใช้ service_role/secret key" in cloud_auth_error)
 
         wiki_reply, _ = app.handle("/ตั้งค่า ปิด wiki")
         moto_reply, _ = app.handle("/settings enable motozmo")
