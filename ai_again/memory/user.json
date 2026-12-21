@@ -2,7 +2,7 @@
   "app": "AI AGAIN v2",
   "version": 2,
   "created": "2026-12-12T14:51:06+00:00",
-  "updated": "2026-12-12T14:51:06+00:00",
+  "updated": "2026-12-21T20:11:24+07:00",
   "name": "พี่บอย",
   "full_name": "Sirisak Khacha (ศิริศักดิ์ ขะชะ)",
   "nickname": "ช่างบอย",
@@ -40,6 +40,6 @@
   "counters": {
     "knowledge_taught": 0,
     "skills_taught": 0,
-    "unknown_asked": 0
+    "unknown_asked": 12
   }
 }
