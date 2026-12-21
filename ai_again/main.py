@@ -43,6 +43,7 @@ import ingester
 import isan
 import learner
 import maintenance
+import model_inventory
 import motozmo
 import offline_support
 import osiris
@@ -416,6 +417,7 @@ class App:
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
                 ("/ai-tools models", "ดึงเฉพาะรายชื่อ model จาก PublicAI เมื่อเรียกคำสั่ง; ไม่ส่ง prompt/ความจำ"),
+                ("/model-assets [scan <path>|findings]", "สแกน weights/ภาพในเครื่องแบบ read-only หรือดูบันทึกผลค้น MotorBoy; ไม่อัปโหลด/คัดลอกไฟล์"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
                 ("/วาดรูป [คำอธิบาย]", "สร้างภาพ SFW จริงผ่าน AI Horde เมื่อ opt-in; ค่าเริ่มต้นปิด"),
                 ("/แต่งเพลง [เรื่อง]", "สร้างเนื้อเพลงเต็มแบบ offline; ใช้ AI Horde เพิ่มได้เมื่อ opt-in (ไม่สร้างเสียงร้อง)"),
@@ -2550,6 +2552,45 @@ class App:
         result = ai_tools_cli.list_models()
         return ai_tools_cli.format_result(result), False
 
+    def cmd_model_assets(self, arg: str = "") -> tuple[str, bool]:
+        """Inspect local model/image files or show the bundled MotorBoy search note."""
+        text = str(arg or "").strip()
+        if not text:
+            return model_inventory.format_inventory(model_inventory.scan_model_assets()), False
+
+        action, separator, rest = text.partition(" ")
+        action = action.strip().casefold()
+        rest = rest.strip() if separator else ""
+        if action in {"scan", "สแกน", "ตรวจ"}:
+            if not rest:
+                return "รูปแบบ: /model-assets scan <path> — ตรวจไฟล์ในเครื่องเท่านั้นครับ", False
+            path = rest
+            if len(path) >= 2 and path[0] == path[-1] and path[0] in {"'", '"'}:
+                path = path[1:-1]
+            if not path.strip():
+                return "ระบุ path ที่ต้องการสแกนให้ชัดเจนครับ", False
+            result = model_inventory.scan_model_assets(path)
+            return model_inventory.format_inventory(result), False
+
+        if action in {"findings", "research", "ผลค้น", "บันทึก"} and not rest:
+            note = model_inventory.load_research_notes()
+            if note.get("status") != "ok":
+                return "เปิดบันทึกผลค้น MotorBoy ที่รวมมากับโปรแกรมไม่ได้ครับ", False
+            return (
+                "📝 ผลค้น MotorBoy/RCMB (บันทึกแบบมีขอบเขต; ไม่ใช่การยืนยันว่าตรวจทุกแหล่ง)\n\n"
+                + note["text"],
+                False,
+            )
+
+        return (
+            "รูปแบบ:\n"
+            "   /model-assets                  สแกน path จาก AI_AGAIN_MODEL_ASSET_ROOT\n"
+            "   /model-assets scan <path>      สแกนโฟลเดอร์ในเครื่องแบบ read-only\n"
+            "   /model-assets findings         ดูผลค้น Drive/GitHub ที่บันทึกไว้\n"
+            "ไม่ส่งไฟล์หรือคำถามไปบริการภายนอก และไม่บันทึกผลสแกนครับ",
+            False,
+        )
+
     def cmd_channels(self, arg: str = "") -> tuple[str, bool]:
         import future
 
@@ -2845,6 +2886,8 @@ COMMANDS = {
     "voice": App.cmd_voice,
     "ai-tools": App.cmd_ai_tools,
     "aitools": App.cmd_ai_tools,
+    "model-assets": App.cmd_model_assets,
+    "modelassets": App.cmd_model_assets,
     "ช่องทาง": App.cmd_channels,
     "channels": App.cmd_channels,
     # คลาวด์

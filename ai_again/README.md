@@ -196,6 +196,17 @@ python main.py --ai-tools models
 
 ใน interactive CLI ใช้ `/ai-tools models`. การเรียกคำสั่งนี้เป็นการยินยอมส่ง HTTP GET ไป PublicAI ในครั้งนั้นโดยตรง; ไม่ต้องเปิด `/ตั้งค่า เปิด public-ai` ซึ่งเป็นสวิตช์ AI Horde สำหรับวิเคราะห์คำถามคนละฟีเจอร์. ส่งเฉพาะ `Accept: application/json` และ `User-Agent` ของ RCMB ไปยัง endpoint คงที่; PublicAI ยังเห็น IP ต้นทางและ metadata การเชื่อมต่อตามปกติ แต่ RCMB ไม่ส่งประวัติแชต, ความจำเจ้าของ, prompt หรือ API key และไม่อ่าน/เขียน RCMB memory. Request มี timeout และขนาด response จำกัด, ปฏิเสธ redirect, และไม่เก็บผลลัพธ์ถาวร. ถ้า API คืนรูปแบบที่ไม่รู้จักหรือเข้าถึงไม่ได้ CLI จะแสดงข้อความผิดพลาดแบบปลอดภัยแทน raw response.
 
+### 🗂️ Model assets — แยกภาพประกอบออกจาก weights
+
+ผลค้นที่บันทึกไว้ใน [`research/motorboy_ai_asset_findings.md`](research/motorboy_ai_asset_findings.md) ระบุขอบเขตชัดเจน: พบภาพ pose 18 ไฟล์ใน Drive รวม 5.332 MiB และภาพประกอบ 25 ไฟล์ใน GitHub tree ที่ตรวจ; **ภาพเหล่านี้ไม่ใช่หลักฐานว่าเป็น training set หรือ model weights**. ใน scope เดิมยังไม่พบ weights/LoRA หรือ trigger word ที่ยืนยันได้ แต่ยังไม่ได้ตรวจทุก archive, branch, release หรือบริการ จึงสรุปไม่ได้ว่าไม่มี weights อยู่ที่อื่น.
+
+```text
+/model-assets findings
+/model-assets scan "/path/to/extracted/model folder"
+```
+
+`findings` แสดงบันทึกผลค้นเดิม. คำถามปกติที่ระบุ MotorBoy/RCMB และถามเรื่อง assets/model จะใช้บันทึก local นี้หลังตรวจความรู้เจ้าของ/ฐานพื้นฐาน แต่ก่อนเรียกบริการภายนอก; คำตอบอ้าง path และวันที่ของบันทึก. `scan` ตรวจโฟลเดอร์ local แบบ read-only; หรือกำหนด `AI_AGAIN_MODEL_ASSET_ROOT` ใน environment แล้วใช้ `/model-assets`. สแกนเฉพาะนามสกุล weights/images ที่รองรับ, อ่าน metadata และ header ขนาดจำกัด, ไม่โหลด checkpoint ด้วย PyTorch/pickle, ไม่รัน/คัดลอก/อัปโหลดไฟล์ และไม่บันทึกผลลง memory. `.safetensors` ตรวจโครง header เบื้องต้นเท่านั้น; ไฟล์ `.ckpt/.pt/.pth/.bin` รายงานเพียงว่าพบไฟล์ ไม่ยืนยันว่าเปิดใช้ได้. การสแกนไม่ใช่การตรวจความปลอดภัยหรือความครบถ้วนของ dataset.
+
 ---
 
 ## 📖 สอน AI ยังไง (สำคัญที่สุด!)
@@ -394,6 +405,9 @@ brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโ�
 | `/shell metrics` | ดูอัตราสำเร็จ เวลา CPU/RAM และสถิติงานอัตโนมัติย้อนหลัง |
 | `/นโยบาย` | ดูนโยบาย Safe Shell |
 | `/ตั้งค่า` | ดูสถานะ และเปิด/ปิดแหล่งข้อมูลหรือจัดการ API keys ผ่าน prompt ซ่อนการพิมพ์; ใช้ `/ตั้งค่า ตั้ง google-key` หรือ `/ตั้งค่า ล้าง google-key` |
+| `/ai-tools models` | ดึงเฉพาะรายชื่อ model IDs จาก PublicAI ตามคำสั่ง |
+| `/model-assets findings` | อ่านบันทึกผลค้น MotorBoy/RCMB พร้อมขอบเขตและสิ่งที่ยังไม่ยืนยัน |
+| `/model-assets scan <path>` | ตรวจ local weights กับภาพแยกหมวดแบบ read-only; ไม่โหลด/คัดลอก/อัปโหลดไฟล์ |
 | `/ช่องทาง` | ดูสถานะจริงของช่องทาง (รวมการตั้งค่า public AI และ local STT) |
 | `/วาดรูป [คำอธิบาย]` | สร้างภาพ SFW ผ่าน AI Horde แบบ anonymous เมื่อ opt-in (ค่าเริ่มต้นปิด) |
 | `/แต่งเพลง [เรื่อง]` | สร้างเนื้อเพลงเต็มแบบ offline; หากเปิด public AI จะใช้ Horde ช่วยร่าง (ไม่สร้างไฟล์เสียง) |
@@ -1007,7 +1021,7 @@ drwxr-xr-x ...
 python main.py --selftest
 ```
 
-รันทดสอบ **506 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
+รันทดสอบ **549 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
@@ -1030,6 +1044,8 @@ python main.py --selftest
 [19] Motozmo MCP: local stdio, explicit opt-in, source citations, privacy and owner-precedence (mock; no Node/network)
 [20] /ตั้งค่า: allowlisted local settings, hidden API-key prompts, validation, toggles, shell precedence and secret-free status
 [21] Offline system support/code review: local checks, manuals, diagnosis/repair/install previews, static syntax/security hints, suggested fixes/roadmap and no-execution wiring
+[22] AI Tools CLI: PublicAI model catalog parsing/transport guards; all network mocked
+[23] Model inventory: fixture weights/images, bounded header checks, trigger metadata, Brain research routing/owner precedence and no persistence/network
 ```
 
 ---
@@ -1213,6 +1229,8 @@ ai_again/
 ├── config.py        ค่าตั้งต้น ตัวตนเจ้าของ ตัวช่วยเวลาไทย
 ├── future.py        AI lyrics, local whisper.cpp transcription, channel readiness; Facebook ปิด
 ├── public_image.py  optional AI Horde image client (anonymous, explicit opt-in)
+├── model_inventory.py ตรวจ assets ในเครื่องแบบ read-only; ไม่โหลด model/checkpoint
+├── research/        บันทึกผลค้น MotorBoy/RCMB และข้อจำกัดของหลักฐาน
 ├── supabase_sync.py ซิงค์ขึ้นคลาวด์ (stdlib, offline-first, มีคิวกันหาย)
 ├── corpus.py        สร้างฐานข้อมูล: สแกน/อ่านทั้งโฟลเดอร์/ทะเบียนไฟล์
 ├── codescan.py      อ่านโค้ด/ค้นในโค้ด/หาปัญหา/จดเคสซ่อม
@@ -1220,7 +1238,7 @@ ai_again/
 ├── xdf.py           อ่าน .xdf (คำจำกัดความตาราง TunerPro)
 ├── cpuid.py         ตรวจ CPU ของ firmware (34 ตระกูล)
 ├── data/            ฐานข้อมูล CPU (จาก ECU-ArchID, MIT)
-├── selftest.py      ชุดทดสอบ 506 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review mocks ไม่ออกเน็ต)
+├── selftest.py      ชุดทดสอบ 549 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review/model inventory ไม่ออกเน็ต)
 ├── ai.sh            ตัวเปิดใช้บน Termux
 ├── memory/          ข้อมูลจริง (JSON หลัก 4 ไฟล์ + คลังภาษาอีสานแยก)
 │   ├── memory.json

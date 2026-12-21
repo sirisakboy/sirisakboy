@@ -32,6 +32,7 @@ import config as C
 import fundamentals
 import google_search
 import learner
+import model_inventory
 import motozmo
 import osiris
 import public_ai
@@ -362,6 +363,22 @@ class Brain:
                     "topic": built_in_general["topic"],
                 }]
                 result["topic_hint"] = built_in_general["topic"]
+                self.last_thought = result
+                return result
+
+        # --- บันทึกผลค้นโครงการ MotorBoy ที่ตรวจไว้ (local; scope/unknown ชัดเจน) ---
+        if not recall["found"]:
+            model_research = model_inventory.answer_research_question(text)
+            if model_research:
+                steps.append("2ข-1) คำถาม MotorBoy assets → ใช้บันทึกผลค้น local พร้อมบอก scope/ข้อที่ยังไม่ยืนยัน")
+                result["reply"] = model_research["reply"]
+                result["sources"] = [{
+                    "id": f"research:{model_research['source']}",
+                    "topic": model_research["topic"],
+                    "source": "local research note",
+                    "as_of": model_research["as_of"],
+                }]
+                result["topic_hint"] = model_research["topic"]
                 self.last_thought = result
                 return result
 

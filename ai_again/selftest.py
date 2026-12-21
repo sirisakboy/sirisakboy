@@ -27,6 +27,7 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  20. /ตั้งค่า: allowlist/local file, hidden API-key prompt, validation, toggles, shell precedence, secret-free status และ startup wiring
  21. Offline system/code review: local checks, manuals, syntax/security heuristics, suggested fixes/roadmap and no-execution wiring
  22. AI Tools CLI: fixed PublicAI model catalog endpoint, safe parsing, no prompt/memory, redirect/size limits and offline CLI routing (mock)
+ 23. Model assets: weights/images separated, bounded header parsing, trigger metadata, Brain research routing/owner precedence and local-only command wiring (no network/model loading)
 """
 
 from __future__ import annotations
@@ -52,6 +53,7 @@ import ingester
 import isan
 import learner
 import maintenance
+import model_inventory
 import osiris
 import public_ai
 import public_image
@@ -3202,6 +3204,265 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
                 os.environ[key] = value
 
 
+def _run_model_inventory_suite(db: dict, report: Report, temp_dir: str) -> None:
+    """Exercise local-only inventory and the documented MotorBoy findings."""
+    import brain as brain_mod
+    import main as main_module
+    import motozmo
+    import schema
+    import struct
+    from pathlib import Path
+
+    print("\n[23] MotorBoy model/image inventory: bounded local scan; no model loading or network")
+
+    asset_root = Path(temp_dir) / "motorboy assets"
+    asset_root.mkdir()
+
+    def write_safetensors(path: Path, metadata: dict | None = None, offsets=(0, 4), shape=(1,)) -> None:
+        header = {}
+        if metadata is not None:
+            header["__metadata__"] = metadata
+        header["layer.weight"] = {
+            "dtype": "F32",
+            "shape": list(shape),
+            "data_offsets": list(offsets),
+        }
+        encoded = json.dumps(header, separators=(",", ":")).encode("utf-8")
+        path.write_bytes(struct.pack("<Q", len(encoded)) + encoded + b"DATA")
+
+    write_safetensors(
+        asset_root / "motorboy_lora.safetensors",
+        {"ss_network_dim": "16", "trigger_word": "motorboy_mascot"},
+    )
+    write_safetensors(asset_root / "sidecar.safetensors")
+    (asset_root / "sidecar.json").write_text(
+        json.dumps({"trigger_phrase": "rcmb_style"}), encoding="utf-8",
+    )
+    write_safetensors(asset_root / "broken.safetensors", offsets=(0, 100))
+    write_safetensors(asset_root / "bad-shape.safetensors", shape=(-1,))
+    (asset_root / "checkpoint.ckpt").write_bytes(b"untrusted checkpoint bytes; do not deserialize")
+    (asset_root / "notes.txt").write_text("not an asset type", encoding="utf-8")
+
+    png = (
+        b"\x89PNG\r\n\x1a\n"
+        + b"\x00\x00\x00\rIHDR"
+        + struct.pack(">II", 640, 480)
+        + b"\x08\x06\x00\x00\x00"
+    )
+    (asset_root / "pose.png").write_bytes(png)
+    (asset_root / "mislabeled.jpg").write_bytes(png)
+    (asset_root / "ansi\x1b[31m.png").write_bytes(png)
+
+    with mock.patch.dict(os.environ, {model_inventory.MODEL_ROOT_ENV: ""}):
+        unconfigured = model_inventory.scan_model_assets()
+    report.check(
+        "Default: ไม่สแกน path ใดเมื่อยังไม่ได้ตั้งค่า root",
+        unconfigured.get("status") == "not_configured" and not unconfigured.get("files"),
+    )
+
+    result = model_inventory.scan_model_assets(asset_root)
+    by_name = {item["name"]: item for item in result.get("files", [])}
+    report.check(
+        "Classification: แยก 5 weight files ออกจาก 3 image files และข้าม .txt/.json ทั่วไป",
+        result.get("status") == "ok"
+        and len(result.get("weights", [])) == 5
+        and len(result.get("images", [])) == 3
+        and len(result.get("files", [])) == 8,
+    )
+    lora = by_name.get("motorboy_lora.safetensors", {})
+    report.check(
+        "Safetensors: อ่านเฉพาะ header, ระบุ candidate/trigger จาก field ที่ชัดเจน",
+        lora.get("status") == "header_valid"
+        and lora.get("tensor_count") == 1
+        and lora.get("lora_hint") is True
+        and lora.get("trigger_word") == "motorboy_mascot"
+        and lora.get("trigger_source") == "safetensors metadata",
+    )
+    sidecar = by_name.get("sidecar.safetensors", {})
+    report.check(
+        "Trigger: อ่านเฉพาะคีย์ trigger_phrase ที่ระบุชัดจาก sidecar JSON",
+        sidecar.get("trigger_word") == "rcmb_style"
+        and sidecar.get("trigger_source") == "sidecar sidecar.json",
+    )
+    report.check(
+        "Checkpoint: .ckpt ถูกแสดงว่ามีอยู่ แต่ไม่ deserialize ด้วย pickle/PyTorch",
+        by_name.get("checkpoint.ckpt", {}).get("status") == "present_not_loaded",
+    )
+    report.check(
+        "Header guard: offset ที่ยื่นเกิน payload และ shape ติดลบทำให้ safetensors ไม่ผ่าน",
+        by_name.get("broken.safetensors", {}).get("status") == "invalid_header"
+        and by_name.get("bad-shape.safetensors", {}).get("status") == "invalid_header",
+    )
+    report.check(
+        "Image check: อ่าน dimension จาก header และแจ้งนามสกุลไม่ตรงกับ signature",
+        by_name.get("pose.png", {}).get("format") == "png"
+        and by_name.get("pose.png", {}).get("width") == 640
+        and by_name.get("pose.png", {}).get("height") == 480
+        and by_name.get("mislabeled.jpg", {}).get("status") == "extension_mismatch"
+        and by_name.get("mislabeled.jpg", {}).get("format") == "png",
+    )
+    formatted = model_inventory.format_inventory(result)
+    report.check(
+        "Terminal safety: ซ่อน control characters จากชื่อไฟล์ในรายงาน",
+        "\x1b" not in formatted
+        and "image files" in formatted
+        and "weight files" in formatted,
+    )
+
+    missing = model_inventory.scan_model_assets(Path(temp_dir) / "does-not-exist")
+    (Path(temp_dir) / "plain-file").write_text("x", encoding="utf-8")
+    not_directory = model_inventory.scan_model_assets(Path(temp_dir) / "plain-file")
+    report.check(
+        "Path guard: path หายและ path ที่เป็นไฟล์ถูกแยกสถานะโดยไม่โยน exception",
+        missing.get("status") == "missing_root" and not_directory.get("status") == "not_directory",
+    )
+
+    cap_root = Path(temp_dir) / "cap"
+    cap_root.mkdir()
+    (cap_root / "one.png").write_bytes(png)
+    exact_cap = model_inventory.scan_model_assets(cap_root, max_files=1)
+    (cap_root / "two.png").write_bytes(png)
+    capped = model_inventory.scan_model_assets(cap_root, max_files=1)
+    report.check(
+        "File cap: ไม่แจ้งผลขาดเมื่อมีไฟล์เท่าขีดจำกัดพอดี; แจ้งเมื่อเกินจริง",
+        exact_cap.get("truncated") is False and capped.get("truncated") is True,
+    )
+    depth_root = Path(temp_dir) / "depth"
+    (depth_root / "nested").mkdir(parents=True)
+    (depth_root / "nested" / "pose.png").write_bytes(png)
+    depth_result = model_inventory.scan_model_assets(depth_root, max_depth=0)
+    report.check(
+        "Depth cap: แจ้งว่าผลอาจไม่ครบเมื่อมีโฟลเดอร์ลึกกว่าที่สแกน",
+        depth_result.get("truncated") is True and not depth_result.get("files"),
+    )
+
+    link_root = Path(temp_dir) / "root-link"
+    try:
+        link_root.symlink_to(asset_root, target_is_directory=True)
+        symlink_status = model_inventory.scan_model_assets(link_root).get("status")
+    except (OSError, NotImplementedError):
+        symlink_status = "symlink_unavailable"
+    report.check(
+        "Symlink root: ไม่ตาม root ที่เป็น symbolic link (ถ้าระบบรองรับ symlink)",
+        symlink_status in {"unsafe_root", "symlink_unavailable"},
+    )
+
+    with mock.patch.dict(os.environ, {model_inventory.MODEL_ROOT_ENV: str(asset_root)}):
+        env_result = model_inventory.scan_model_assets()
+    report.check(
+        "Environment: root ที่ตั้งโดยเจ้าของสแกนได้โดยไม่เรียกบริการภายนอก",
+        env_result.get("status") == "ok" and len(env_result.get("files", [])) == 8,
+    )
+
+    note = model_inventory.load_research_notes()
+    report.check(
+        "Research record: มีจำนวน pose/ขนาด, การแยกภาพจาก weights และ scope limits",
+        note.get("status") == "ok"
+        and "5.332 MiB" in note.get("text", "")
+        and "ไม่ใช่หลักฐาน" in note.get("text", "")
+        and "ห้ามตีความเป็นข้อสรุปว่าไม่มี weights อยู่ที่อื่น" in note.get("text", ""),
+    )
+
+    research_db = {
+        "memory": schema.new_memory(),
+        "knowledge": schema.new_knowledge(),
+        "skills": schema.new_skills(),
+        "user": schema.new_user(),
+    }
+    research_brain = brain_mod.Brain(
+        research_db,
+        session_context=None,
+        online_research=False,
+        online_google_search=False,
+        online_public_ai=False,
+        online_motozmo=False,
+    )
+    research_db_snapshot = copy.deepcopy(research_db)
+    with (
+        mock.patch.object(google_search, "search", side_effect=AssertionError("no network")),
+        mock.patch.object(wikipedia_research, "research", side_effect=AssertionError("no network")),
+        mock.patch.object(public_ai, "ask", side_effect=AssertionError("no network")),
+        mock.patch.object(motozmo, "research", side_effect=AssertionError("no network")),
+    ):
+        thought = research_brain.think("Did we find a MotorBoy LoRA or trigger word?")
+    report.check(
+        "Brain route: ตอบคำถาม MotorBoy weights/trigger จากบันทึก local โดยไม่เรียก provider",
+        "model weights/LoRA" in thought.get("reply", "")
+        and "trigger word" in thought.get("reply", "")
+        and ".safetensors" in thought.get("reply", "")
+        and thought.get("sources", [{}])[0].get("source") == "local research note"
+        and not thought.get("session_context")
+        and research_db == research_db_snapshot,
+    )
+    report.check(
+        "Brain route: ไม่ดึงบันทึก MotorBoy มาแทนคำถาม LoRA ทั่วไปที่ไม่มีชื่อโครงการ",
+        model_inventory.answer_research_question("How do LoRA models work?") is None,
+    )
+
+    owner_db = {
+        "memory": schema.new_memory(),
+        "knowledge": schema.new_knowledge(),
+        "skills": schema.new_skills(),
+        "user": schema.new_user(),
+    }
+    owner_db["knowledge"]["items"].append(
+        schema.new_knowledge_item("MotorBoy LoRA", "คำตอบที่เจ้าของยืนยันเอง")
+    )
+    owner_brain = brain_mod.Brain(
+        owner_db,
+        session_context=None,
+        online_research=False,
+        online_google_search=False,
+        online_public_ai=False,
+        online_motozmo=False,
+    )
+    with (
+        mock.patch.object(model_inventory, "answer_research_question", side_effect=AssertionError("owner wins")),
+        mock.patch.object(brain_mod.Brain, "_save_hit"),
+    ):
+        owner_thought = owner_brain.think("MotorBoy LoRA")
+    report.check(
+        "Brain precedence: ความรู้ที่เจ้าของสอนชนะ research note ที่อ้างอิงผลค้น",
+        "คำตอบที่เจ้าของยืนยันเอง" in owner_thought.get("reply", "")
+        and owner_thought.get("sources", [{}])[0].get("source") == "manual",
+    )
+
+    app = main_module.App(copy.deepcopy(db), osiris_context=None)
+    app_snapshot = copy.deepcopy(app.db)
+    with mock.patch.object(app, "save_all", wraps=app.save_all) as save_all, \
+            mock.patch.object(model_inventory, "scan_model_assets", wraps=model_inventory.scan_model_assets) as scan:
+        reply, should_exit = app.handle(f'/model-assets scan "{asset_root}"')
+    report.check(
+        "App route: /model-assets scan รองรับ path มีช่องว่าง และไม่เขียน memory",
+        not should_exit
+        and "พบ 5 weight files และ 3 image files" in reply
+        and scan.called
+        and not save_all.called
+        and app.db == app_snapshot,
+    )
+    with mock.patch.object(app, "save_all", wraps=app.save_all) as save_all:
+        findings_reply, should_exit = app.handle("/model-assets findings")
+    report.check(
+        "App route: findings แสดงข้อจำกัดแหล่งค้นเดิมและไม่แก้ memory",
+        not should_exit
+        and "5.332 MiB" in findings_reply
+        and "ยังยืนยันไม่ได้" in findings_reply
+        and not save_all.called
+        and app.db == app_snapshot,
+    )
+    with mock.patch.object(model_inventory, "scan_model_assets") as forbidden_scan:
+        invalid_reply, _ = app.handle("/model-assets execute this")
+    report.check(
+        "Command guard: ปฏิเสธ operation ที่ไม่รองรับก่อนสแกนไฟล์",
+        "รูปแบบ" in invalid_reply and not forbidden_scan.called,
+    )
+    report.check(
+        "Help/registry: ลงทะเบียน /model-assets และอธิบายโหมด scan/findings",
+        main_module.COMMANDS.get("model-assets") == main_module.App.cmd_model_assets
+        and "/model-assets [scan <path>|findings]" in app.cmd_help()[0],
+    )
+
+
 def _run_ai_tools_cli_suite(db: dict, report: Report) -> None:
     """Test the PublicAI catalog-only CLI with mocked networking; never call PublicAI."""
     import ai_tools_cli
@@ -5337,6 +5598,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     _run_motozmo_suite(temp_dir, report)
     _run_user_settings_suite(temp_dir, report)
     _run_ai_tools_cli_suite(db, report)
+    _run_model_inventory_suite(db, report, temp_dir)
 
 
 def run() -> int:
