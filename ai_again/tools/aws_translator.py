@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Optional Thai/English translation tools for AWS, Google and LibreTranslate.
 
-Provider choice is local and explicit. A failed provider always falls back to
-passthrough; this module never fails over to another online provider, reads RCMB
-chat/memory, or changes the assistant/model pipeline.
+Provider choice is local and explicit. Approved JSONL translations are checked
+before any provider call; a failed or unavailable provider falls back to the
+cache or passthrough. This module never fails over to another online provider,
+reads RCMB chat/memory, or changes the assistant/model pipeline.
 """
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any
+
+from tools import log_filter, session_startup, time_utils, translation_db, translation_store
+from tools.translation_filter import filter_english_to_th, filter_translation
 
 DEFAULT_REGION = "ap-southeast-1"
 DEFAULT_TRANSLATOR = "aws"
@@ -58,8 +62,8 @@ PROVIDER_SETUP_HINTS = {
         f"{AWS_IAM_USERS_CONSOLE_URL} หรือคู่มือ {AWS_ACCESS_KEYS_GUIDE_URL}; "
         f"ให้สิทธิ์ translate:TranslateText ตาม "
         f"{AWS_TRANSLATE_IAM_URL}; คู่มือเริ่มต้น {AWS_TRANSLATE_SETUP_URL}. "
-        "ตั้ง AWS_REGION/AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY ใน environment "
-        "หรือคัดลอก ai_again/.env.example เป็น ai_again/.env; ห้ามใช้ root key"
+        "ตั้ง AWS_REGION/AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY ใน ai_again/.env เท่านั้น; "
+        "ห้ามใช้ root key"
     ),
     "google": (
         "เลือก GCP project และเปิด Cloud Translation API: "
@@ -138,6 +142,38 @@ def _load_env_file(env_path: str | os.PathLike[str] | None = None) -> None:
         os.environ[key] = value
 
 
+def _read_env_file_values(env_path: str | os.PathLike[str] | None = None) -> dict[str, str]:
+    """Read allowlisted values from the local .env file without environment fallback.
+
+    AWS credentials intentionally come from this file only; values already
+    present in the process environment are never used as AWS keys.
+    """
+    path = Path(env_path) if env_path is not None else _DEFAULT_ENV_PATH
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_ENV_FILE_BYTES:
+            return {}
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError, ValueError):
+        return {}
+
+    values: dict[str, str] = {}
+    for line in lines:
+        item = line.strip()
+        if not item or item.startswith("#"):
+            continue
+        if item.startswith("export "):
+            item = item[7:].lstrip()
+        key, separator, value = item.partition("=")
+        key = key.strip()
+        if not separator or key not in _ALLOWED_ENV_KEYS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
 def _load_user_settings() -> None:
     """Apply the app's allowlisted local settings (permissions are managed there)."""
     project_root = str(_PROJECT_ROOT)
@@ -159,12 +195,11 @@ def _read_setting(name: str) -> str:
 
 
 def _read_settings() -> tuple[str, str, str]:
-    """Return AWS region and credentials from env/local settings or ai_again/.env."""
-    _load_user_settings()
-    _load_env_file()
-    region = os.environ.get("AWS_REGION", "").strip() or DEFAULT_REGION
-    access_key_id = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
-    secret_access_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "").strip()
+    """Read AWS region and credentials from ai_again/.env only."""
+    file_values = _read_env_file_values()
+    region = file_values.get("AWS_REGION", "").strip() or DEFAULT_REGION
+    access_key_id = file_values.get("AWS_ACCESS_KEY_ID", "").strip()
+    secret_access_key = file_values.get("AWS_SECRET_ACCESS_KEY", "").strip()
     return region, access_key_id, secret_access_key
 
 
@@ -240,6 +275,108 @@ def _passthrough(
     )
 
 
+def _offline_warning(result: dict[str, Any], *, cache_error: bool = False) -> dict[str, Any]:
+    """Make the offline-only fallback explicit without exposing provider errors."""
+    output = dict(result)
+    note = "ออฟไลน์: ใช้ได้เฉพาะคำแปลที่อนุมัติใน JSONL store"
+    if cache_error:
+        note = "ออฟไลน์: JSONL store ใช้ไม่ได้ จึงไม่พบคำแปลที่แคชไว้"
+    warning = str(output.get("warning") or "").strip()
+    if note not in warning:
+        output["warning"] = f"{warning} {note}".strip()
+    return output
+
+
+def _translation_from_cache(
+    text: str,
+    source_language: str,
+    target_language: str,
+    topic: str = "general",
+) -> dict[str, Any] | None:
+    """Use the requested topic pair before falling back to another topic."""
+    if source_language == "th" and target_language == "en":
+        row = translation_store.get(text, topic=topic, dir="th2en")
+        translated_text = str(row["en"]) if row is not None else ""
+    elif source_language == "en" and target_language == "th":
+        row = translation_store.get_by_english(text, topic=topic, dir="en2th")
+        translated_text = str(row["th"]) if row is not None else ""
+    else:
+        return None
+    if row is None:
+        return None
+    warning = "ออฟไลน์: ใช้คำแปลที่อนุมัติจาก JSONL store"
+    if row.get("warning"):
+        warning = f"{warning}; {row['warning']}"
+    result = _result(
+        translated_text,
+        translated=True,
+        source_language=source_language,
+        target_language=target_language,
+        warning=warning,
+        reason="offline_cache_hit",
+    )
+    result.update({
+        "source": str(row.get("src", "manual")),
+        "cache_hit": True,
+        "approved": bool(row.get("approved", row.get("ok") == 1)),
+        "score": int(row.get("score", 0)),
+        "use": int(row.get("use", 0)),
+        "topic": str(row.get("topic", topic)),
+    })
+    if row.get("topic_fallback"):
+        result.update({
+            "topic_fallback": True,
+            "requested_topic": str(row.get("requested_topic", topic)),
+        })
+    return result
+
+
+def _append_warning(result: dict[str, Any], warning: str) -> dict[str, Any]:
+    output = dict(result)
+    existing = str(output.get("warning") or "").strip()
+    output["warning"] = f"{existing} {warning}".strip()
+    return output
+
+
+def _log_aws_attempt(
+    th_text: str,
+    raw_text: str,
+    final_text: str,
+    status: str,
+) -> bool:
+    """Log an AWS Thai-to-English attempt; return whether logging succeeded."""
+    logged = True
+    try:
+        translation_db.log_translation(th_text, raw_text, final_text, status)
+    except translation_db.TranslationDBError:
+        logged = False
+    try:
+        log_filter.append_raw_log(th_text, raw_text, final_text, status)
+    except log_filter.LogFilterError:
+        logged = False
+    return logged
+
+
+def _log_aws_reverse_attempt(
+    thai_text: str,
+    english_source: str,
+    english_canonical: str,
+    status: str,
+) -> bool:
+    """Append an English→Thai AWS result to the dated raw log with direction."""
+    try:
+        log_filter.append_raw_log(
+            thai_text,
+            english_source,
+            english_canonical,
+            status,
+            direction="en_to_th",
+        )
+        return True
+    except log_filter.LogFilterError:
+        return False
+
+
 def _safe_terminal_text(text: Any) -> str:
     """Neutralize control/bidi characters before CLI output from user or provider text."""
     safe: list[str] = []
@@ -273,24 +410,30 @@ def detect_language(text: str) -> str | None:
 
 
 def _make_client(region: str, access_key_id: str, secret_access_key: str):
-    """Build a Translate client with explicit credentials and bounded timeouts."""
+    """Build boto3's Translate client using credentials parsed from local .env."""
     try:
         import boto3
-        from botocore.config import Config
     except ImportError:
         return None
 
-    return boto3.client(
-        "translate",
-        region_name=region,
-        aws_access_key_id=access_key_id,
-        aws_secret_access_key=secret_access_key,
-        config=Config(
-            connect_timeout=3,
-            read_timeout=REQUEST_TIMEOUT_SECONDS,
-            retries={"max_attempts": 1, "mode": "standard"},
-        ),
-    )
+    names = ("AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+    missing = object()
+    previous = {name: os.environ.get(name, missing) for name in names}
+    os.environ["AWS_REGION"] = region or DEFAULT_REGION
+    os.environ["AWS_ACCESS_KEY_ID"] = access_key_id
+    os.environ["AWS_SECRET_ACCESS_KEY"] = secret_access_key
+    try:
+        # Keep boto3 configuration minimal and match the documented AWS flow.
+        return boto3.client(
+            "translate",
+            region_name=os.getenv("AWS_REGION", "ap-southeast-1"),
+        )
+    finally:
+        for name, value in previous.items():
+            if value is missing:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _translate_with_client(
@@ -507,8 +650,20 @@ def _translate_text(
     source_language: str,
     target_language: str,
     translator: str | None = None,
+    *,
+    topic: str | None = None,
 ) -> dict[str, Any]:
     provider = _resolve_translator(translator)
+    try:
+        cache_topic = translation_store.normalize_topic(topic or "general")
+    except translation_store.TranslationStoreError:
+        return _passthrough(
+            text if isinstance(text, str) else "",
+            source_language,
+            target_language,
+            reason="invalid_topic",
+            warning="หัวข้อคำแปลไม่ถูกต้อง; คงข้อความเดิมไว้",
+        )
     if not isinstance(text, str):
         return _passthrough(
             "",
@@ -524,14 +679,6 @@ def _translate_text(
             source_language=source_language,
             target_language=target_language,
             reason="empty_text",
-        )
-    if provider == "offline":
-        return _passthrough(
-            text,
-            source_language,
-            target_language,
-            reason="offline_passthrough",
-            warning=_PROVIDER_WARNINGS["offline"],
         )
     try:
         byte_length = len(text.encode("utf-8"))
@@ -552,42 +699,224 @@ def _translate_text(
             warning="ข้อความยาวเกินขนาดที่กำหนด; ไม่ได้ส่งไปบริการแปล",
         )
 
+    cache_error = False
+    try:
+        cached = _translation_from_cache(text, source_language, target_language, topic=cache_topic)
+    except translation_store.TranslationStoreError:
+        cached = None
+        cache_error = True
+    if cached is not None:
+        return cached
+
+    if provider == "offline":
+        result = _passthrough(
+            text,
+            source_language,
+            target_language,
+            reason="offline_cache_miss",
+            warning="เลือกโหมดออฟไลน์; ไม่พบคำแปลที่อนุมัติใน JSONL store จึงคงข้อความเดิมไว้",
+        )
+        if cache_error:
+            result = _offline_warning(result, cache_error=True)
+        return result
+
     if provider == "aws":
         region, access_key_id, secret_access_key = _read_settings()
         if not access_key_id or not secret_access_key:
-            return _passthrough(
+            result = _passthrough(
                 text,
                 source_language,
                 target_language,
                 reason="missing_credentials",
                 warning=_PROVIDER_WARNINGS["aws"],
             )
+            return _offline_warning(result, cache_error=cache_error)
         try:
             client = _make_client(region, access_key_id, secret_access_key)
         except Exception:  # noqa: BLE001 - safe offline fallback on SDK setup errors
             client = None
         if client is None:
-            return _passthrough(
+            result = _passthrough(
                 text,
                 source_language,
                 target_language,
                 reason="boto3_missing_or_unavailable",
                 warning=_PROVIDER_WARNINGS["aws"],
             )
-        return _translate_with_client(client, text, source_language, target_language)
+            return _offline_warning(result, cache_error=cache_error)
+
+        result = _translate_with_client(client, text, source_language, target_language)
+        if not result.get("translated"):
+            if source_language == "th" and target_language == "en":
+                logged = _log_aws_attempt(
+                    text, "", text, f"fail:{result.get('reason', 'aws_unavailable')}"
+                )
+            else:
+                logged = _log_aws_reverse_attempt(
+                    "", text, "", f"fail:{result.get('reason', 'aws_unavailable')}"
+                )
+            if not logged:
+                result = _append_warning(result, "บันทึก raw translation log ไม่สำเร็จ")
+            return _offline_warning(result, cache_error=cache_error)
+
+        if source_language == "th" and target_language == "en":
+            thai_text = text
+            raw_english = result["text"]
+            output_text = raw_english
+            inferred_topic = (
+                translation_store.normalize_topic(topic)
+                if topic is not None
+                else translation_store.normalize_topic(log_filter.classify_topic(thai_text, raw_english))
+            )
+            passed, filter_reason, fixed_english = filter_translation(
+                thai_text,
+                raw_english,
+                topic=inferred_topic,
+                dir="th2en",
+            )
+            reverse_direction = False
+            log_warning = "บันทึก translation_logs ไม่สำเร็จ"
+        elif source_language == "en" and target_language == "th":
+            thai_text = result["text"]
+            raw_english = text
+            output_text = thai_text
+            inferred_topic = (
+                translation_store.normalize_topic(topic)
+                if topic is not None
+                else translation_store.normalize_topic(log_filter.classify_topic(thai_text, raw_english))
+            )
+            passed, filter_reason, fixed_english = filter_english_to_th(
+                raw_english,
+                thai_text,
+                topic=inferred_topic,
+                dir="en2th",
+            )
+            reverse_direction = True
+            log_warning = "บันทึก raw translation log ไม่สำเร็จ"
+        else:
+            return result
+
+        log_status = f"pass:{filter_reason}" if passed else f"fail:{filter_reason}"
+        if reverse_direction:
+            logged = _log_aws_reverse_attempt(thai_text, raw_english, fixed_english, log_status)
+        else:
+            logged = _log_aws_attempt(thai_text, raw_english, fixed_english, log_status)
+        if not passed:
+            result = dict(result)
+            result.update({
+                "reason": "filter_rejected",
+                "filter_reason": filter_reason,
+                "source": "aws_temporary",
+                "cache_hit": False,
+                "approved": False,
+                "warning": (
+                    f"ตัวกรองไม่ผ่าน ({filter_reason}); ไม่บันทึกลงฐานข้อมูลหลัก "
+                    "และคืนผล AWS ไว้ใช้ชั่วคราว"
+                ),
+            })
+            if not logged:
+                result = _append_warning(result, log_warning)
+            return result
+
+        stored_topic = inferred_topic
+        if topic is None:
+            inferred_label = log_filter.classify_topic(thai_text, fixed_english)
+            category, topic_file = log_filter.TOPIC_TARGETS[inferred_label]
+        else:
+            category = None
+            topic_file = None
+        try:
+            saved = translation_store.save(
+                thai_text,
+                fixed_english,
+                stored_topic,
+                "aws",
+                80,
+                category=category,
+                topic_file=topic_file,
+                dir="en2th" if reverse_direction else "th2en",
+            )
+        except translation_store.TranslationStoreError as exc:
+            rejection = str(exc).partition(":")
+            if rejection[0] == "translation_rejected":
+                result = dict(result)
+                result.update({
+                    "reason": "filter_rejected",
+                    "filter_reason": rejection[2] or filter_reason,
+                    "source": "aws_temporary",
+                    "cache_hit": False,
+                    "approved": False,
+                    "warning": (
+                        f"ตัวกรองไม่ผ่าน ({rejection[2] or filter_reason}); "
+                        "ไม่บันทึกลง JSONL และคืนผล AWS ไว้ใช้ชั่วคราว"
+                    ),
+                })
+                return result
+            result = _result(
+                output_text,
+                translated=True,
+                source_language=source_language,
+                target_language=target_language,
+                reason="store_unavailable",
+                warning="ตัวกรองผ่าน แต่ JSONL store ใช้ไม่ได้; ไม่ได้บันทึกคำแปล",
+            )
+            result.update({"source": "aws", "cache_hit": False, "approved": False})
+            if not logged:
+                result = _append_warning(result, log_warning)
+            return result
+
+        final_text = str(saved["en"] if target_language == "en" else saved["th"])
+        result = _result(
+            final_text,
+            translated=True,
+            source_language=source_language,
+            target_language=target_language,
+            reason="ok",
+        )
+        result.update({
+            "source": str(saved["src"]),
+            "cache_hit": False,
+            "approved": bool(saved.get("approved", saved.get("ok") == 1)),
+            "score": int(saved["score"]),
+            "use": int(saved["use"]),
+            "topic": str(saved["topic"]),
+            "filter_reason": filter_reason,
+        })
+        if not logged:
+            result = _append_warning(result, log_warning)
+        return result
+
     if provider == "google":
-        return _translate_google(text, source_language, target_language)
-    return _translate_libretranslate(text, source_language, target_language)
+        result = _translate_google(text, source_language, target_language)
+    else:
+        result = _translate_libretranslate(text, source_language, target_language)
+    if not result.get("translated"):
+        result = _offline_warning(result, cache_error=cache_error)
+    return result
 
 
-def th_to_en(text: str, *, translator: str | None = None) -> dict[str, Any]:
-    """Translate Thai to English using the selected provider or offline passthrough."""
-    return _translate_text(text, "th", "en", translator)
+def th_to_en(
+    text: str,
+    *,
+    translator: str | None = None,
+    topic: str | None = None,
+) -> dict[str, Any]:
+    """Translate Thai to English; an optional topic selects its cache meaning."""
+    if topic is None:
+        return _translate_text(text, "th", "en", translator)
+    return _translate_text(text, "th", "en", translator, topic=topic)
 
 
-def en_to_th(text: str, *, translator: str | None = None) -> dict[str, Any]:
-    """Translate English to Thai using the selected provider or offline passthrough."""
-    return _translate_text(text, "en", "th", translator)
+def en_to_th(
+    text: str,
+    *,
+    translator: str | None = None,
+    topic: str | None = None,
+) -> dict[str, Any]:
+    """Translate English to Thai; an optional topic selects its cache meaning."""
+    if topic is None:
+        return _translate_text(text, "en", "th", translator)
+    return _translate_text(text, "en", "th", translator, topic=topic)
 
 
 def auto_translate(
@@ -595,6 +924,7 @@ def auto_translate(
     target_lang: str,
     *,
     translator: str | None = None,
+    topic: str | None = None,
 ) -> dict[str, Any]:
     """Translate Thai/English after local script detection using the selected provider."""
     target = str(target_lang or "").strip().casefold()
@@ -628,7 +958,31 @@ def auto_translate(
             warning="ข้อความอยู่ในภาษาเป้าหมายแล้ว",
             reason="already_target_language",
         )
-    return _translate_text(text, source, target, provider)
+    if topic is None:
+        return _translate_text(text, source, target, provider)
+    return _translate_text(text, source, target, provider, topic=topic)
+
+
+def translate(
+    text: str,
+    target_lang: str | None = None,
+    *,
+    translator: str | None = None,
+    topic: str | None = None,
+) -> dict[str, Any]:
+    """Translate Thai/English text, defaulting to the opposite detected language.
+
+    The result uses the same metadata dictionary as ``th_to_en`` and
+    ``en_to_th``. If no provider credentials are configured, approved cache
+    hits still work and cache misses safely return the original text offline.
+    """
+    source = detect_language(text) if isinstance(text, str) else None
+    target = target_lang
+    if target is None:
+        target = "en" if source == "th" else "th" if source == "en" else "en"
+    if topic is None:
+        return auto_translate(text, target, translator=translator)
+    return auto_translate(text, target, translator=translator, topic=topic)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -640,6 +994,7 @@ def build_parser() -> argparse.ArgumentParser:
     text_group.add_argument("--en", metavar="TEXT", help="English text to translate to Thai")
     text_group.add_argument("--text", metavar="TEXT", help="Auto-detect Thai/English source")
     parser.add_argument("--to", required=True, choices=sorted(SUPPORTED_LANGUAGES), help="target language")
+    parser.add_argument("--topic", default=None, help="translation context (e.g. general, tech_pcx160)")
     parser.add_argument(
         "--translator",
         choices=sorted(TRANSLATORS),
@@ -649,27 +1004,269 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
-    provider = _resolve_translator(args.translator)
-    if args.th is not None:
-        if args.to != "en":
-            parser.error("--th requires --to en")
-        result = th_to_en(args.th, translator=provider)
-    elif args.en is not None:
-        if args.to != "th":
-            parser.error("--en requires --to th")
-        result = en_to_th(args.en, translator=provider)
+def build_command_parser() -> argparse.ArgumentParser:
+    """Build the named translation/cache command CLI without dangerous actions."""
+    parser = argparse.ArgumentParser(description="Thai-English translation cache commands")
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    translate = commands.add_parser("translate", help="translate text; use approved JSONL entries first")
+    translate_group = translate.add_mutually_exclusive_group()
+    translate_group.add_argument("--th", metavar="TEXT", help="Thai text to translate to English")
+    translate_group.add_argument("--en", metavar="TEXT", help="English text to translate to Thai")
+    translate_group.add_argument("--text", metavar="TEXT", help="auto-detect source language")
+    translate.add_argument("text_arg", nargs="?", help="text to translate (auto-detected)")
+    translate.add_argument("--to", choices=sorted(SUPPORTED_LANGUAGES), help="target language (inferred by default)")
+    translate.add_argument("--translator", choices=sorted(TRANSLATORS), default=None)
+    translate.add_argument("--topic", default=None, help="translation context (e.g. general, tech_pcx160)")
+
+    fix = commands.add_parser("translate-fix", help="teach or correct an approved Thai-English pair")
+    fix.add_argument("thai_text", nargs="?", help="Thai text")
+    fix.add_argument("english_text", nargs="?", help="correct English translation")
+    fix.add_argument("--th", dest="thai_option", metavar="TEXT", help="Thai text")
+    fix.add_argument("--en", dest="english_option", metavar="TEXT", help="correct English translation")
+    fix.add_argument("--topic", default="general", help="topic for this Thai-English pair")
+
+    logs = commands.add_parser("translate-logs", help="show recent filter logs or a date's raw JSONL")
+    logs.add_argument("--date", metavar="YYYY-MM-DD", help="show the raw daily JSONL log")
+    logs.add_argument("--limit", type=int, default=None, help="row limit (default 20 for DB history; 1000 for raw LOG)")
+
+    filter_logs = commands.add_parser("translate-filter", help="filter one daily LOG into topic JSONL files")
+    filter_logs.add_argument("--date", metavar="YYYY-MM-DD", default=None, help="date to filter (defaults to today)")
+
+    commands.add_parser("translate-stats", help="show shard capacities, daily logs, and AWS calls saved")
+    return parser
+
+
+def _translate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
+    explicit_text = args.th if args.th is not None else args.en
+    explicit_language = "th" if args.th is not None else ("en" if args.en is not None else None)
+    text = explicit_text if explicit_language else args.text
+    if text is None:
+        text = args.text_arg
+    if text is None:
+        parser.error("translate requires text or --th/--en/--text")
+
+    if explicit_language:
+        target = args.to or ("en" if explicit_language == "th" else "th")
+        expected_target = "en" if explicit_language == "th" else "th"
+        if target != expected_target:
+            parser.error(f"--{explicit_language} requires --to {expected_target}")
+        result = th_to_en(text, translator=args.translator, topic=args.topic) if explicit_language == "th" else en_to_th(
+            text, translator=args.translator, topic=args.topic
+        )
     else:
-        result = auto_translate(args.text, args.to, translator=provider)
+        detected = detect_language(text)
+        if detected is None and not args.to:
+            parser.error("cannot detect source language; provide --to with --text")
+        target = args.to or ("en" if detected == "th" else "th")
+        result = auto_translate(text, target, translator=args.translator, topic=args.topic)
 
     print(_safe_terminal_text(result["text"]))
     print(f"translated={str(bool(result['translated'])).lower()}")
     if result.get("warning"):
-        print(f"⚠️ {result['warning']}", file=sys.stderr)
+        print(f"⚠️ {_safe_terminal_text(result['warning'])}", file=sys.stderr)
+    return 0
+
+
+def format_filter_summary(result: dict[str, Any]) -> str:
+    """Format a daily filter result for terminal and interactive callers."""
+    lines = [
+        f"คัดกรอง {result.get('file', 'LOG')} — "
+        f"pass {result.get('moved_pass', 0)}, fail {result.get('moved_fail', 0)}, "
+        f"save failures {result.get('save_failures', 0)}",
+        "ไฟล์เรื่อง: "
+        + ", ".join(
+            f"{topic}={count}"
+            for topic, count in sorted((result.get("topic_counts") or {}).items())
+        ),
+        "สถานะ: " + ("ครบถ้วน" if result.get("complete") else "ยังไม่ครบ; คง LOG ดิบไว้"),
+    ]
+    if result.get("error"):
+        lines.append(f"error={_safe_terminal_text(result['error'])}")
+    return "\n".join(lines)
+
+
+def format_log_clock_context(log_date: str | None = None) -> str:
+    """Show the UTC log day alongside unchanged machine and Bangkok display clocks."""
+    utc_day = log_date or time_utils.get_log_date()
+    machine_now = time_utils.get_display_now().strftime("%Y-%m-%d %H:%M:%S")
+    bangkok_now = time_utils.get_display_now_bangkok().strftime("%Y-%m-%d %H:%M:%S")
+    return (
+        f"LOG วันที่ {utc_day} (UTC) | "
+        f"เวลาเครื่อง {machine_now} | เปิดดูตอน {bangkok_now} Bangkok"
+    )
+
+
+def format_translation_stats() -> str:
+    """Summarize cache hits and per-file JSONL capacity without reading row text."""
+    stats = translation_store.get_stats()
+    topic_files = translation_store.get_file_stats()
+    raw_logs = log_filter.daily_log_stats()
+    archive = session_startup.archive_stats()
+    lines = [
+        "=== Translation stats ===",
+        format_log_clock_context(),
+        f"คำแปลที่อนุมัติใน DB: {stats['translation_count']}",
+        f"จำนวนครั้งที่ใช้ DB: {stats['db_use_count']}",
+        f"จำนวนครั้งที่ประหยัดการเรียก AWS: {stats['aws_saved_count']}",
+        "ไฟล์ JSONL คำแปล:",
+    ]
+    if topic_files:
+        for item in topic_files:
+            state = {
+                "full": "เต็ม",
+                "near_full": f"ใกล้เต็ม (เหลือ {item['remaining']})",
+                "ok": f"ปกติ (เหลือ {item['remaining']})",
+            }.get(item["status"], "ไม่ทราบสถานะ")
+            lines.append(
+                f"- {_safe_terminal_text(item['path'])}: "
+                f"{item['line_count']}/{item['limit']} บรรทัด — {state}"
+            )
+    else:
+        lines.append("- ยังไม่มีไฟล์ JSONL คำแปล")
+
+    lines.append("LOG รายวัน:")
+    if raw_logs:
+        for item in raw_logs:
+            state = {
+                "full": "เต็ม; ไฟล์ถัดไปใช้วันถัดไป",
+                "near_full": f"ใกล้เต็ม (เหลือ {item['remaining']})",
+                "ok": f"ปกติ (เหลือ {item['remaining']})",
+            }.get(item["status"], "ไม่ทราบสถานะ")
+            lines.append(
+                f"- {item['path']}: {item['line_count']}/{item['limit']} บรรทัด — {state}"
+            )
+    else:
+        lines.append("- ยังไม่มี LOG รายวัน")
+    lines.extend((
+        f"ไฟล์ LOG ใน legacy archive: {archive['archive_files']}",
+        f"พื้นที่ raw LOG ใน legacy archive: {archive['archive_bytes'] / 1024:.2f} KB",
+        f"พื้นที่ที่ลบจาก archive: {archive['expired_deleted_bytes'] / 1024:.2f} KB "
+        "(ปิดการลบ LOG วันเก่าอัตโนมัติ)",
+    ))
+    return "\n".join(lines)
+
+
+def _command_cli(argv: list[str]) -> int:
+    parser = build_command_parser()
+    args = parser.parse_args(argv)
+
+    if args.command == "translate":
+        return _translate_cli(args, parser)
+
+    if args.command == "translate-fix":
+        thai = args.thai_option if args.thai_option is not None else args.thai_text
+        english = args.english_option if args.english_option is not None else args.english_text
+        if args.thai_option is not None and args.thai_text is not None:
+            parser.error("use positional text or --th/--en, not both")
+        if args.english_option is not None and args.english_text is not None:
+            parser.error("use positional text or --th/--en, not both")
+        if not thai or not english:
+            parser.error("translate-fix requires Thai and corrected English text")
+        try:
+            saved = translation_store.save(thai, english, args.topic, "manual", 100)
+        except translation_store.TranslationStoreError as exc:
+            print(f"บันทึกคำแปลไม่สำเร็จ ({exc})", file=sys.stderr)
+            return 1
+        print(
+            f"สอนคำแปลแล้ว: {_safe_terminal_text(saved['th'])} = "
+            f"{_safe_terminal_text(saved['en'])} "
+            f"(source={saved['src']}, score={saved['score']}, approved={saved['ok']})"
+        )
+        return 0
+
+    if args.command == "translate-logs":
+        if args.date is not None:
+            try:
+                limit = (
+                    translation_store.MAX_DAILY_LOG_LINES
+                    if args.limit is None
+                    else args.limit
+                )
+                result = log_filter.read_daily_log(args.date, limit=limit)
+            except log_filter.LogFilterError as exc:
+                print(f"อ่าน raw LOG ไม่สำเร็จ ({exc})", file=sys.stderr)
+                return 1
+            print(format_log_clock_context(result["date"]))
+            if result["error"] == "log_missing":
+                print(f"ไม่พบ raw LOG {result['file']}")
+                return 0
+            print(f"=== Raw LOG {result['date']} UTC ({result['total_lines']} แถว) ===")
+            for line in result["lines"]:
+                safe_line = _safe_terminal_text(line)
+                if len(safe_line) > 4000:
+                    safe_line = safe_line[:4000] + " … [ตัดทอนเพื่อแสดงผล]"
+                print(safe_line)
+            if result["truncated"]:
+                print(f"แสดง {len(result['lines'])} จาก {result['total_lines']} แถว; ใช้ --limit เพื่อปรับจำนวน")
+            return 0
+
+        print(format_log_clock_context())
+        try:
+            logs = translation_db.get_recent_logs(args.limit or 20)
+        except translation_db.TranslationDBError as exc:
+            print(f"อ่าน translation_logs ไม่สำเร็จ ({exc})", file=sys.stderr)
+            return 1
+        if not logs:
+            print("ยังไม่มี translation logs")
+            return 0
+        for item in logs:
+            print(
+                f"{_safe_terminal_text(item['created_at'])} | "
+                f"{_safe_terminal_text(item['status'])} | "
+                f"ไทย: {_safe_terminal_text(item['th_text'])[:240]} | "
+                f"AWS ดิบ: {_safe_terminal_text(item['en_text_raw_from_aws'])[:240]} | "
+                f"สุดท้าย: {_safe_terminal_text(item['en_text_final'])[:240]}"
+            )
+        return 0
+
+    if args.command == "translate-filter":
+        try:
+            result = log_filter.filter_daily_log(args.date, emit=False)
+        except log_filter.LogFilterError as exc:
+            print(f"คัดกรอง raw LOG ไม่สำเร็จ ({exc})", file=sys.stderr)
+            return 1
+        print(format_filter_summary(result))
+        return 0 if result.get("complete") else 1
+
+    try:
+        summary = format_translation_stats()
+    except (translation_store.TranslationStoreError, log_filter.LogFilterError) as exc:
+        print(f"อ่านสถิติ translation cache/LOG ไม่สำเร็จ ({exc})", file=sys.stderr)
+        return 1
+    print(summary)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    command_names = {"translate", "translate-fix", "translate-logs", "translate-filter", "translate-stats"}
+    if arguments and arguments[0] in command_names:
+        return _command_cli(arguments)
+
+    parser = build_parser()
+    args = parser.parse_args(arguments)
+    provider = _resolve_translator(args.translator)
+    if args.th is not None:
+        if args.to != "en":
+            parser.error("--th requires --to en")
+        result = th_to_en(args.th, translator=provider, topic=args.topic)
+    elif args.en is not None:
+        if args.to != "th":
+            parser.error("--en requires --to th")
+        result = en_to_th(args.en, translator=provider, topic=args.topic)
+    else:
+        result = auto_translate(args.text, args.to, translator=provider, topic=args.topic)
+
+    print(_safe_terminal_text(result["text"]))
+    print(f"translated={str(bool(result['translated'])).lower()}")
+    if result.get("warning"):
+        print(f"⚠️ {_safe_terminal_text(result['warning'])}", file=sys.stderr)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    arguments = list(sys.argv[1:])
+    if not any(argument in {"-h", "--help"} for argument in arguments):
+        session_startup.on_session_start()
+    raise SystemExit(main(arguments))

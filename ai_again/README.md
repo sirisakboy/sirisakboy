@@ -18,9 +18,9 @@ RCMB จะไม่ถามให้สอนอัตโนมัติ — �
 
 ชุดเครื่องมือแปลที่เลือก provider ได้ โดยไม่เปลี่ยนโมเดลหรือเส้นทางสนทนาของ RCMB:
 
-- `tools.aws_translator.th_to_en(text)` แปลไทย (`th`) → อังกฤษ (`en`)
-- `tools.aws_translator.en_to_th(text)` แปลอังกฤษ (`en`) → ไทย (`th`)
-- `tools.aws_translator.auto_translate(text, target_lang)` ตรวจภาษาไทย/อังกฤษจากตัวอักษรในเครื่อง แล้วส่งเฉพาะข้อความที่ขอแปลไปยัง provider ที่เลือก
+- `tools.aws_translator.th_to_en(text, topic="...")` แปลไทย (`th`) → อังกฤษ (`en`) โดยระบุ topic ได้
+- `tools.aws_translator.en_to_th(text, topic="...")` แปลอังกฤษ (`en`) → ไทย (`th`) โดยระบุ topic ได้
+- `tools.aws_translator.auto_translate(text, target_lang, topic="...")` ตรวจภาษาไทย/อังกฤษจากตัวอักษรในเครื่อง, ค้นคู่ `(ข้อความไทย, topic, dir)` ในชุดทิศทางที่ตรงกันก่อน และเมื่อ cache miss จึงส่งเฉพาะข้อความที่ขอแปลไปยัง provider ที่เลือก
 - รองรับ AWS Translate, Google Cloud Translation API ทางการ, LibreTranslate instance ที่ผู้ใช้กำหนด และ offline passthrough; API คืน `text`, `translated`, `source_language`, `target_language`, `warning` และ `reason`
 
 เลือก provider ในเมนู `/ตั้งค่า`:
@@ -32,31 +32,104 @@ RCMB จะไม่ถามให้สอนอัตโนมัติ — �
 /ตั้งค่า แปล offline
 ```
 
-ตัวเลือกถูกบันทึกใน `memory/settings.local` ของเครื่องและแสดงสถานะโดยไม่แสดง API key. เลือกใช้ทีละ provider; **หาก provider ที่เลือกไม่มี credentials/ใช้ไม่ได้ จะคืนข้อความเดิมแบบ offline และไม่ส่งต่อไป provider ออนไลน์รายอื่น**. การแสดงเมนูหรือเปลี่ยน provider ไม่ส่งข้อความออกไป
+ตัวเลือกถูกบันทึกใน `memory/settings.local` ของเครื่องและแสดงสถานะโดยไม่แสดง API key. เลือกใช้ทีละ provider; ระบบตรวจ approved JSONL cache ก่อนเสมอ. **หาก provider ที่เลือกไม่มี credentials/ใช้ไม่ได้และไม่มี cache จะคืนข้อความเดิมแบบ offline และไม่ส่งต่อไป provider ออนไลน์รายอื่น**. การแสดงเมนูหรือเปลี่ยน provider ไม่ส่งข้อความออกไป
 
 เรียก CLI จากโฟลเดอร์ `ai_again/`; ถ้าไม่ระบุ `--translator` จะใช้ provider ที่เลือกใน `/ตั้งค่า` (หรือค่าเริ่มต้น AWS) และระบุ option เพื่อ override ได้:
 
 ```bash
 python -m tools.aws_translator --th "สวัสดี" --to en
+python -m tools.aws_translator --th "กล่อง" --to en --topic tech_pcx160
 python -m tools.aws_translator --en "Hello" --to th --translator google
 python -m tools.aws_translator --text "สวัสดี" --to en --translator libretranslate
 python -m tools.aws_translator --th "สวัสดี" --to en --translator offline
 ```
 
-**AWS Translate:** ใช้ AWS Account ของผู้ใช้เอง; ติดตั้ง `boto3` เฉพาะเมื่อต้องการเรียก AWS (`python -m pip install boto3`). ตั้ง `AWS_REGION` (ค่าเริ่มต้น `ap-southeast-1`), `AWS_ACCESS_KEY_ID` และ `AWS_SECRET_ACCESS_KEY` จาก environment หรือไฟล์ local `ai_again/.env` ที่สร้างจาก `.env.example`. สร้าง IAM access key ที่ [IAM Users console](https://console.aws.amazon.com/iam/home#/users) ตาม [คู่มือ AWS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html); **อย่าใช้ root key**. ให้สิทธิ์เท่าที่จำเป็นคือ `translate:TranslateText` ([IAM actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazontranslate.html)); ไม่มีการใช้หรือแสดง credentials ผ่าน log/URL
+### JSONL cache, ตัวกรอง และคำสั่งแปล
+
+```mermaid
+flowchart LR
+    U[ผู้ใช้: ข้อความไทย] --> A[user_to_model]
+    A --> C{JSONL cache<br/>ค้นไทย/อังกฤษ}
+    C -- hit --> M[Models AI API]
+    C -- miss --> T[AWS Translate<br/>TH → EN]
+    T --> F[Filter + ตรวจคุณภาพ]
+    F -- pass --> S[บันทึกคู่ที่อนุมัติ<br/>topic JSONL]
+    F -- pass/fail --> L[raw LOG รายวัน]
+    S --> M
+    F -- fail --> M
+    M --> B[model_to_user]
+    B --> R{reverse JSONL cache}
+    R -- hit --> U
+    R -- miss --> T2[AWS Translate<br/>EN → TH]
+    T2 --> F2[Filter + ตรวจภาษาไทย]
+    F2 -- pass --> S
+    F2 -- pass/fail --> L
+    F2 --> U
+```
+
+`tools.agent_translator.user_to_model(th_text, topic=...)` และ `model_to_user(en_text, topic=...)` เป็นสะพานระหว่าง input/output ของ agent กับ translator: เช็ก cache ของ topic และทิศทางที่ขอก่อน, เมื่อไม่มี exact topic จึงเลือกความหมายจาก topic อื่นในทิศทางเดิมและแจ้ง `ใช้ความหมายจาก topic อื่นแทน`, จากนั้นจึงเรียก provider เมื่อ cache miss. JSON index คงรูป `th -> topic-key -> path`; key ปกติใช้กับ `th2en` และ key `en2th::<topic>` แยกชุด `en2th` โดยไม่เพิ่มชั้นใน index. `get(th_text, topic, dir="th2en")` จึงไม่อ่านข้ามทิศทาง; `get_all_topics(th_text)` แสดงทุก topic รวม alias ที่ไม่อนุมัติ โดยไม่เพิ่มตัวนับการใช้งาน. การบันทึกซ้ำ upsert คู่ `(th, topic, dir)` และไม่ทับ topic/ทิศทางอื่น. ทุก record มี `topic`, `dir`, `approved`, `use`, `ok`, `fail`; `score` คำนวณจาก `ok / use * 100` และอัปเดตเมื่อมีการใช้งาน. ตอนเริ่ม session จะเติม metadata ให้ JSONL/index รุ่นเก่าและรักษาข้อมูลทุกความหมาย: `กล่อง = box` อยู่ `general`, `กล่อง = ECU` อยู่ `tech_pcx160`; บรรทัดที่ผิด topic ใน named shard จะถูกเก็บเป็น alias ไม่อนุมัติ พร้อมคัดลอกความหมายเดิมไป shard ที่ถูกต้อง. ผล AWS ที่ผ่าน filter เริ่มที่ `score=80`; คู่ที่ผู้ใช้สอนด้วยมือเริ่มที่ `score=100`. ไฟล์แบ่งตามหมวดและ shard เช่น `tech/tech_pcx160.jsonl`, `general/th_a.jsonl`; แต่ละไฟล์จำกัด 1,000 บรรทัด. SQLite `translation_logs` เก็บประวัติ filter ฝั่งไทย→อังกฤษ ส่วน raw LOG รายวันรองรับทั้งสองทิศทาง. ใช้จากโค้ดได้โดยตรง:
+
+```python
+from tools.agent_translator import model_to_user, user_to_model
+
+en_text = user_to_model("สวัสดีครับ")  # ส่งให้ model API
+tech_meaning = user_to_model("กล่อง", topic="tech_pcx160")  # คำศัพท์ PCX160
+th_text = model_to_user("Hello there")  # ส่งคำตอบกลับผู้ใช้
+```
+
+กฎตัวกรองหลัก: ตรวจ topic/direction, ปฏิเสธข้อความไทยที่เป็นตัวเลขล้วนหรือสั้นกว่า 2 ตัวอักษร (ยกเว้น `555` ใน topic slang), แก้ `cut round` เป็น `rev limiter` เมื่อข้อความไทยมี `ตัดรอบ`, แก้ `555` เป็น `lol` เมื่อพบทั้งคู่ และปฏิเสธคำแปลที่เหมือนข้อความต้นฉบับ. ผล AWS ที่ผ่านเริ่มที่ score 80 ซึ่งคำนวณจาก counter; หากไม่มี AWS key/เครือข่าย ระบบใช้เฉพาะ cache ที่อนุมัติใน direction ตรงกัน และเมื่อ cache miss จะคงข้อความเดิมพร้อมแจ้ง “ออฟไลน์”.
+
+คำสั่งใช้ได้ทั้ง `python main.py` และ interactive CLI (`/` นำหน้า):
+
+```bash
+python main.py translate "ตัดรอบเครื่องยนต์"
+python main.py translate --topic tech_pcx160 "กล่อง"
+python main.py translate "Hello there"
+python main.py translate-fix --topic tech_pcx160 "กล่อง" "ECU"
+python main.py translate-fix --topic general "กล่อง" "box"
+python main.py translate-logs --date 2026-12-21
+python main.py translate-filter --date 2026-12-21
+python main.py translate-stats
+python -m tools.agent_translator translate "สวัสดีครับ"
+```
+
+| คำสั่ง | ทำอะไร |
+| :--- | :--- |
+| `translate [--topic หัวข้อ] [ข้อความ]` | ตรวจภาษา ค้นคู่ topic ที่ระบุก่อน แล้วแจ้งเมื่อ fallback ไป topic อื่น; cache miss จึงเรียก provider ที่เลือก |
+| `translate-fix [--topic หัวข้อ] ไทย อังกฤษ` | สอน/แก้คู่ `(th, topic)` ด้วยมือและอนุมัติทันที (`score=100`; ค่าเริ่มต้น `general`, รองรับ `--th`/`--en`) |
+| `translate-logs --date YYYY-MM-DD` | แสดง raw JSONL ของวันนั้นโดยไม่แก้ไฟล์; ไม่ใส่ `--date` จะแสดง 20 ผล SQLite ล่าสุด |
+| `translate-filter --date YYYY-MM-DD` | คัดกรอง LOG ของวันนั้นลงไฟล์เรื่อง; LOG ดิบคงเดิม (ไม่ระบุวันใช้วันปัจจุบัน UTC) |
+| `translate-stats` | แสดงจำนวนแถวและพื้นที่คงเหลือทุก shard/LOG, เตือนเมื่อเหลือไม่เกิน 100 แถว และนับ AWS calls ที่ cache ช่วยประหยัด |
+| `session-start` | ตรวจ LOG เก่าด้วยมือ (ทำอัตโนมัติก่อนเริ่ม session อยู่แล้ว) |
+
+ผล AWS จะ append เป็น JSONL รายวันใน `data/translation/logs/logs_YYYY-MM-DD.jsonl`; ไทย→อังกฤษใช้ schema `date`, `th`, `en_raw`, `en_final`, `status`, `reason`, ส่วนอังกฤษ→ไทยเพิ่ม `direction=en_to_th` เพื่อแยกทิศทาง. ใน topic shards ใช้ `dir=th2en` หรือ `dir=en2th`. เก็บทั้ง pass/fail; หนึ่งไฟล์จำกัด 1,000 แถว. เมื่อเต็ม รายการถัดไปจะไปไฟล์วันที่ถัดไป และตัวเขียนจะไม่แก้ไฟล์วันก่อนหน้า. `translate-filter --date ...` อ่านทีละบรรทัด, บันทึกเฉพาะผลผ่านลง topic shards และคง raw LOG ไว้เสมอ.
+
+ขอบเขตวันของ raw translation LOG และการกรองใช้ UTC จาก `tools.time_utils` เท่านั้น; ไม่เปลี่ยนเวลาระบบหรือเวลาที่ใช้กับส่วนอื่นของแอป. คำสั่ง `translate-logs`, `translate-stats` และ `session-start` แสดงวัน LOG แบบ UTC พร้อมเวลาเครื่องตามปกติและเวลา Bangkok สำหรับการแสดงผลเท่านั้น.
+
+เมื่อเริ่ม RCMB ระบบเติม topic/direction/counters ให้ JSONL/index เก่าและตรวจ LOG ที่เก่ากว่าวันปัจจุบัน UTC ทีละบรรทัด โดยบันทึกเฉพาะผลผ่านลง topic shard: `tech/tech_pcx160.jsonl`, `tech/tech_honda.jsonl`, `slang/slang_thai.jsonl` หรือ `general/`. PCX160 ใช้ชื่อ topic `tech_pcx160` เท่านั้น; ถ้าพบบรรทัด `tech` ที่เป็น PCX160 จะ canonicalize เป็นชื่อนี้ โดยไม่ลบความหมายอื่น. ใน `tech_pcx160.jsonl` ทุกบรรทัดยังคงอยู่และใช้ `topic=tech_pcx160`; ความหมายทั่วไปที่เคยอยู่ผิด shard เช่น `กล่อง=box` จะถูกเก็บใน `general/` และบรรทัดเดิมกลายเป็น alias ที่ไม่อนุมัติ. คู่ไทยเดียวกันในคนละ topic อยู่ร่วมกันได้: `กล่อง` มี `tech_pcx160=ECU` และ `general=box`, ส่วน `ตัดรอบ` แยก `tech_pcx160=rev limiter` กับ `general=cut round`. ตัวอย่าง alias `555` ใน PCX จะคงเป็น `ดูที่ slang`, `approved=false`, `score=0`, `alias_to` ชี้ไฟล์ slang; canonical `555=lol` อยู่ `slang_thai` และ approved. ไฟล์ topic มีเพดาน 1,000 บรรทัดและต่อ suffix ตัวเลขเมื่อเต็ม. ผลไม่ผ่านไม่ถูกบันทึกลง cache และ raw LOG วันนั้นคงเดิม. **LOG วันเก่าจะไม่ถูกย้ายหรือลบเด็ดขาด**; การลบ archive อัตโนมัติถูกปิดแล้ว. ไฟล์ LOG/archive มีข้อความของผู้ใช้จึง ignore ไว้ใน Git. สั่งตรวจเองได้ด้วย `python main.py session-start` หรือ `/session-start`.
+
+ยิ่งใช้ยิ่งเก่ง ยิ่งประหยัด เพราะคำแปลดีๆ จะถูกเก็บเป็นออฟไลน์
+
+### สำรอง translation cache ไป Dropbox อัตโนมัติ
+
+เมื่อเริ่ม AI Again แต่ละ process ระบบจะ migrate/filter local cache ให้เสร็จก่อน แล้วถ้ามี Dropbox OAuth config จะอัปโหลด snapshot ZIP หนึ่งชุดไปที่ `/AI-Again/translation-backups/` (แก้ path ได้ด้วย `AI_AGAIN_DROPBOX_PATH`). สร้างชื่อไฟล์ใหม่ทุกครั้ง ไม่เขียนทับหรือลบ snapshot เก่า; โฟลเดอร์ปลายทางจะถูกสร้างให้อัตโนมัติ. ถ้าไม่มี credentials หรือ cache ยังว่าง ระบบข้ามการสำรอง; ถ้าเครือข่ายใช้ไม่ได้จะแจ้งผลและใช้ cache ในเครื่องต่อ (แต่ startup อาจรอ network timeout สูงสุด 6 วินาทีต่อคำขอ). นี่คือ **สำรองทางเดียว local → Dropbox ไม่ใช่ฐานข้อมูล live หรือการซิงค์สองทาง**.
+
+ใน ZIP มีเฉพาะ `index.json` และแถว JSONL ที่ approved; ไม่รวม alias ที่ไม่อนุมัติ, raw `data/translation/logs/`, SQLite translation DB/logs, memory หรือไฟล์ RCMB อื่น. ZIP ไม่ได้เข้ารหัสเพิ่มโดยแอปและมีข้อความคำแปลที่อนุมัติ จึงควรใช้ Dropbox app/folder ที่ผู้ใช้ควบคุม. ตั้งค่าใน `.env` จาก `.env.example`: สร้าง Dropbox API app แบบ **App Folder** เพื่อลดสิทธิ์, เปิด scope `files.content.write` และ `files.metadata.write`, ทำ OAuth Authorization Code flow แบบ `token_access_type=offline`, แล้วใส่ `AI_AGAIN_DROPBOX_APP_KEY`, `AI_AGAIN_DROPBOX_APP_SECRET` และ `AI_AGAIN_DROPBOX_REFRESH_TOKEN`. ระบบขอ access token อายุสั้นจาก refresh token ตอนเริ่ม sync ทุกครั้ง. รองรับ `AI_AGAIN_DROPBOX_ACCESS_TOKEN` อย่างเดียวด้วย แต่ token แบบนี้อาจหมดอายุและต้องเปลี่ยนเอง. ห้ามส่งหรือ commit token/secret; `.env` ถูก ignore ใน Git. โฟลเดอร์ `/AI-Again/translation-backups` เป็น path ภายใน Dropbox app namespace เมื่อใช้ App Folder.
+
+**AWS Translate:** ใช้ AWS Account ของผู้ใช้เอง; ติดตั้ง `boto3` เฉพาะเมื่อต้องการเรียก AWS (`python -m pip install boto3`). ตั้ง `AWS_REGION` (ค่าเริ่มต้น `ap-southeast-1`), `AWS_ACCESS_KEY_ID` และ `AWS_SECRET_ACCESS_KEY` **ในไฟล์ local `ai_again/.env` เท่านั้น**, โดยสร้างจาก `.env.example` (ค่าใน template ว่าง). สร้าง IAM access key ที่ [IAM Users console](https://console.aws.amazon.com/iam/home#/users) ตาม [คู่มือ AWS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html); **อย่าใช้ root key**. ให้สิทธิ์เท่าที่จำเป็นคือ `translate:TranslateText` ([IAM actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazontranslate.html)); ห้ามฝังคีย์ใน source code/แชท และไม่แสดง credentials ผ่าน log/URL.
 
 **Google Cloud Translation:** ใช้ API ทางการ ไม่ scrape หน้า Google Translate. ใน [Cloud Console](https://console.cloud.google.com/apis/library/translate.googleapis.com) เลือก project และเปิด API; ดู [คู่มือตั้งค่า](https://cloud.google.com/translate/docs/setup). สร้าง API key ที่ [Credentials](https://console.cloud.google.com/apis/credentials) ตาม [คู่มือ API keys](https://cloud.google.com/docs/authentication/api-keys), จำกัด key ให้ใช้ Cloud Translation API และตรวจ billing/ค่าใช้จ่ายของบัญชีเอง. ตั้ง `GOOGLE_TRANSLATE_API_KEY` แบบซ่อนด้วย `/ตั้งค่า ตั้ง google-translate-key` หรือผ่าน environment/`.env`; ค่านี้แยกจาก Google Search `GOOGLE_API_KEY` และ Gemini key ใช้แทนไม่ได้
 
 **LibreTranslate:** ไม่ hardcode public server; เลือก instance ที่เชื่อถือได้และตั้ง HTTPS root URL ด้วย `/ตั้งค่า ตั้ง libretranslate-url` หรือ `AI_AGAIN_LIBRETRANSLATE_URL`. อ่าน [API docs](https://docs.libretranslate.com/) และ [โครงการ LibreTranslate](https://github.com/LibreTranslate/LibreTranslate). หาก instance ต้องใช้ key ให้ขอจาก operator ของ instance นั้นแล้วตั้งแบบซ่อนด้วย `/ตั้งค่า ตั้ง libretranslate-key` หรือ `AI_AGAIN_LIBRETRANSLATE_API_KEY` — ไม่มี key กลาง. ข้อความที่แปลถูกส่งไปยัง operator ของ endpoint นั้น; ตรวจ privacy/เงื่อนไขก่อนใช้
 
-ค่าทั้งหมดใน `.env.example` เว้น secret ว่าง; `.env` ถูก ignore และห้าม commit. ค่า key ที่ตั้งผ่าน `/ตั้งค่า` อยู่ใน `memory/settings.local` ซึ่งจำกัด permission เท่าที่ระบบรองรับแต่ไม่ได้เข้ารหัส — ปกป้องเครื่องและ backup เอง. หาก credentials ขาด, endpoint/เครือข่าย/provider ใช้ไม่ได้ หรือเลือก offline ระบบจะคืนข้อความเดิมพร้อม `translated=false` และข้อความเตือนของ provider; **ไม่มี auto-failover ไป provider อื่น**
+ค่าทั้งหมดใน `.env.example` เว้น secret ว่าง; `.env` ถูก ignore และห้าม commit. AWS access/secret key อ่านจาก `.env` เท่านั้น; ค่า Google/LibreTranslate ที่ตั้งผ่าน `/ตั้งค่า` อยู่ใน `memory/settings.local` ซึ่งจำกัด permission เท่าที่ระบบรองรับแต่ไม่ได้เข้ารหัส — ปกป้องเครื่องและ backup เอง. หาก AWS credentials/เครือข่ายขาด ระบบยังใช้ approved cache แบบออฟไลน์; เมื่อ cache miss จะคืนข้อความเดิมพร้อม `translated=false` และเตือน “ออฟไลน์”. **ไม่มี auto-failover ไป provider ออนไลน์รายอื่น**
 
 รันทดสอบได้จาก `ai_again/` โดยไม่เรียก provider จริง:
 
 ```bash
 python -m unittest discover -s tests -v
 python main.py --selftest
-python -m compileall tools/aws_translator.py tests/test_aws_translator.py
+python -m compileall tools tests
 ```
 
 ## ⚡ เริ่มใช้งานใน 10 วินาที (Termux บนมือถือ)

@@ -155,12 +155,15 @@ class AWSTranslatorTests(unittest.TestCase):
             "warning": "ยังไม่มี Google Cloud Translation",
         }
         with (
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
             mock.patch.object(translator, "_translate_google", return_value=fallback) as google,
             mock.patch.object(translator, "_translate_libretranslate") as libre,
             mock.patch.object(translator, "_make_client") as aws,
         ):
             result = translator._translate_text("hello", "en", "th", "google")
-        self.assertIs(result, fallback)
+        self.assertIsNot(result, fallback)
+        self.assertEqual(result["text"], fallback["text"])
+        self.assertIn("ออฟไลน์", result["warning"])
         google.assert_called_once_with("hello", "en", "th")
         libre.assert_not_called()
         aws.assert_not_called()
@@ -195,23 +198,57 @@ class AWSTranslatorTests(unittest.TestCase):
         self.assertTrue(result["warning"].startswith("ยังไม่มี AWS Translate"))
         self.assertNotIn("sensitive SDK detail", str(result))
 
-    def test_region_uses_environment_or_default(self):
+    def test_aws_settings_are_read_from_env_file_only(self):
+        file_settings = {
+            "AWS_REGION": "eu-west-1",
+            "AWS_ACCESS_KEY_ID": "local-test-id",
+            "AWS_SECRET_ACCESS_KEY": "local-test-secret",
+        }
         with (
-            mock.patch.object(translator, "_load_env_file"),
-            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(translator, "_read_env_file_values", return_value=file_settings),
+            mock.patch.dict(os.environ, {
+                "AWS_REGION": "environment-region-must-not-win",
+                "AWS_ACCESS_KEY_ID": "environment-id-must-not-win",
+                "AWS_SECRET_ACCESS_KEY": "environment-secret-must-not-win",
+            }, clear=True),
+        ):
+            self.assertEqual(
+                translator._read_settings(),
+                ("eu-west-1", "local-test-id", "local-test-secret"),
+            )
+        with (
+            mock.patch.object(translator, "_read_env_file_values", return_value={}),
+            mock.patch.dict(os.environ, {
+                "AWS_REGION": "environment-region-must-not-win",
+                "AWS_ACCESS_KEY_ID": "environment-id-must-not-win",
+                "AWS_SECRET_ACCESS_KEY": "environment-secret-must-not-win",
+            }, clear=True),
         ):
             self.assertEqual(
                 translator._read_settings(),
                 ("ap-southeast-1", "", ""),
             )
+
+    def test_make_client_uses_boto3_translate_with_env_region_and_restores_environment(self):
+        boto3_stub = mock.Mock()
+        fake_client = object()
+        boto3_stub.client.return_value = fake_client
+        original_environment = {
+            "AWS_REGION": "outer-region",
+            "AWS_ACCESS_KEY_ID": "outer-id",
+            "AWS_SECRET_ACCESS_KEY": "outer-secret",
+        }
         with (
-            mock.patch.object(translator, "_load_env_file"),
-            mock.patch.dict(os.environ, {"AWS_REGION": "eu-west-1"}, clear=True),
+            mock.patch.dict(sys.modules, {"boto3": boto3_stub}),
+            mock.patch.dict(os.environ, original_environment, clear=True),
         ):
+            result = translator._make_client("eu-west-1", "fixture-id", "fixture-secret")
             self.assertEqual(
-                translator._read_settings(),
-                ("eu-west-1", "", ""),
+                {name: os.environ.get(name) for name in original_environment},
+                original_environment,
             )
+        self.assertIs(result, fake_client)
+        boto3_stub.client.assert_called_once_with("translate", region_name="eu-west-1")
 
     def test_no_credentials_falls_back_without_building_client(self):
         environment = {
@@ -222,6 +259,8 @@ class AWSTranslatorTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(translator, "_load_env_file"),
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
+            mock.patch.object(translator, "_read_env_file_values", return_value={}),
             mock.patch.object(translator, "_make_client") as build_client,
         ):
             result = translator.th_to_en("สวัสดี", translator="aws")
@@ -237,6 +276,7 @@ class AWSTranslatorTests(unittest.TestCase):
         # Make boto3 unavailable without installing/uninstalling packages or
         # reaching an SDK/network. Sentinels are not credential strings.
         with (
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
             mock.patch.object(
                 translator,
                 "_read_settings",
@@ -253,12 +293,13 @@ class AWSTranslatorTests(unittest.TestCase):
     def test_offline_mode_is_passthrough_and_never_loads_env_or_client(self):
         with (
             mock.patch.object(translator, "_load_env_file") as load_env,
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
             mock.patch.object(translator, "_make_client") as build_client,
         ):
             result = translator.th_to_en("สวัสดี", translator="offline")
         self.assertEqual(result["text"], "สวัสดี")
         self.assertFalse(result["translated"])
-        self.assertEqual(result["warning"], "เลือกโหมด offline; คงข้อความเดิมไว้")
+        self.assertIn("ออฟไลน์", result["warning"])
         load_env.assert_not_called()
         build_client.assert_not_called()
 
@@ -270,6 +311,21 @@ class AWSTranslatorTests(unittest.TestCase):
             call.reset_mock()
             self.assertIs(translator.auto_translate("Hello there", "th", translator="aws"), expected)
             call.assert_called_once_with("Hello there", "en", "th", "aws")
+
+    def test_translate_auto_detects_direction_and_falls_back_offline_without_keys(self):
+        with (
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
+            mock.patch.object(translator, "_read_settings", return_value=("ap-southeast-1", "", "")),
+            mock.patch.object(translator, "_make_client") as make_client,
+        ):
+            result = translator.translate("สวัสดี", translator="aws")
+        self.assertEqual(result["text"], "สวัสดี")
+        self.assertFalse(result["translated"])
+        self.assertEqual(result["source_language"], "th")
+        self.assertEqual(result["target_language"], "en")
+        self.assertEqual(result["reason"], "missing_credentials")
+        self.assertIn("ออฟไลน์", result["warning"])
+        make_client.assert_not_called()
 
     def test_auto_translate_passthrough_for_unknown_or_already_target_language(self):
         unknown = translator.auto_translate("12345", "en")
@@ -350,6 +406,8 @@ class AWSTranslatorTests(unittest.TestCase):
         with (
             mock.patch.dict(os.environ, environment),
             mock.patch.object(translator, "_load_env_file"),
+            mock.patch.object(translator, "_translation_from_cache", return_value=None),
+            mock.patch.object(translator, "_read_env_file_values", return_value={}),
             mock.patch.object(translator, "_make_client") as build_client,
             contextlib.redirect_stdout(stdout),
             contextlib.redirect_stderr(stderr),
