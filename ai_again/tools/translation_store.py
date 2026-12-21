@@ -1,21 +1,24 @@
 # -*- coding: utf-8 -*-
-"""Indexed, local JSONL store for Thai/English translation pairs.
+"""Local v2 JSONL cache and append-only raw LOG for Thai/English translations.
 
-``index.json`` maps exact Thai source text to one JSONL path relative to
-``data/translation``. Thai lookups open the indexed file; reverse English
-lookups scan only the unique files referenced by the index. Generic records use
-alphabetic ``th_a``, ``th_b`` ... shards, while routed records use named topic
-files; all shards are capped at 1,000 rows. Raw translation attempts are
-appended to one dated JSONL file per day, with full files rolling forward.
+New cache records live in one safe ``{topic}.v2.jsonl`` file per topic and are
+indexed by Thai text, topic, and direction. Legacy category-local v1 shards
+remain readable but are never modified. Raw attempts are appended to dated LOG
+v2 files; full files roll forward without rewriting earlier days.
 """
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
+import hashlib
 import json
 import os
+import re
 import stat
 import tempfile
+import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any, Iterator, Mapping
 
@@ -34,11 +37,16 @@ LOG_DIR = DATA_DIR / "logs"
 MAX_LINES_PER_FILE = 1000
 MAX_DAILY_LOG_LINES = 1000
 CATEGORIES = frozenset({"th", "en", "tech", "general", "slang"})
-_TOPIC_BASE_FILES = {
-    "tech_pcx160": "tech/tech_pcx160.jsonl",
-    "tech_honda": "tech/tech_honda.jsonl",
-    "slang_thai": "slang/slang_thai.jsonl",
-}
+CACHE_V2_FIELDS = (
+    "th", "pivot", "en", "topic", "dir", "src", "score", "use", "ok", "fail",
+    "teach_th", "teach_en", "read_easy", "alias",
+)
+LOG_V2_FIELDS = (
+    "th", "en_raw_from_aws", "en_final", "topic", "dir", "pivot", "provider",
+    "requester", "status", "reason", "fail_stage", "score", "log_date_utc",
+    "display_time", "log_id",
+)
+V2_FILE_SUFFIX = ".v2.jsonl"
 
 
 class TranslationStoreError(RuntimeError):
@@ -84,18 +92,24 @@ def _atomic_write(path: Path, text: str) -> None:
 
 
 def _valid_relative_path(value: Any) -> str | None:
+    """Accept safe v2 topic files and legacy category-local v1 shards."""
     if not isinstance(value, str) or not value.strip():
         return None
     candidate = Path(value)
     if (
         candidate.is_absolute()
         or ".." in candidate.parts
-        or len(candidate.parts) != 2
-        or candidate.parts[0] not in CATEGORIES
+        or candidate.as_posix() != value
         or candidate.suffix.casefold() != ".jsonl"
     ):
         return None
-    return candidate.as_posix()
+    if len(candidate.parts) == 1:
+        if not re.fullmatch(r"[A-Za-z0-9._-]+\.v2(?:_\d+)?\.jsonl", candidate.name):
+            return None
+        return candidate.as_posix()
+    if len(candidate.parts) == 2 and candidate.parts[0] in CATEGORIES:
+        return candidate.as_posix()
+    return None
 
 
 def _record_path(relative_path: str) -> Path:
@@ -115,7 +129,7 @@ def _record_path(relative_path: str) -> Path:
 
 
 def normalize_topic(topic: str) -> str:
-    """Return one canonical topic token (including ``tech`` → ``tech_pcx160``)."""
+    """Return a canonical user-defined topic label without an allowlist."""
     try:
         return _normalize_topic(topic)
     except TranslationContextError:
@@ -130,47 +144,110 @@ def normalize_dir(direction: str = "th2en") -> str:
         raise TranslationStoreError("invalid_direction") from None
 
 
+def _normalized_term_key(term: object) -> str:
+    if not isinstance(term, str) or any(unicodedata.category(char) == "Cs" for char in term):
+        raise TranslationStoreError("invalid_term")
+    value = unicodedata.normalize("NFC", " ".join(term.split()).strip()).casefold()
+    if not value:
+        raise TranslationStoreError("invalid_term")
+    return value
+
+
+def _upper_snake(value: str) -> str:
+    """Convert arbitrary Unicode text into a readable ASCII UPPER_SNAKE_CASE token."""
+    decomposed = unicodedata.normalize("NFKD", value)
+    ascii_text = decomposed.encode("ascii", "ignore").decode("ascii")
+    words = re.findall(r"[A-Za-z0-9]+", ascii_text.upper())
+    return "_".join(words)[:96].strip("_")
+
+
+def generate_pivot(term: str, topic: str = "general", english: str | None = None) -> str:
+    """Generate a readable, dynamic UPPER_SNAKE_CASE pivot candidate.
+
+    The preferred label comes from the translation, while a digest fallback
+    ensures Thai-only terms and other non-Latin vocabulary never yield an
+    empty pivot. Topic uniqueness is enforced by :func:`pivot_for_term` and
+    :func:`save`, not by a hard-coded pivot catalogue.
+    """
+    term_key = _normalized_term_key(term)
+    topic_key = normalize_topic(topic)
+    label = _upper_snake(english or term_key)
+    if not label:
+        digest = hashlib.sha256(f"{topic_key}\0{term_key}".encode("utf-8")).hexdigest()[:10]
+        label = f"TERM_{digest.upper()}"
+    elif label[0].isdigit():
+        label = f"TERM_{label}"
+    return label
+
+
+def _unique_pivot_for_term(term: str, topic: str, english: str | None = None) -> str:
+    """Reuse a term's existing pivot or allocate a unique readable candidate."""
+    term_key = _normalized_term_key(term)
+    topic_key = normalize_topic(topic)
+    used_by_other_terms: set[str] = set()
+    existing_for_term: set[str] = set()
+    for path, row in _iter_v2_records(topic=topic_key):
+        del path
+        row_term = row.get("th")
+        pivot = row.get("pivot")
+        if (
+            not isinstance(row_term, str)
+            or not isinstance(pivot, str)
+            or not re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*", pivot)
+        ):
+            continue
+        if _normalized_term_key(row_term) == term_key:
+            existing_for_term.add(pivot)
+        else:
+            used_by_other_terms.add(pivot)
+
+    reusable = sorted(existing_for_term - used_by_other_terms)
+    if reusable:
+        return reusable[0]
+
+    base = generate_pivot(term, topic_key, english)
+    candidate = base
+    if candidate in used_by_other_terms:
+        suffix = hashlib.sha256(f"{topic_key}\0{term_key}".encode("utf-8")).hexdigest()[:8].upper()
+        candidate = f"{base}_{suffix}"
+        counter = 2
+        while candidate in used_by_other_terms:
+            candidate = f"{base}_{suffix}_{counter}"
+            counter += 1
+    return candidate
+
+
+def pivot_for_term(term: str, topic: str = "general", english: str | None = None) -> str:
+    """Return one non-empty unique pivot for a term/topic without approval."""
+    if not isinstance(term, str) or not term.strip():
+        raise TranslationStoreError("invalid_term")
+    return _unique_pivot_for_term(term.strip(), normalize_topic(topic), english)
+
+
 def _topic_from_path(relative_path: str) -> str:
-    """Infer a legacy topic from its category and named shard filename."""
+    """Infer only a fallback label when a legacy row has no explicit topic."""
     parts = Path(relative_path).parts
+    if len(parts) == 1:
+        name = Path(parts[0]).name
+        stem = re.sub(r"\.v2(?:_\d+)?\.jsonl$", "", name, flags=re.IGNORECASE)
+        return normalize_topic(stem or "general")
     if len(parts) != 2:
         return "general"
     category, filename = parts
     stem = Path(filename).stem.casefold()
-    if category == "tech":
-        if stem.startswith("tech_honda"):
-            return "tech_honda"
-        # The generic legacy ``tech`` topic is canonicalized to PCX160.
-        return "tech_pcx160"
-    if category == "slang":
-        return "slang_thai"
-    if category in {"general", "th", "en"}:
-        return "general"
-    return category
+    if stem.startswith("th_"):
+        return normalize_topic(category)
+    return normalize_topic(stem or category)
 
 
 def _row_topic(row: Mapping[str, Any], relative_path: str) -> str:
+    """Use an explicit row topic; infer from the shard only for legacy rows."""
     value = row.get("topic")
     try:
         if isinstance(value, str) and value.strip():
             return normalize_topic(value)
     except TranslationStoreError:
         pass
-
-    # The legacy PCX shard contains a few meanings whose topic differs from
-    # the filename. Keep those meanings distinct when assigning a topic to old
-    # rows instead of letting the shard path silently change their meaning.
-    thai = row.get("th")
-    english = row.get("en")
-    if isinstance(thai, str) and isinstance(english, str) and Path(relative_path).parts[0] == "tech":
-        normalized_english = _normalized_legacy_english(english)
-        thai_text = thai.strip()
-        if thai_text == "กล่อง" and normalized_english == "box":
-            return "general"
-        if thai_text == "ตัดรอบ" and normalized_english == "cut round":
-            return "general"
-        if "ตัดรอบ" in thai_text and normalized_english.startswith("rev limiter"):
-            return "tech_pcx160"
     return normalize_topic(_topic_from_path(relative_path))
 
 
@@ -183,15 +260,17 @@ def _row_dir(row: Mapping[str, Any]) -> str:
         return "th2en"
 
 
-def _normalized_legacy_english(text: str) -> str:
-    return " ".join(text.strip().casefold().split())
+def _is_v2_cache_row(row: Mapping[str, Any]) -> bool:
+    return all(field in row for field in CACHE_V2_FIELDS) and "approved" not in row
 
 
 def _is_approved(row: Mapping[str, Any]) -> bool:
-    """Read the approval flag independently from the numeric ``ok`` counter."""
+    """Read approval without confusing v2 usage counters with a boolean flag."""
     if "approved" in row:
         return row.get("approved") in (1, True)
-    return row.get("ok") == 1
+    if _is_v2_cache_row(row):
+        return bool(str(row.get("en", "")).strip()) and _clamped_score(row.get("score"), 0) >= PASS_SCORE
+    return row.get("ok") in (1, True)
 
 
 def _clamped_score(value: Any, default: int = 0) -> int:
@@ -264,22 +343,44 @@ def _record_with_metrics(row: Mapping[str, Any], relative_path: str) -> dict[str
     output["topic"] = _row_topic(row, relative_path)
     output["dir"] = _row_dir(row)
     output.update(_row_metrics(row))
+    pivot = row.get("pivot")
+    if isinstance(pivot, str) and pivot:
+        output["pivot"] = pivot
+    elif isinstance(row.get("th"), str) and row["th"].strip():
+        try:
+            output["pivot"] = generate_pivot(row["th"], output["topic"])
+        except TranslationStoreError:
+            pass
     return output
 
 
 _REVERSE_INDEX_PREFIX = "en2th::"
+_ESCAPED_TOPIC_PREFIX = "topic64::"
 
 
 def _index_key(topic: str, direction: str = "th2en") -> str:
     topic_key = normalize_topic(topic)
     direction_key = normalize_dir(direction)
-    return topic_key if direction_key == "th2en" else f"{_REVERSE_INDEX_PREFIX}{topic_key}"
+    if direction_key == "en2th":
+        return f"{_REVERSE_INDEX_PREFIX}{topic_key}"
+    if topic_key.startswith((_REVERSE_INDEX_PREFIX, _ESCAPED_TOPIC_PREFIX)):
+        encoded = base64.urlsafe_b64encode(topic_key.encode("utf-8")).decode("ascii").rstrip("=")
+        return f"{_ESCAPED_TOPIC_PREFIX}{encoded}"
+    return topic_key
 
 
 def _split_index_key(value: object) -> tuple[str, str]:
-    """Read a legacy topic key or the reserved English→Thai composite key."""
+    """Read legacy topic keys and unambiguously encoded direction/topic keys."""
     if not isinstance(value, str):
         raise TranslationStoreError("invalid_index")
+    if value.startswith(_ESCAPED_TOPIC_PREFIX):
+        payload = value[len(_ESCAPED_TOPIC_PREFIX):]
+        try:
+            padding = "=" * (-len(payload) % 4)
+            decoded = base64.b64decode(payload + padding, altchars=b"-_", validate=True).decode("utf-8")
+        except (ValueError, UnicodeError):
+            raise TranslationStoreError("invalid_index") from None
+        return normalize_topic(decoded), "th2en"
     if value.startswith(_REVERSE_INDEX_PREFIX):
         return normalize_topic(value[len(_REVERSE_INDEX_PREFIX):]), "en2th"
     return normalize_topic(value), "th2en"
@@ -420,7 +521,7 @@ def _index_remove(
 
 
 def _category_files(category: str) -> Iterator[tuple[str, Path]]:
-    """Yield safe direct JSONL shards for one translation category."""
+    """Yield safe direct legacy JSONL shards for one category."""
     if category not in CATEGORIES:
         return
     directory = Path(DATA_DIR) / category
@@ -432,6 +533,38 @@ def _category_files(category: str) -> Iterator[tuple[str, Path]]:
         relative = _valid_relative_path(path.relative_to(DATA_DIR).as_posix())
         if relative is not None:
             yield relative, _record_path(relative)
+
+
+def _is_v2_relative_path(relative_path: str) -> bool:
+    return len(Path(relative_path).parts) == 1 and bool(
+        re.fullmatch(r"[A-Za-z0-9._-]+\.v2(?:_\d+)?\.jsonl", Path(relative_path).name)
+    )
+
+
+def _iter_cache_files() -> Iterator[tuple[str, Path]]:
+    """Yield topic-v2 files first and legacy v1 files read-only."""
+    data_dir = Path(DATA_DIR)
+    if data_dir.is_symlink() or not data_dir.is_dir():
+        return
+    for path in sorted(data_dir.iterdir(), key=lambda item: item.name):
+        if not _is_v2_relative_path(path.name) or path.is_symlink() or not path.is_file():
+            continue
+        relative = _valid_relative_path(path.name)
+        if relative is not None:
+            yield relative, _record_path(relative)
+    for category in sorted(CATEGORIES):
+        yield from _category_files(category)
+
+
+def _iter_v2_records(topic: str | None = None) -> Iterator[tuple[str, dict[str, Any]]]:
+    """Yield v2 rows only, optionally constrained to one normalized topic."""
+    topic_key = normalize_topic(topic) if topic is not None else None
+    for relative_path, path in _iter_cache_files():
+        if not _is_v2_relative_path(relative_path):
+            continue
+        for row in _read_rows(path):
+            if topic_key is None or _row_topic(row, relative_path) == topic_key:
+                yield relative_path, row
 
 
 def _read_rows(path: Path) -> list[dict[str, Any]]:
@@ -454,12 +587,120 @@ def _read_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
+def _teaching_fields(thai: str, english: str, topic: str) -> tuple[str, str, str]:
+    """Build non-empty, plain-language notes tied to this topic and pair."""
+    context = topic.strip() or "general"
+    thai_note = f"หัวข้อ {context}: {thai} หมายถึง {english}".strip()
+    english_note = f"In {context}, {thai} means {english}.".strip()
+    easy_reading = f"Easy meaning: {english}.".strip()
+    return thai_note, english_note, easy_reading
+
+
+def _alias_values(value: Any) -> list[str]:
+    if isinstance(value, str):
+        candidates = [value]
+    elif isinstance(value, list):
+        candidates = [item for item in value if isinstance(item, str)]
+    else:
+        candidates = []
+    result: list[str] = []
+    seen: set[str] = set()
+    for candidate in candidates:
+        clean = candidate.strip()
+        key = clean.casefold()
+        if clean and key not in seen:
+            seen.add(key)
+            result.append(clean)
+    return result
+
+
+def _cache_v2_row(
+    *,
+    thai: str,
+    pivot: str,
+    english: str,
+    topic: str,
+    direction: str,
+    source: str,
+    score: int,
+    use: int,
+    ok: int,
+    fail: int,
+    alias: Any = None,
+) -> dict[str, Any]:
+    teach_th, teach_en, read_easy = _teaching_fields(thai, english, topic)
+    row = {
+        "th": thai,
+        "pivot": pivot,
+        "en": english,
+        "topic": topic,
+        "dir": direction,
+        "src": source,
+        "score": max(0, min(100, int(score))),
+        "use": max(0, int(use)),
+        "ok": max(0, int(ok)),
+        "fail": max(0, int(fail)),
+        "teach_th": teach_th,
+        "teach_en": teach_en,
+        "read_easy": read_easy,
+        "alias": _alias_values(alias),
+    }
+    if not _valid_cache_v2_row(row):
+        raise TranslationStoreError("invalid_record_schema")
+    return row
+
+
+def _valid_cache_v2_row(row: Mapping[str, Any]) -> bool:
+    if set(row) != set(CACHE_V2_FIELDS):
+        return False
+    for field in (
+        "th", "pivot", "en", "topic", "dir", "src", "teach_th", "teach_en", "read_easy"
+    ):
+        value = row.get(field)
+        if not isinstance(value, str) or not value.strip():
+            return False
+    if not re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*", str(row.get("pivot", ""))):
+        return False
+    for field in ("score", "use", "ok", "fail"):
+        value = row.get(field)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return False
+    if row.get("score", 101) > 100:
+        return False
+    if not isinstance(row.get("alias"), list) or any(
+        not isinstance(alias, str) or not alias.strip() for alias in row.get("alias", [])
+    ):
+        return False
+    try:
+        normalize_topic(row.get("topic"))
+        normalize_dir(row.get("dir"))
+    except TranslationStoreError:
+        return False
+    return True
+
+
 def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
+    try:
+        relative_path = path.relative_to(Path(DATA_DIR)).as_posix()
+    except (OSError, ValueError):
+        raise TranslationStoreError("record_path_rejected") from None
+    if not _is_v2_relative_path(relative_path):
+        raise TranslationStoreError("v1_read_only")
     if len(rows) > MAX_LINES_PER_FILE:
         raise TranslationStoreError("file_line_limit_exceeded")
+    if _is_v2_relative_path(relative_path) and any(
+        not isinstance(row, Mapping) or not _valid_cache_v2_row(row)
+        for row in rows
+    ):
+        raise TranslationStoreError("invalid_record_schema")
     try:
         content = "".join(
-            json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
+            json.dumps(
+                {field: row[field] for field in CACHE_V2_FIELDS}
+                if _is_v2_relative_path(relative_path) else row,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            ) + "\n"
             for row in rows
         )
     except (TypeError, ValueError):
@@ -468,12 +709,7 @@ def _write_rows(path: Path, rows: list[dict[str, Any]]) -> None:
 
 
 def migrate_topics() -> dict[str, int | bool]:
-    """Add missing topic fields and upgrade the legacy Thai-only index in place.
-
-    Every existing JSONL row is retained. Topics are inferred from the current
-    shard path only when absent/invalid, and approved rows are indexed by the
-    ``(Thai text, topic)`` pair. Re-running this migration is idempotent.
-    """
+    """Rebuild the pair index without ever modifying read-only v1 cache files."""
     result: dict[str, int | bool] = {
         "files_scanned": 0,
         "files_updated": 0,
@@ -487,126 +723,27 @@ def migrate_topics() -> dict[str, int | bool]:
 
     old_index = load_index()
     candidates: dict[
-        tuple[str, str, str], list[tuple[tuple[int, int, str, str], str]]
+        tuple[str, str, str], list[tuple[tuple[int, int, int, str], str]]
     ] = {}
-    source_updates: dict[str, tuple[Path, list[dict[str, Any]]]] = {}
-    pending_moves: list[tuple[str, dict[str, Any], str, str]] = []
-    updated_files: set[str] = set()
-
-    def add_candidate(row: Mapping[str, Any], relative_path: str) -> None:
-        thai_value = row.get("th")
-        topic_value = row.get("topic")
-        direction_value = row.get("dir", "th2en")
-        if not _is_approved(row) or not isinstance(thai_value, str) or not thai_value:
-            return
-        rank = (
-            -_row_score(row),
-            0 if row.get("src") == "manual" else 1,
-            str(direction_value),
-            relative_path,
-        )
-        candidates.setdefault(
-            (thai_value, str(topic_value), str(direction_value)), []
-        ).append((rank, relative_path))
-
-    for category in sorted(CATEGORIES):
-        for relative_path, path in _category_files(category):
-            rows = _read_rows(path)
-            kept_rows: list[dict[str, Any]] = []
-            changed = False
-            shard_topic = _topic_shard_label(relative_path)
-            result["files_scanned"] = int(result["files_scanned"]) + 1
-            for row in rows:
-                canonical = _record_with_metrics(row, relative_path)
-                topic = str(canonical["topic"])
-                if shard_topic is not None and topic != shard_topic:
-                    # Preserve the original meaning in its correct shard, while
-                    # retaining a non-approved redirect in the named source file.
-                    # This keeps every line/topic label in the topic shard aligned
-                    # without silently promoting or overwriting the other meaning.
-                    pending_moves.append((topic, canonical, relative_path, shard_topic))
-                    redirect = dict(canonical)
-                    use_count = max(1, int(redirect["use"]))
-                    redirect.update({
-                        "topic": shard_topic,
-                        "en": f"ดูที่ {topic}",
-                        "src": "alias",
-                        "approved": False,
-                        "score": 0,
-                        "use": use_count,
-                        "ok": 0,
-                        "fail": use_count,
-                        "alias_to": "",
-                    })
-                    kept_rows.append(redirect)
-                    result["records_updated"] = int(result["records_updated"]) + 1
-                    changed = True
-                    continue
-                if row != canonical:
-                    result["records_updated"] = int(result["records_updated"]) + 1
-                    changed = True
-                kept_rows.append(canonical)
-                add_candidate(canonical, relative_path)
-            if changed:
-                source_updates[relative_path] = (path, kept_rows)
-
-    # Stage destination rows before removing them from old named shards. If a
-    # destination write fails, the source copy is still intact for retry. A
-    # destination may itself have been scanned earlier, so merge with its
-    # canonicalized pending rows instead of overwriting them afterward.
-    destination_updates: dict[str, tuple[Path, list[dict[str, Any]]]] = {}
-    for topic, row, source_relative, shard_topic in pending_moves:
-        target_path, target_relative = _topic_file_for_migration(topic)
-        if target_relative in destination_updates:
-            target_rows = destination_updates[target_relative][1]
-        elif target_relative in source_updates:
-            target_rows = source_updates[target_relative][1]
-        else:
-            target_rows = _read_rows(target_path)
-        duplicate = next((
-            existing for existing in target_rows
-            if (
-                existing.get("th") == row.get("th")
-                and _row_topic(existing, target_relative) == topic
-                and _row_dir(existing) == row.get("dir")
-                and existing.get("en") == row.get("en")
+    for relative_path, file_path in _iter_cache_files():
+        result["files_scanned"] = int(result["files_scanned"]) + 1
+        for row in _read_rows(file_path):
+            thai = row.get("th")
+            if not isinstance(thai, str) or not thai or not _is_approved(row):
+                continue
+            topic = _row_topic(row, relative_path)
+            direction = _row_dir(row)
+            rank = (
+                0 if _is_v2_relative_path(relative_path) else 1,
+                0 if row.get("src") == "manual" else 1,
+                -_row_score(row),
+                relative_path,
             )
-        ), None)
-        if duplicate is None:
-            if len(target_rows) >= MAX_LINES_PER_FILE:
-                target_path, target_relative = _topic_file_for_migration(topic)
-                target_rows = _read_rows(target_path)
-            target_rows.append(row)
-            destination_updates[target_relative] = (target_path, target_rows)
-        source_update = source_updates.get(source_relative)
-        if source_update is not None:
-            for redirect in source_update[1]:
-                if (
-                    redirect.get("th") == row.get("th")
-                    and redirect.get("topic") == shard_topic
-                    and redirect.get("dir") == row.get("dir")
-                    and redirect.get("src") == "alias"
-                    and redirect.get("alias_to") == ""
-                ):
-                    redirect["alias_to"] = target_relative
-                    break
-        add_candidate(row, target_relative)
+            candidates.setdefault((thai, topic, direction), []).append((rank, relative_path))
 
-    for relative_path, (path, rows) in destination_updates.items():
-        _write_rows(path, rows)
-        updated_files.add(relative_path)
-    for relative_path, (path, rows) in source_updates.items():
-        if relative_path in destination_updates:
-            continue
-        _write_rows(path, rows)
-        updated_files.add(relative_path)
-    result["files_updated"] = len(updated_files)
-
-    # Rebuild only from approved rows found on disk so stale or alias-only
-    # index entries cannot shadow the migrated (Thai, topic, direction) pairs.
     new_index: dict[str, dict[str, str]] = {}
-    for (thai, topic, direction), pair_candidates in candidates.items():
-        _rank, relative_path = min(pair_candidates, key=lambda item: item[0])
+    for (thai, topic, direction), options in candidates.items():
+        _rank, relative_path = min(options, key=lambda item: item[0])
         _index_set(new_index, thai, topic, relative_path, direction)
 
     result["index_pairs"] = sum(len(topics) for topics in new_index.values())
@@ -616,20 +753,10 @@ def migrate_topics() -> dict[str, int | bool]:
             raw_index = json.loads(INDEX_PATH.read_text(encoding="utf-8"))
     except (OSError, UnicodeError, json.JSONDecodeError):
         raw_index = None
-    was_legacy = isinstance(raw_index, dict) and any(
-        isinstance(value, str) for value in raw_index.values()
-    )
-    index_needs_write = (
-        new_index != old_index
-        or was_legacy
-        or (raw_index is not None and raw_index != new_index)
-        or (raw_index is None and bool(new_index))
-    )
-    if index_needs_write:
+    if new_index != old_index or raw_index != new_index:
         save_index(new_index)
         result["index_updated"] = True
     return result
-
 
 def _normalize_log_date(value: dt.date | dt.datetime | str | None) -> dt.date:
     """Resolve a log date without permitting writes to a past day's file."""
@@ -693,16 +820,16 @@ def append_log(
     reason: str = "",
     *,
     date: dt.date | dt.datetime | str | None = None,
-    direction: str = "th_to_en",
+    direction: str = "th2en",
+    topic: str = "general",
+    pivot: str = "",
+    provider: str = "aws",
+    requester: str = "user",
+    fail_stage: str = "",
+    score: int | None = None,
+    log_id: str | None = None,
 ) -> Path:
-    """Append one translation result to its date-only raw log file.
-
-    Thai→English rows keep the legacy schema. English→Thai rows also carry
-    ``direction='en_to_th'`` so later filtering can validate the returned Thai.
-    Each file is capped at 1,000 JSONL rows (the centre of the requested
-    1,000 ± 100 range). Once full, the next record goes to the next date's
-    file; existing past-date files are never selected or modified.
-    """
+    """Append one exact-schema LOG v2 row; never rewrite an existing LOG."""
     if not all(isinstance(value, str) for value in (th, en_raw, en_final, status)):
         raise TranslationStoreError("invalid_log_record")
     if reason is None:
@@ -712,14 +839,44 @@ def append_log(
     if any(len(value) > 20_000 for value in (th, en_raw, en_final)):
         raise TranslationStoreError("log_text_too_large")
 
-    status_token, separator, inline_reason = status.strip().partition(":")
-    status_token = status_token.casefold()
-    if status_token not in {"pass", "fail"}:
+    try:
+        topic_key = normalize_topic(topic)
+        direction_key = normalize_dir(direction)
+    except TranslationStoreError:
+        raise TranslationStoreError("invalid_log_record") from None
+    state, separator, inline_reason = status.strip().partition(":")
+    state = state.casefold()
+    if not state or len(state) > 64 or any(unicodedata.category(char)[0] == "C" for char in state):
         raise TranslationStoreError("invalid_log_status")
-    reason_text = reason.strip() or (inline_reason.strip() if separator else "")
-    direction_token = str(direction or "").strip().casefold()
-    if direction_token not in {"th_to_en", "en_to_th"}:
-        raise TranslationStoreError("invalid_log_direction")
+    reason_text = (reason.strip() or (inline_reason.strip() if separator else ""))[:1000]
+    provider_text = provider.strip() if isinstance(provider, str) else ""
+    requester_text = requester.strip() if isinstance(requester, str) else ""
+    fail_text = fail_stage.strip() if isinstance(fail_stage, str) else ""
+    if not provider_text or len(provider_text) > 80 or not requester_text or len(requester_text) > 200:
+        raise TranslationStoreError("invalid_log_record")
+    if len(fail_text) > 80:
+        raise TranslationStoreError("invalid_log_record")
+    try:
+        score_value = max(0, min(100, int(score))) if score is not None else (
+            PASS_SCORE if state in {"pass", "cache_hit"} else 0
+        )
+    except (TypeError, ValueError):
+        raise TranslationStoreError("invalid_log_record") from None
+    if isinstance(score, bool):
+        raise TranslationStoreError("invalid_log_record")
+    if log_id is None:
+        log_id_value = uuid.uuid4().hex
+    elif isinstance(log_id, str) and 1 <= len(log_id) <= 128 and not any(
+        unicodedata.category(char)[0] == "C" for char in log_id
+    ):
+        log_id_value = log_id
+    else:
+        raise TranslationStoreError("invalid_log_record")
+    pivot_value = pivot.strip() if isinstance(pivot, str) else ""
+    if not pivot_value:
+        pivot_value = pivot_for_term(th, topic_key) if th.strip() else "UNKNOWN"
+    if len(pivot_value) > 160:
+        raise TranslationStoreError("invalid_log_record")
 
     target_date = _normalize_log_date(date)
     while True:
@@ -728,16 +885,27 @@ def append_log(
             break
         target_date += dt.timedelta(days=1)
 
+    utc_now = dt.datetime.now(dt.timezone.utc)
+    display_now = time_utils.get_display_now_bangkok()
     row = {
-        "date": target_date.isoformat(),
         "th": th,
-        "en_raw": en_raw,
+        "en_raw_from_aws": en_raw,
         "en_final": en_final,
-        "status": status_token,
+        "topic": topic_key,
+        "dir": direction_key,
+        "pivot": pivot_value,
+        "provider": provider_text,
+        "requester": requester_text,
+        "status": state,
         "reason": reason_text,
+        "fail_stage": fail_text,
+        "score": score_value,
+        "log_date_utc": f"{target_date.isoformat()}T{utc_now.strftime('%H:%M:%S')}Z",
+        "display_time": display_now.strftime("%Y-%m-%d %H:%M:%S %Z"),
+        "log_id": log_id_value,
     }
-    if direction_token == "en_to_th":
-        row["direction"] = direction_token
+    if tuple(row) != LOG_V2_FIELDS:
+        raise TranslationStoreError("invalid_log_schema")
     try:
         encoded = (json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
         directory = _log_directory()
@@ -768,7 +936,6 @@ def append_log(
     except (OSError, UnicodeError, TypeError, ValueError):
         raise TranslationStoreError("log_write_failed") from None
     return target_path
-
 
 def _sequence_name(number: int) -> str:
     """Convert 0, 1, ... to a, b, ... z, aa, ab, ..."""
@@ -815,7 +982,7 @@ def _next_topic_file(topic_relative: str) -> tuple[Path, str]:
     number = 1
     while True:
         name = base.name if number == 1 else f"{base.stem}_{number}{base.suffix}"
-        relative = f"{base.parent.as_posix()}/{name}"
+        relative = name if base.parent == Path(".") else f"{base.parent.as_posix()}/{name}"
         path = _record_path(relative)
         if not path.exists() or _line_count(path) < MAX_LINES_PER_FILE:
             return path, relative
@@ -834,40 +1001,15 @@ def _is_topic_file_family(relative_path: str, topic_relative: str) -> bool:
     return current.stem.startswith(prefix) and suffix.isdigit()
 
 
-def _topic_shard_label(relative_path: str) -> str | None:
-    """Return the topic encoded by a named shard, not a generic th_a shard."""
-    path = Path(relative_path)
-    if len(path.parts) != 2:
-        return None
-    category, stem = path.parts[0], path.stem
-    if category == "tech":
-        for topic, base in _TOPIC_BASE_FILES.items():
-            if Path(base).parts[0] == category and _is_topic_file_family(relative_path, base):
-                return topic
-        if stem == "tech" or stem.startswith("tech_"):
-            raw = stem
-            suffix = raw.rsplit("_", 1)
-            if len(suffix) == 2 and suffix[1].isdigit():
-                raw = suffix[0]
-            return normalize_topic(raw)
-    if category == "slang" and stem.startswith("slang_"):
-        raw = stem
-        suffix = raw.rsplit("_", 1)
-        if len(suffix) == 2 and suffix[1].isdigit():
-            raw = suffix[0]
-        return normalize_topic(raw)
-    return None
-
-
-def _topic_file_for_migration(topic: str) -> tuple[Path, str]:
-    """Choose an existing topic family or generic category shard for a move."""
-    category = _category_for_topic(topic)
-    base = _TOPIC_BASE_FILES.get(topic)
-    if base is None and category == "tech":
-        base = f"tech/{topic}.jsonl"
-    if base is None and category == "slang":
-        base = f"slang/{topic}.jsonl"
-    return _next_topic_file(base) if base is not None else _next_shard(category)
+def _topic_base_file(topic: str, category: str | None = None) -> str:
+    """Return a safe ``{topic}.v2.jsonl`` path without a topic registry."""
+    del category  # retained only for callers using the former category API
+    topic_key = normalize_topic(topic)
+    if re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,79}", topic_key):
+        return f"{topic_key}.v2.jsonl"
+    slug = re.sub(r"[^a-z0-9]+", "_", topic_key).strip("_")[:48].rstrip("_") or "topic"
+    digest = hashlib.sha256(topic_key.encode("utf-8")).hexdigest()[:12]
+    return f"{slug}_{digest}.v2.jsonl"
 
 
 def mark_topic_alias(
@@ -875,52 +1017,12 @@ def mark_topic_alias(
     source_topic: str,
     target_path: str,
     *,
-    alias_text: str = "ดูที่ slang",
+    alias_text: str = "",
     direction: str = "th2en",
 ) -> bool:
-    """Keep an old topic row as a non-approved redirect without deleting it."""
-    topic_key = normalize_topic(source_topic)
-    direction_key = normalize_dir(direction)
-    normalized_target = _valid_relative_path(target_path)
-    if normalized_target is None:
-        raise TranslationStoreError("invalid_topic_file")
-    index = load_index()
-    relative_path = index.get(thai, {}).get(_index_key(topic_key, direction_key))
-    if relative_path is None:
-        return False
-    path = _record_path(relative_path)
-    rows = _read_rows(path)
-    found = False
-    for row_number, row in enumerate(rows):
-        if (
-            row.get("th") != thai
-            or _row_topic(row, relative_path) != topic_key
-            or _row_dir(row) != direction_key
-        ):
-            continue
-        redirect = _record_with_metrics(row, relative_path)
-        use_count = max(1, int(redirect["use"]))
-        redirect.update({
-            "topic": topic_key,
-            "dir": direction_key,
-            "en": alias_text,
-            "src": "alias",
-            "approved": False,
-            "score": 0,
-            "use": use_count,
-            "ok": 0,
-            "fail": use_count,
-            "alias_to": normalized_target,
-        })
-        rows[row_number] = redirect
-        found = True
-        break
-    if not found:
-        return False
-    _write_rows(path, rows)
-    _index_remove(index, thai, topic_key, direction_key)
-    save_index(index)
-    return True
+    """Compatibility no-op: v1 is immutable and v2 has no redirect field."""
+    del thai, source_topic, target_path, alias_text, direction
+    return False
 
 
 def _make_record(
@@ -931,20 +1033,22 @@ def _make_record(
     score: int,
     direction: str = "th2en",
 ) -> dict[str, Any]:
+    topic_key = normalize_topic(topic)
+    direction_key = normalize_dir(direction)
     use_count, ok_count, fail_count = _score_counts(score)
     calculated_score = round(ok_count * 100 / use_count) if use_count else 0
-    return {
-        "th": thai,
-        "en": english,
-        "topic": normalize_topic(topic),
-        "dir": normalize_dir(direction),
-        "src": source,
-        "approved": True,
-        "score": calculated_score,
-        "use": use_count,
-        "ok": ok_count,
-        "fail": fail_count,
-    }
+    return _cache_v2_row(
+        thai=thai,
+        pivot=_unique_pivot_for_term(thai, topic_key, english),
+        english=english,
+        topic=topic_key,
+        direction=direction_key,
+        source=source,
+        score=calculated_score,
+        use=use_count,
+        ok=ok_count,
+        fail=fail_count,
+    )
 
 
 def _row_score(row: Mapping[str, Any]) -> int:
@@ -957,25 +1061,18 @@ def _indexed_candidates(
     english_key: str | None = None,
     direction: str = "th2en",
 ) -> list[tuple[Any, ...]]:
-    """Collect approved rows reachable through the topic/direction pair index."""
+    """Collect approved rows from v2 caches and legacy v1 read-only files."""
     direction_key = normalize_dir(direction)
-    index = load_index()
-    rows_by_path: dict[str, list[dict[str, Any]]] = {}
     candidates: list[tuple[Any, ...]] = []
-    for thai, topic, indexed_direction, relative_path in _iter_index_pairs(index):
-        if indexed_direction != direction_key or (thai_text is not None and thai != thai_text):
-            continue
-        if relative_path not in rows_by_path:
-            rows_by_path[relative_path] = _read_rows(_record_path(relative_path))
-        rows = rows_by_path[relative_path]
+    for relative_path, path in _iter_cache_files():
+        rows = _read_rows(path)
         for row_number, row in enumerate(rows):
-            if (
-                row.get("th") != thai
-                or not _is_approved(row)
-                or _row_topic(row, relative_path) != topic
-                or _row_dir(row) != direction_key
-            ):
+            thai = row.get("th")
+            if not isinstance(thai, str) or (thai_text is not None and thai != thai_text):
                 continue
+            if not _is_approved(row) or _row_dir(row) != direction_key:
+                continue
+            topic = _row_topic(row, relative_path)
             english = row.get("en")
             if english_key is not None and (
                 not isinstance(english, str)
@@ -985,6 +1082,7 @@ def _indexed_candidates(
             rank = (
                 -_row_score(row),
                 0 if row.get("src") == "manual" else 1,
+                0 if _is_v2_relative_path(relative_path) else 1,
                 topic,
                 thai,
                 relative_path,
@@ -995,7 +1093,7 @@ def _indexed_candidates(
                 topic,
                 direction_key,
                 relative_path,
-                _record_path(relative_path),
+                path,
                 rows,
                 row_number,
                 row,
@@ -1012,14 +1110,26 @@ def _touch_candidate(
     _rank, thai, topic, direction, relative_path, path, rows, row_number, row = candidate
     updated = _record_with_metrics(row, relative_path)
     updated["use"] = int(updated["use"]) + 1
-    # A cache hit is a successful use; update both counters before deriving
-    # score so the persisted percentage can never lag behind its numerator.
     updated["ok"] = int(updated["ok"]) + 1
     updated["score"] = round(int(updated["ok"]) * 100 / int(updated["use"]))
     updated["topic"] = topic
     updated["dir"] = direction
-    rows[row_number] = updated
-    _write_rows(path, rows)
+
+    if _is_v2_relative_path(relative_path):
+        rows[row_number] = _cache_v2_row(
+            thai=str(updated["th"]),
+            pivot=str(updated["pivot"]),
+            english=str(updated["en"]),
+            topic=topic,
+            direction=direction,
+            source=str(updated.get("src", "aws")),
+            score=int(updated["score"]),
+            use=int(updated["use"]),
+            ok=int(updated["ok"]),
+            fail=int(updated["fail"]),
+            alias=updated.get("alias"),
+        )
+        _write_rows(path, rows)
 
     result = dict(updated)
     if topic != requested_topic:
@@ -1037,7 +1147,7 @@ def get(
     topic: str = "general",
     dir: str = "th2en",
 ) -> dict[str, Any] | None:
-    """Look up the requested topic/direction first, falling back only within it."""
+    """Look up exact topic/direction first, then fall back within the direction."""
     if not isinstance(th_text, str) or not th_text.strip():
         return None
     try:
@@ -1049,6 +1159,31 @@ def get(
     candidates = _indexed_candidates(thai_text=thai, direction=requested_dir)
     exact = [candidate for candidate in candidates if candidate[2] == requested_topic]
     selected = min(exact or candidates, key=lambda candidate: candidate[0], default=None)
+    if selected is None:
+        return None
+    return _touch_candidate(
+        selected,
+        requested_topic=requested_topic,
+        requested_dir=requested_dir,
+    )
+
+
+def get_exact(
+    th_text: str,
+    topic: str = "general",
+    dir: str = "th2en",
+) -> dict[str, Any] | None:
+    """Look up only the exact Thai/topic/direction triple, without fallback."""
+    if not isinstance(th_text, str) or not th_text.strip():
+        return None
+    try:
+        requested_topic = normalize_topic(topic)
+        requested_dir = normalize_dir(dir)
+    except TranslationStoreError:
+        return None
+    candidates = _indexed_candidates(thai_text=th_text.strip(), direction=requested_dir)
+    exact = [candidate for candidate in candidates if candidate[2] == requested_topic]
+    selected = min(exact, key=lambda candidate: candidate[0], default=None)
     if selected is None:
         return None
     return _touch_candidate(
@@ -1090,33 +1225,67 @@ def get_by_english(
     )
 
 
-def get_all_topics(th_text: str) -> list[dict[str, Any]]:
-    """Return every topic/direction row for Thai text, including aliases.
+def get_by_english_exact(
+    en_text: str,
+    topic: str = "general",
+    dir: str = "en2th",
+) -> dict[str, Any] | None:
+    """Reverse-lookup only the requested topic and direction."""
+    if not isinstance(en_text, str) or not en_text.strip():
+        return None
+    try:
+        requested_topic = normalize_topic(topic)
+        requested_dir = normalize_dir(dir)
+    except TranslationStoreError:
+        return None
+    candidates = _indexed_candidates(
+        english_key=_normalized_english_key(en_text), direction=requested_dir
+    )
+    exact = [candidate for candidate in candidates if candidate[2] == requested_topic]
+    selected = min(exact, key=lambda candidate: candidate[0], default=None)
+    if selected is None:
+        return None
+    return _touch_candidate(
+        selected,
+        requested_topic=requested_topic,
+        requested_dir=requested_dir,
+    )
 
-    Unlike :func:`get`, this inspection helper never increments usage counters
-    and scans the bounded topic shards so unindexed, non-approved redirects are
-    visible. Rows from both direction sets include their own ``dir`` field.
+
+def get_all_topics(th_text: str | None = None) -> list[Any]:
+    """Return all database topics, or legacy per-term rows when a term is passed.
+
+    The no-argument API is the global topic catalogue derived from records on
+    disk; it does not consult or constrain itself to any registered list. The
+    optional ``th_text`` spelling remains for read-only compatibility.
     """
+    if th_text is None:
+        topics: set[str] = set()
+        for relative_path, path in _iter_cache_files():
+            for row in _read_rows(path):
+                try:
+                    topics.add(_row_topic(row, relative_path))
+                except TranslationStoreError:
+                    continue
+        return sorted(topics)
     if not isinstance(th_text, str) or not th_text.strip():
         return []
     thai = th_text.strip()
     selected: dict[tuple[str, str], tuple[tuple[int, int, str], dict[str, Any]]] = {}
-    for category in sorted(CATEGORIES):
-        for relative_path, path in _category_files(category):
-            for row in _read_rows(path):
-                if row.get("th") != thai:
-                    continue
-                record = _record_with_metrics(row, relative_path)
-                row_dir = str(record["dir"])
-                key = (str(record["topic"]), row_dir)
-                rank = (
-                    0 if record["approved"] else 1,
-                    -int(record["score"]),
-                    relative_path,
-                )
-                current = selected.get(key)
-                if current is None or rank < current[0]:
-                    selected[key] = (rank, record)
+    for relative_path, path in _iter_cache_files():
+        for row in _read_rows(path):
+            if row.get("th") != thai:
+                continue
+            record = _record_with_metrics(row, relative_path)
+            key = (str(record["topic"]), str(record["dir"]))
+            rank = (
+                0 if record["approved"] else 1,
+                -int(record["score"]),
+                0 if _is_v2_relative_path(relative_path) else 1,
+            )
+            current = selected.get(key)
+            if current is None or rank < current[0]:
+                selected[key] = (rank, record)
     return [
         selected[key][1]
         for key in sorted(selected, key=lambda item: (item[0], item[1]))
@@ -1124,23 +1293,31 @@ def get_all_topics(th_text: str) -> list[dict[str, Any]]:
 
 
 def iter_indexed_records() -> Iterator[tuple[str, dict[str, Any]]]:
-    """Yield approved indexed rows with canonical topic and direction fields."""
-    index = load_index()
-    rows_by_path: dict[str, list[dict[str, Any]]] = {}
-    for thai, topic, direction, relative_path in _iter_index_pairs(index):
-        if relative_path not in rows_by_path:
-            rows_by_path[relative_path] = _read_rows(_record_path(relative_path))
-        for row in rows_by_path[relative_path]:
-            if (
-                row.get("th") == thai
-                and _is_approved(row)
-                and _row_topic(row, relative_path) == topic
-                and _row_dir(row) == direction
-            ):
-                record = _record_with_metrics(row, relative_path)
-                record["topic"] = topic
-                record["dir"] = direction
-                yield relative_path, record
+    """Yield one approved best row per ``(Thai, topic, direction)`` pair."""
+    selected: dict[
+        tuple[str, str, str], tuple[tuple[int, int, int, str], str, dict[str, Any]]
+    ] = {}
+    for relative_path, path in _iter_cache_files():
+        for row in _read_rows(path):
+            thai = row.get("th")
+            if not isinstance(thai, str) or not thai or not _is_approved(row):
+                continue
+            topic = _row_topic(row, relative_path)
+            direction = _row_dir(row)
+            record = _record_with_metrics(row, relative_path)
+            key = (thai, topic, direction)
+            rank = (
+                0 if row.get("src") == "manual" else 1,
+                -int(record["score"]),
+                0 if _is_v2_relative_path(relative_path) else 1,
+                relative_path,
+            )
+            current = selected.get(key)
+            if current is None or rank < current[0]:
+                selected[key] = (rank, relative_path, record)
+    for key in sorted(selected):
+        _rank, relative_path, record = selected[key]
+        yield relative_path, record
 
 
 def _find_topic_record(
@@ -1148,47 +1325,33 @@ def _find_topic_record(
     topic: str,
     direction: str = "th2en",
 ) -> tuple[str, Path, list[dict[str, Any]], int, dict[str, Any]] | None:
-    """Find an existing row for the exact ``(Thai text, topic)`` pair.
-
-    Scan all topic shards so an unindexed legacy row or alias is updated in
-    place instead of creating a second line for the same pair.
-    """
+    """Find the best exact row; v1 rows are returned for comparison only."""
     direction_key = normalize_dir(direction)
+    topic_key = normalize_topic(topic)
     matches: list[
         tuple[tuple[int, int, int, str, int], str, Path, list[dict[str, Any]], int, dict[str, Any]]
     ] = []
-    for category in sorted(CATEGORIES):
-        for relative_path, path in _category_files(category):
-            rows = _read_rows(path)
-            for row_number, row in enumerate(rows):
-                if (
-                    row.get("th") != thai
-                    or _row_topic(row, relative_path) != topic
-                    or _row_dir(row) != direction_key
-                ):
-                    continue
-                rank = (
-                    0 if _is_approved(row) else 1,
-                    -_row_score(row),
-                    0 if row.get("src") == "manual" else 1,
-                    relative_path,
-                    row_number,
-                )
-                matches.append((rank, relative_path, path, rows, row_number, row))
+    for relative_path, path in _iter_cache_files():
+        rows = _read_rows(path)
+        for row_number, row in enumerate(rows):
+            if (
+                row.get("th") != thai
+                or _row_topic(row, relative_path) != topic_key
+                or _row_dir(row) != direction_key
+            ):
+                continue
+            rank = (
+                0 if _is_v2_relative_path(relative_path) else 1,
+                0 if _is_approved(row) else 1,
+                -_row_score(row),
+                relative_path,
+                row_number,
+            )
+            matches.append((rank, relative_path, path, rows, row_number, row))
     if not matches:
         return None
     _rank, relative_path, path, rows, row_number, row = min(matches, key=lambda item: item[0])
     return relative_path, path, rows, row_number, row
-
-
-def _category_for_topic(topic: str) -> str:
-    if topic.startswith("tech_") or topic == "tech":
-        return "tech"
-    if topic.startswith("slang_") or topic == "slang":
-        return "slang"
-    if topic in {"th", "en"}:
-        return topic
-    return "general"
 
 
 def save(
@@ -1202,12 +1365,13 @@ def save(
     topic_file: str | None = None,
     dir: str = "th2en",
 ) -> dict[str, Any]:
-    """Upsert one approved ``(Thai text, topic, direction)`` record.
+    """Filter and upsert one exact-schema v2 cache row.
 
-    The direction participates in the key: saving an English→Thai translation
-    never replaces its Thai→English counterpart. Existing manual entries keep
-    precedence over later automatic translations.
+    ``category`` and ``topic_file`` remain accepted for source compatibility,
+    but all new writes use the deterministic ``{topic}.v2.jsonl`` filename.
+    Legacy v1 rows are consulted for comparison/history and are never changed.
     """
+    del category, topic_file
     if not all(isinstance(value, str) for value in (th, en, topic, src)):
         raise TranslationStoreError("invalid_record")
     thai = th.strip()
@@ -1218,146 +1382,139 @@ def save(
     if not thai or not english or not source or len(thai) > 20_000 or len(english) > 20_000:
         raise TranslationStoreError("invalid_record")
 
-    if topic_file is not None:
-        topic_relative = _valid_relative_path(os.fspath(topic_file))
-        if topic_relative is None:
-            raise TranslationStoreError("invalid_topic_file")
-        topic_category = Path(topic_relative).parts[0]
-        if category is not None and category != topic_category:
-            raise TranslationStoreError("invalid_topic_file")
-        category = topic_category
-    else:
-        topic_relative = None
-    if category is None:
-        category = _category_for_topic(topic_key)
-    if category not in CATEGORIES:
-        raise TranslationStoreError("invalid_category")
-    if topic_relative is None:
-        default_topic_file = _TOPIC_BASE_FILES.get(topic_key)
-        if default_topic_file is not None and Path(default_topic_file).parts[0] == category:
-            topic_relative = default_topic_file
-
     try:
         input_score = int(score)
     except (TypeError, ValueError):
         raise TranslationStoreError("invalid_score") from None
+    if isinstance(score, bool) or not 0 <= input_score <= 100:
+        raise TranslationStoreError("invalid_score")
+
     if source == "manual":
-        final_score = 100
         final_english = english
+        final_score = 100
     else:
         if direction_key == "en2th":
-            passed, reason, final_english = filter_english_to_th(
-                english,
-                thai,
-                topic=topic_key,
-                dir=direction_key,
+            passed, reason, canonical_english = filter_english_to_th(
+                english, thai, topic=topic_key, dir=direction_key
             )
         else:
-            passed, reason, final_english = filter_translation(
-                thai,
-                english,
-                topic=topic_key,
-                dir=direction_key,
+            passed, reason, canonical_english = filter_translation(
+                thai, english, topic=topic_key, dir=direction_key
             )
         if not passed:
             raise TranslationStoreError(f"translation_rejected:{reason}")
-        final_english = final_english.strip()
-        if source == "aws":
-            final_score = PASS_SCORE
-        elif 0 <= input_score <= 100:
-            final_score = input_score
-        else:
-            raise TranslationStoreError("invalid_score")
+        final_english = canonical_english.strip()
+        final_score = PASS_SCORE if source == "aws" else input_score
+        if final_score < PASS_SCORE:
+            raise TranslationStoreError("score_below_threshold")
 
     existing = _find_topic_record(thai, topic_key, direction_key)
-    existing_relative: str | None = None
-    existing_path: Path | None = None
-    existing_rows: list[dict[str, Any]] = []
-    existing_position: int | None = None
-    existing_row: dict[str, Any] | None = None
-    if existing is not None:
-        existing_relative, existing_path, existing_rows, existing_position, existing_row = existing
+    existing_relative = existing[0] if existing is not None else None
+    existing_path = existing[1] if existing is not None else None
+    existing_rows = existing[2] if existing is not None else []
+    existing_position = existing[3] if existing is not None else None
+    existing_row = existing[4] if existing is not None else None
 
+    prior = _record_with_metrics(existing_row, existing_relative) if (
+        existing_row is not None and existing_relative is not None
+    ) else None
     preserve_manual = bool(
-        existing_row
-        and _is_approved(existing_row)
-        and existing_row.get("src") == "manual"
+        prior
+        and prior.get("src") == "manual"
         and source != "manual"
     )
-    if preserve_manual and existing_row is not None and existing_relative is not None:
-        record = _record_with_metrics(existing_row, existing_relative)
-        target_path = existing_path
-        target_relative = existing_relative
-        rows = existing_rows
+    if preserve_manual and prior is not None:
+        final_english = str(prior.get("en", final_english))
+        final_score = int(prior.get("score", 100))
+        stored_source = "manual"
     else:
-        if existing_row is not None and existing_relative is not None:
-            previous = _record_with_metrics(existing_row, existing_relative)
-            use_count = int(previous["use"]) + 1
-            ok_count = int(previous["ok"]) + 1
-            fail_count = int(previous["fail"])
-            if existing_path is None or existing_position is None:
-                raise TranslationStoreError("record_unavailable")
-            target_path = existing_path
-            target_relative = existing_relative
-            rows = existing_rows
-        else:
-            use_count, ok_count, fail_count = _score_counts(final_score)
-            target_path = Path()
-            target_relative = ""
-            rows = []
-        record = {
-            "th": thai,
-            "en": final_english,
-            "topic": topic_key,
-            "dir": direction_key,
-            "src": "manual" if preserve_manual else source,
-            "approved": True,
-            "use": use_count,
-            "ok": ok_count,
-            "fail": fail_count,
-        }
-        record["score"] = round(ok_count * 100 / use_count) if use_count else 0
+        stored_source = source
 
-        if existing_row is not None and existing_path is not None and existing_position is not None:
-            rows[existing_position] = record
-        else:
-            if topic_relative is not None:
-                target_path, target_relative = _next_topic_file(topic_relative)
-            else:
-                target_path, target_relative = _next_shard(category)
-            rows = _read_rows(target_path)
-            if len(rows) >= MAX_LINES_PER_FILE:
-                if topic_relative is not None:
-                    target_path, target_relative = _next_topic_file(topic_relative)
-                else:
-                    target_path, target_relative = _next_shard(category)
-                rows = _read_rows(target_path)
-            duplicate_position = next((
-                number for number, row in enumerate(rows)
-                if (
-                    row.get("th") == thai
-                    and _row_topic(row, target_relative) == topic_key
-                    and _row_dir(row) == direction_key
-                )
-            ), None)
-            if duplicate_position is None:
-                rows.append(record)
-            else:
-                duplicate = _record_with_metrics(rows[duplicate_position], target_relative)
-                record["use"] = int(duplicate["use"]) + 1
-                record["ok"] = int(duplicate["ok"]) + 1
-                record["fail"] = int(duplicate["fail"])
-                record["score"] = round(record["ok"] * 100 / record["use"])
-                rows[duplicate_position] = record
+    if prior is not None:
+        use_count = int(prior["use"]) + 1
+        ok_count = int(prior["ok"]) + 1
+        fail_count = int(prior["fail"])
+    else:
+        use_count, ok_count, fail_count = _score_counts(final_score)
+    final_score = round(ok_count * 100 / use_count) if use_count else 0
 
-    if target_path is not None:
-        if len(rows) > MAX_LINES_PER_FILE:
-            raise TranslationStoreError("file_line_limit_exceeded")
-        _write_rows(target_path, rows)
-        index = load_index()
-        _index_set(index, thai, topic_key, target_relative, direction_key)
-        save_index(index)
-    return record
+    alias_values = _alias_values(existing_row.get("alias") if existing_row else None)
+    previous_english = str(existing_row.get("en", "")).strip() if existing_row else ""
+    incoming_values = [previous_english]
+    if preserve_manual and english.casefold() != final_english.casefold():
+        incoming_values.append(english)
+    alias_values = _alias_values(alias_values + incoming_values)
+    alias_values = [value for value in alias_values if value.casefold() != final_english.casefold()]
+
+    pivot = _unique_pivot_for_term(thai, topic_key, final_english)
+    if prior is not None:
+        old_pivot = existing_row.get("pivot") if existing_row else None
+        if isinstance(old_pivot, str) and re.fullmatch(r"[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*", old_pivot):
+            pivot = old_pivot
+
+    cache_row = _cache_v2_row(
+        thai=thai,
+        pivot=pivot,
+        english=final_english,
+        topic=topic_key,
+        direction=direction_key,
+        source=stored_source,
+        score=final_score,
+        use=use_count,
+        ok=ok_count,
+        fail=fail_count,
+        alias=alias_values,
+    )
+
+    if existing_relative is not None and _is_v2_relative_path(existing_relative):
+        target_relative = existing_relative
+        target_path = existing_path
+        rows = existing_rows
+        if existing_position is None or target_path is None:
+            raise TranslationStoreError("record_unavailable")
+        rows[existing_position] = cache_row
+    else:
+        topic_relative = _topic_base_file(topic_key)
+        target_path, target_relative = _next_topic_file(topic_relative)
+        rows = _read_rows(target_path)
+        duplicate_position = next((
+            number for number, row in enumerate(rows)
+            if row.get("pivot") == pivot
+            and _row_topic(row, target_relative) == topic_key
+            and _row_dir(row) == direction_key
+        ), None)
+        if duplicate_position is None:
+            rows.append(cache_row)
+        else:
+            duplicate = _record_with_metrics(rows[duplicate_position], target_relative)
+            alias_values = _alias_values(
+                _alias_values(duplicate.get("alias"))
+                + _alias_values(cache_row.get("alias"))
+                + [str(duplicate.get("en", ""))]
+            )
+            alias_values = [value for value in alias_values if value.casefold() != final_english.casefold()]
+            cache_row = _cache_v2_row(
+                thai=thai,
+                pivot=pivot,
+                english=final_english,
+                topic=topic_key,
+                direction=direction_key,
+                source=stored_source,
+                score=final_score,
+                use=int(duplicate["use"]) + 1,
+                ok=int(duplicate["ok"]) + 1,
+                fail=int(duplicate["fail"]),
+                alias=alias_values,
+            )
+            rows[duplicate_position] = cache_row
+
+    if target_path is None:
+        raise TranslationStoreError("record_unavailable")
+    _write_rows(target_path, rows)
+    index = load_index()
+    _index_set(index, thai, topic_key, target_relative, direction_key)
+    save_index(index)
+    return dict(cache_row)
 
 def get_stats() -> dict[str, int]:
     """Summarize approved indexed ``(Thai text, topic)`` pairs and cache hits."""
@@ -1386,38 +1543,27 @@ def get_stats() -> dict[str, int]:
 
 
 def get_file_stats() -> list[dict[str, Any]]:
-    """Return line counts and capacity status for every local translation shard."""
+    """Return line counts and capacity status for v2 and read-only v1 files."""
     data_dir = Path(DATA_DIR)
     if data_dir.is_symlink() or not data_dir.is_dir():
         return []
     try:
-        root = data_dir.resolve(strict=True)
         files: list[dict[str, Any]] = []
-        for category in sorted(CATEGORIES):
-            directory = data_dir / category
-            if directory.is_symlink() or not directory.is_dir():
-                continue
-            for path in sorted(directory.iterdir(), key=lambda item: item.name):
-                if path.suffix.casefold() != ".jsonl" or path.is_symlink() or not path.is_file():
-                    continue
-                try:
-                    relative = path.resolve(strict=True).relative_to(root).as_posix()
-                except (OSError, RuntimeError, ValueError):
-                    raise TranslationStoreError("record_path_rejected") from None
-                line_count = _line_count(path)
-                if line_count >= MAX_LINES_PER_FILE:
-                    status = "full"
-                elif line_count >= MAX_LINES_PER_FILE - 100:
-                    status = "near_full"
-                else:
-                    status = "ok"
-                files.append({
-                    "path": relative,
-                    "line_count": line_count,
-                    "limit": MAX_LINES_PER_FILE,
-                    "remaining": max(0, MAX_LINES_PER_FILE - line_count),
-                    "status": status,
-                })
+        for relative_path, path in _iter_cache_files():
+            line_count = _line_count(path)
+            if line_count >= MAX_LINES_PER_FILE:
+                status = "full"
+            elif line_count >= MAX_LINES_PER_FILE - 100:
+                status = "near_full"
+            else:
+                status = "ok"
+            files.append({
+                "path": relative_path,
+                "line_count": line_count,
+                "limit": MAX_LINES_PER_FILE,
+                "remaining": max(0, MAX_LINES_PER_FILE - line_count),
+                "status": status,
+            })
         return files
     except TranslationStoreError:
         raise

@@ -994,5 +994,8 @@ def offline_menu_text() -> str:
         "   /offline repair <error> — แสดงแผนซ่อมที่จำกัดเฉพาะเคสที่รู้จัก (preview เท่านั้น)\n"
         "   /offline install <manager> <package> — สร้างคำสั่ง offline ให้ตรวจและคัดลอกเอง\n"
         "   /offline review [folder] — review source/config แบบ static; แสดง issue, fix suggestions และ roadmap\n"
+        "   /offline think — Sequential Thinking: step, hypothesis, verification, revision, branch และ final answer หนึ่งครั้ง\n"
+        "   เริ่ม AI Again แบบ local-only ทั้ง session: python main.py --offline\n"
+        "   MCP local stdio (จากโฟลเดอร์ ai_again/): python sequential_thinking.py (ไม่มี dependency/network; thought อยู่ใน process memory)\n"
         "ไม่เรียก network; ไม่รัน `sudo`, repair, package install หรือ installer ให้อัตโนมัติครับ"
     )

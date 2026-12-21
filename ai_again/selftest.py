@@ -4599,7 +4599,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
                  and len(task_calls) == before_auto_calls + 10)
 
     # ---------------- 8ค) Offline system support ----------------
-    print("\n[8ค] Offline support: local checks, bundled manuals, troubleshooting and package plans")
+    print("\n[8ค] Offline support + Sequential Thinking: local checks, manuals, plans and CLI workflow")
     import offline_support
 
     with mock.patch.object(offline_support.subprocess, "run", side_effect=AssertionError("offline check ran subprocess")), \
@@ -4738,6 +4738,11 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         offline_install_reply, _ = auto_app.handle("/offline install npm lodash")
         offline_review_reply, _ = auto_app.handle("/offline review " + review_dir)
         offline_help_reply, _ = auto_app.handle("/help")
+        thinking_menu, _ = auto_app.handle("/offline think")
+        thinking_start, _ = auto_app.handle("/offline think start 3 selftest local sequence")
+        thinking_hypothesis, _ = auto_app.handle("/offline think hypothesis local fixture is sufficient")
+        thinking_verification, _ = auto_app.handle("/offline think verify fixture passed")
+        thinking_final, _ = auto_app.handle("/offline think final result is verified")
     report.check("CLI: /offline และ /support เปิด check/manual/diagnose/repair/install/review โดยไม่รัน shell",
                  "ตรวจระบบแบบ offline" in offline_reply
                  and "pip offline" in support_manual_reply
@@ -4748,7 +4753,14 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
                  and "ยังไม่ได้รัน" in offline_install_reply
                  and "Offline code review" in offline_review_reply
                  and "[PY_SYNTAX]" in offline_review_reply
-                 and "/offline [check|manual|diagnose|repair|install|review]" in offline_help_reply)
+                 and "/offline [check|manual|diagnose|repair|install|review|think]" in offline_help_reply)
+    report.check("Offline Sequential Thinking: estimate, hypothesis, verification และ final one-answer gate ทำงานผ่าน /offline",
+                 "Sequential Thinking" in thinking_menu
+                 and "จำนวน thought โดยประมาณ 3" in thinking_start
+                 and "hypothesis thought #1/3" in thinking_hypothesis
+                 and "verification thought #2/3" in thinking_verification
+                 and "รับ final answer หนึ่งคำตอบ" in thinking_final
+                 and auto_app.sequential_thinking.status()["sessionStatus"] == "complete")
 
     # ---------------- 9) ความจำแชท ----------------
     print("\n[9] ความจำแชท (ชั้นที่ 1)")

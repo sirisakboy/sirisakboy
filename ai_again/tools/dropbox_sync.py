@@ -200,16 +200,13 @@ def config_status(env_path: str | os.PathLike[str] | None = None) -> dict[str, A
 
 def _safe_cache_relative_path(value: str) -> str | None:
     path = PurePosixPath(value)
-    if (
-        path.is_absolute()
-        or len(path.parts) != 2
-        or ".." in path.parts
-        or path.parts[0] not in translation_store.CATEGORIES
-        or path.suffix.casefold() != ".jsonl"
-        or path.as_posix() != value
-    ):
+    if path.is_absolute() or ".." in path.parts or path.suffix.casefold() != ".jsonl" or path.as_posix() != value:
         return None
-    return value
+    if len(path.parts) == 1 and translation_store._is_v2_relative_path(value):
+        return value
+    if len(path.parts) == 2 and path.parts[0] in translation_store.CATEGORIES:
+        return value
+    return None
 
 
 def _index_key(topic: str, direction: str) -> str:
@@ -234,8 +231,13 @@ def build_cache_snapshot(*, now: datetime | None = None) -> CacheSnapshot:
                 continue
             topic = translation_store.normalize_topic(str(source_row.get("topic", "general")))
             direction = translation_store.normalize_dir(str(source_row.get("dir", "th2en")))
-            row = dict(source_row)
-            row.update({"topic": topic, "dir": direction, "approved": True})
+            if translation_store._is_v2_relative_path(safe_path):
+                if not set(translation_store.CACHE_V2_FIELDS).issubset(source_row):
+                    continue
+                row = {field: source_row[field] for field in translation_store.CACHE_V2_FIELDS}
+            else:
+                row = dict(source_row)
+                row.update({"topic": topic, "dir": direction, "approved": True})
             serialized = json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n"
             uncompressed_bytes += len(serialized.encode("utf-8"))
             record_count += 1

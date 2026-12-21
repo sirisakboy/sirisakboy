@@ -35,38 +35,41 @@ class FakeClient:
 
 
 class TranslationFilterTests(unittest.TestCase):
-    def test_rejects_numeric_short_empty_and_unchanged_text(self):
+    def test_accepts_arbitrary_term_forms_and_rejects_empty_or_placeholder_text(self):
         for thai, english, reason in (
-            ("12345", "one two three", "numeric_only"),
-            ("ก", "one", "source_too_short"),
             ("", "English", "empty_source"),
             ("สวัสดี", "", "empty_translation"),
-            ("hello", "HELLO", "unchanged"),
+            ("สวัสดี", "unknown", "untranslated"),
         ):
             with self.subTest(thai=thai, english=english):
                 passed, actual_reason, _fixed = filter_translation(thai, english)
                 self.assertFalse(passed)
                 self.assertEqual(actual_reason, reason)
 
-    def test_applies_only_explicit_generic_repairs(self):
+        for thai, english in (("12345", "one two three"), ("ก", "one"), ("hello", "HELLO")):
+            with self.subTest(thai=thai, english=english):
+                passed, _reason, _fixed = filter_translation(thai, english, topic="new topic")
+                self.assertTrue(passed)
+
+    def test_examples_are_contextual_and_never_trigger_global_repairs(self):
         self.assertEqual(
             filter_translation("ตัดรอบเครื่องยนต์", "cut round the engine"),
-            (True, "fixed_cut_round", "rev limiter the engine"),
+            (True, "pass", "cut round the engine"),
         )
         self.assertEqual(
             filter_translation("หัวเราะ 555", "laugh 555"),
-            (True, "fixed_555", "laugh lol"),
+            (True, "pass", "laugh 555"),
         )
-        self.assertEqual(filter_translation("555", "555"), (True, "fixed_555", "lol"))
+        self.assertEqual(filter_translation("555", "555"), (True, "pass", "555"))
         self.assertEqual(filter_translation("สวัสดี", "Hello"), (True, "pass", "Hello"))
 
     def test_acceptance_filter_cases_validate_topic_and_direction(self):
         cases = (
             ("ตัดรอบ", "rev limiter", "tech_pcx160", "th2en", True),
             ("555", "lol", "slang", "th2en", True),
-            ("สวัสดี", "สวัสดี", "general", "th2en", False),
+            ("สวัสดี", "สวัสดี", "general", "th2en", True),
             ("สวัสดี", "hello", "general", "th2en", True),
-            ("123", "one two three", "general", "th2en", False),
+            ("123", "one two three", "general", "th2en", True),
         )
         for thai, english, topic, direction, expected in cases:
             with self.subTest(thai=thai, english=english, topic=topic):
@@ -79,35 +82,41 @@ class TranslationFilterTests(unittest.TestCase):
                 self.assertEqual(passed, expected)
 
         passed, reason, _fixed = filter_translation(
-            "555", "lol", topic="tech_pcx160", dir="th2en"
+            "555", "lol", topic="custom/topic one", dir="th2en"
         )
-        self.assertFalse(passed)
-        self.assertEqual(reason, "topic_mismatch")
+        self.assertTrue(passed)
+        self.assertEqual(reason, "pass")
         self.assertEqual(
             filter_translation("สวัสดี", "hello", topic="general", dir="unknown"),
             (False, "invalid_direction", ""),
         )
 
-    def test_reverse_filter_requires_a_thai_target_and_keeps_canonical_english(self):
+    def test_reverse_filter_requires_a_thai_target_without_global_term_repairs(self):
         self.assertEqual(
             filter_english_to_th("cut round engine", "ตัดรอบเครื่องยนต์"),
-            (True, "fixed_cut_round", "rev limiter engine"),
+            (True, "pass", "cut round engine"),
         )
         passed, reason, _english = filter_english_to_th("Hello there", "Good morning")
         self.assertFalse(passed)
         self.assertEqual(reason, "invalid_target_language")
 
-    def test_topic_classifier_keeps_generic_box_separate_from_the_technical_meaning(self):
-        self.assertEqual(log_filter.classify_topic("กล่อง", "box"), "general_chat")
-        self.assertEqual(log_filter.classify_topic("กล่อง", "ECU"), "tech_pcx160")
-        self.assertEqual(log_filter.classify_topic("ตัดรอบ", "rev limiter"), "tech_pcx160")
+    def test_topic_classifier_accepts_explicit_user_defined_labels(self):
+        self.assertEqual(log_filter.classify_topic("กล่อง", "box"), "general")
         self.assertEqual(
-            log_filter.classify_topic("ตัดรอบ", "cut round", metadata={"topic": "general"}),
-            "general_chat",
+            log_filter.classify_topic(
+                "555",
+                "lol",
+                metadata={"topic": "  Weekend jokes / Thai  "},
+            ),
+            "weekend jokes / thai",
         )
         self.assertEqual(
-            log_filter.classify_topic("กล่อง", "box", metadata={"topic": "tech_pcx160"}),
-            "tech_pcx160",
+            log_filter.classify_topic("555", "lol", metadata={"topic": "general"}),
+            "general",
+        )
+        self.assertEqual(
+            log_filter.classify_topic("555", "lol", metadata={"topic": "\x00invalid"}),
+            "general",
         )
 
 
@@ -143,11 +152,15 @@ class TranslationDBTests(unittest.TestCase):
 
     def test_automatic_entries_are_filtered_at_storage_boundary(self):
         saved = translation_db.save_to_db("ตัดรอบเครื่องยนต์", "cut round", source="aws", db_path=self.db_path)
-        self.assertEqual(saved["en_text"], "rev limiter")
+        self.assertEqual(saved["en_text"], "cut round")
         self.assertEqual((saved["score"], saved["approved"]), (PASS_SCORE, 1))
+        numeric_code = translation_db.save_to_db(
+            "123456", "one two three", source="aws", db_path=self.db_path
+        )
+        self.assertEqual((numeric_code["approved"], numeric_code["score"]), (1, PASS_SCORE))
         with self.assertRaises(translation_db.TranslationRejected):
-            translation_db.save_to_db("123456", "one two three", source="aws", db_path=self.db_path)
-        self.assertIsNone(translation_db.get_from_db("123456", db_path=self.db_path))
+            translation_db.save_to_db("ordinary term", "unknown", source="aws", db_path=self.db_path)
+        self.assertIsNone(translation_db.get_from_db("ordinary term", db_path=self.db_path))
 
     def test_logs_keep_pass_fail_reason_and_limit_to_latest(self):
         translation_db.log_translation("สวัสดี", "Hello", "Hello", "pass:pass", db_path=self.db_path)
@@ -206,7 +219,8 @@ class TranslationFlowTests(unittest.TestCase):
             )
         self.assertEqual(path.name, "logs_2026-12-20.jsonl")
         row = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(row["date"], "2026-12-20")
+        self.assertEqual(row["log_date_utc"].split("T", 1)[0], "2026-12-20")
+        self.assertEqual(set(row), set(translation_store.LOG_V2_FIELDS))
 
     def test_cache_hit_is_used_before_aws_and_marks_offline(self):
         translation_store.save("สวัสดีครับ", "Hello", "general", "manual", 100)
@@ -242,7 +256,7 @@ class TranslationFlowTests(unittest.TestCase):
 
         index_before = translation_store.load_index()
         self.assertEqual(set(index_before["กล่อง"]), {"general", "tech_pcx160"})
-        self.assertEqual(set(index_before["ตัดรอบ"]), {"general", "tech_pcx160"})
+        self.assertEqual(set(index_before["ตัดรอบ"]), {"general", "tech"})
         self.assertEqual(translation_store.get("กล่อง", topic="general")["en"], "box")
         self.assertEqual(translation_store.get("กล่อง", topic="tech_pcx160")["en"], "ECU")
         self.assertEqual(translation_store.get("ตัดรอบ", topic="general")["en"], "cut round")
@@ -266,6 +280,69 @@ class TranslationFlowTests(unittest.TestCase):
         self.assertEqual(cached["text"], "box")
         self.assertIn("ใช้ความหมายจาก topic อื่นแทน", cached["warning"])
         self.assertEqual(translation_store.get_stats()["translation_count"], 4)
+
+    def test_arbitrary_topics_terms_and_generated_pivots_are_supported(self):
+        topic = "  HVAC / Race Parts & More  "
+        topic_key = "hvac / race parts & more"
+        first_term = "ชิ้นส่วนอากาศใหม่"
+        second_term = "ระบบเบรกไฟฟ้า"
+        passed, reason, fixed = filter_translation(
+            first_term,
+            "new air component",
+            topic=topic,
+        )
+        self.assertTrue(passed)
+        self.assertEqual(reason, "pass")
+        self.assertEqual(fixed, "new air component")
+
+        generated_before_save = translation_store.pivot_for_term(first_term, topic, fixed)
+        first = translation_store.save(first_term, fixed, topic, "aws", 80)
+        second = translation_store.save(second_term, "electronic braking system", topic, "manual", 100)
+        reverse = translation_store.save(
+            first_term,
+            fixed,
+            topic,
+            "manual",
+            100,
+            dir="en2th",
+        )
+        duplicate = translation_store.save(first_term, fixed, topic, "manual", 100)
+
+        self.assertEqual(first["topic"], topic_key)
+        self.assertEqual(first["pivot"], generated_before_save)
+        self.assertEqual(first["pivot"], reverse["pivot"])
+        self.assertEqual(first["pivot"], duplicate["pivot"])
+        self.assertNotEqual(first["pivot"], second["pivot"])
+        self.assertEqual(translation_store.get(first_term, topic_key)["pivot"], first["pivot"])
+        self.assertEqual(translation_store.pivot_for_term(second_term, topic_key), second["pivot"])
+        self.assertIn(topic_key, translation_store.load_index()[first_term])
+        self.assertTrue(translation_store.load_index()[first_term][topic_key].endswith(".v2.jsonl"))
+        self.assertRegex(first["pivot"], r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+
+        # Reserved index prefixes are escaped, so these are still normal topic labels.
+        reserved_topic = "en2th::topic64::my custom topic"
+        reserved = translation_store.save("คำศัพท์ใหม่", "new vocabulary", reserved_topic, "manual", 100)
+        self.assertEqual(reserved["topic"], reserved_topic)
+        self.assertTrue(any(
+            key.startswith("topic64::")
+            for key in translation_store.load_index()["คำศัพท์ใหม่"]
+        ))
+        self.assertEqual(
+            translation_store.get("คำศัพท์ใหม่", reserved_topic)["pivot"],
+            reserved["pivot"],
+        )
+
+    def test_pivot_hash_collisions_are_resolved_without_duplicate_ids(self):
+        topic = "collision test"
+        with mock.patch.object(translation_store, "generate_pivot", return_value="MEANING"):
+            first = translation_store.save("term alpha", "meaning alpha", topic, "manual", 100)
+            second = translation_store.save("term beta", "meaning beta", topic, "manual", 100)
+            duplicate = translation_store.save("term beta", "meaning beta", topic, "manual", 100)
+
+        self.assertEqual(first["pivot"], "MEANING")
+        self.assertTrue(second["pivot"].startswith("MEANING_"))
+        self.assertEqual(duplicate["pivot"], second["pivot"])
+        self.assertNotEqual(first["pivot"], second["pivot"])
 
     def test_bidirectional_cache_sets_are_separate_and_scores_are_derived(self):
         translation_store.save("สวัสดีครับ", "Hello", "general", "manual", 100)
@@ -296,7 +373,8 @@ class TranslationFlowTests(unittest.TestCase):
             json.loads(line)
             for line in (self.translation_data_dir / nested_index["general"]).read_text(encoding="utf-8").splitlines()
         ]
-        self.assertTrue(all({"use", "ok", "fail", "dir", "approved", "score"} <= row.keys() for row in shard_rows))
+        self.assertTrue(all(set(row) == set(translation_store.CACHE_V2_FIELDS) for row in shard_rows))
+        self.assertTrue(all(row["teach_th"] and row["teach_en"] and row["read_easy"] for row in shard_rows))
         self.assertEqual({row["dir"] for row in shard_rows}, {"th2en", "en2th"})
         for row in shard_rows:
             self.assertEqual(row["score"], round(row["ok"] / row["use"] * 100))
@@ -338,55 +416,55 @@ class TranslationFlowTests(unittest.TestCase):
         self.assertTrue({"use", "ok", "fail", "dir"} <= by_topic["tech_pcx160"].keys())
         self.assertEqual({path: path.read_bytes() for path in before}, before)
 
-    def test_topic_migration_preserves_legacy_box_and_adds_a_separate_tech_meaning(self):
-        tech_path = self.translation_data_dir / "tech" / "tech_pcx160.jsonl"
-        tech_path.parent.mkdir(parents=True, exist_ok=True)
+    def test_topic_migration_indexes_v1_without_modifying_read_only_cache_files(self):
+        topic = "New / Topic & Terms"
+        topic_key = "new / topic & terms"
+        relative_path = "tech/tech_pcx160.jsonl"
+        topic_path = self.translation_data_dir / relative_path
+        topic_path.parent.mkdir(parents=True, exist_ok=True)
         original_rows = [
-            {"th": "กล่อง", "en": "box", "src": "manual", "score": 100, "use": 2, "ok": 1},
-            {"th": "ตัดรอบ", "en": "rev limiter", "src": "manual", "score": 100, "use": 5, "ok": 1},
+            {
+                "th": "term one", "en": "meaning one", "topic": topic,
+                "dir": "th2en", "src": "manual", "approved": True,
+                "use": 1, "ok": 1, "fail": 0, "score": 100,
+            },
+            {
+                "th": "term two", "en": "meaning two", "topic": topic,
+                "dir": "th2en", "src": "manual", "approved": True,
+                "use": 1, "ok": 1, "fail": 0, "score": 100,
+            },
+            {
+                "th": "term one", "en": "meaning one reverse", "topic": topic,
+                "dir": "en2th", "src": "manual", "approved": True,
+                "use": 1, "ok": 1, "fail": 0, "score": 100,
+            },
         ]
-        tech_path.write_text(
+        topic_path.write_text(
             "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in original_rows),
             encoding="utf-8",
         )
+        original_cache = topic_path.read_bytes()
         index_path = self.translation_data_dir / "index.json"
-        index_path.write_text(json.dumps({
-            "กล่อง": "tech/tech_pcx160.jsonl",
-            "ตัดรอบ": "tech/tech_pcx160.jsonl",
-        }, ensure_ascii=False), encoding="utf-8")
+        index_path.write_text(json.dumps({"term one": relative_path}), encoding="utf-8")
 
         migration = translation_store.migrate_topics()
-        self.assertEqual(migration["records_updated"], 2)
-        self.assertEqual(migration["index_pairs"], 2)
+        self.assertEqual(migration["records_updated"], 0)
+        self.assertEqual(migration["files_updated"], 0)
+        self.assertEqual(migration["index_pairs"], 3)
         self.assertTrue(migration["index_updated"])
-        self.assertEqual(translation_store.load_index(), {
-            "กล่อง": {"general": "general/th_a.jsonl"},
-            "ตัดรอบ": {"tech_pcx160": "tech/tech_pcx160.jsonl"},
-        })
-        migrated_rows = [json.loads(line) for line in tech_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(migrated_rows), 2)
-        self.assertEqual({row["en"] for row in migrated_rows}, {"rev limiter", "ดูที่ general"})
-        self.assertTrue(all(row["topic"] == "tech_pcx160" for row in migrated_rows))
-        self.assertTrue({"dir", "use", "ok", "fail", "approved", "score"} <= migrated_rows[0].keys())
-        alias = next(row for row in migrated_rows if row["src"] == "alias")
-        self.assertFalse(alias["approved"])
-        self.assertEqual(alias["score"], 0)
-        self.assertEqual(alias["alias_to"], "general/th_a.jsonl")
-        box_path = self.translation_data_dir / "general" / "th_a.jsonl"
-        moved_box = [json.loads(line) for line in box_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual([(row["th"], row["en"], row["topic"]) for row in moved_box], [
-            ("กล่อง", "box", "general"),
-        ])
-
-        translation_store.save("กล่อง", "ECU", "tech_pcx160", "manual", 100)
-        translation_store.save("ตัดรอบ", "cut round", "general", "manual", 100)
-        self.assertEqual(translation_store.get("กล่อง", topic="general")["en"], "box")
-        self.assertEqual(translation_store.get("กล่อง", topic="tech_pcx160")["en"], "ECU")
-        self.assertEqual(translation_store.get("ตัดรอบ", topic="tech")["en"], "rev limiter")
-        self.assertEqual(translation_store.get("ตัดรอบ", topic="general")["en"], "cut round")
-        final_tech_rows = [json.loads(line) for line in tech_path.read_text(encoding="utf-8").splitlines()]
-        self.assertTrue(all(row["topic"] == "tech_pcx160" for row in final_tech_rows))
+        self.assertEqual(
+            translation_store.load_index()["term one"],
+            {
+                topic_key: relative_path,
+                f"en2th::{topic_key}": relative_path,
+            },
+        )
+        self.assertEqual(translation_store.load_index()["term two"][topic_key], relative_path)
+        self.assertEqual(topic_path.read_bytes(), original_cache)
+        self.assertEqual(translation_store.get("term one", topic_key)["pivot"],
+                         translation_store.get("term one", topic_key, dir="en2th")["pivot"])
         self.assertEqual(translation_store.migrate_topics()["records_updated"], 0)
+        self.assertEqual(topic_path.read_bytes(), original_cache)
 
     def test_aws_reverse_translation_is_filtered_logged_and_saved_as_canonical_pair(self):
         client = FakeClient("ตัดรอบเครื่องยนต์")
@@ -398,23 +476,24 @@ class TranslationFlowTests(unittest.TestCase):
 
         self.assertEqual(result["text"], "ตัดรอบเครื่องยนต์")
         self.assertTrue(result["approved"])
-        self.assertEqual(result["filter_reason"], "fixed_cut_round")
+        self.assertEqual(result["filter_reason"], "pass")
         self.assertEqual(client.calls[0]["SourceLanguageCode"], "en")
         self.assertEqual(client.calls[0]["TargetLanguageCode"], "th")
-        self.assertEqual(translation_store.get_by_english("rev limiter engine")["th"], "ตัดรอบเครื่องยนต์")
+        self.assertEqual(translation_store.get_by_english("cut round engine")["th"], "ตัดรอบเครื่องยนต์")
         raw_path = self.log_dir / f"logs_{dt.date.fromisoformat(time_utils.get_log_date()).isoformat()}.jsonl"
         row = json.loads(raw_path.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(row["direction"], "en_to_th")
+        self.assertEqual(set(row), set(translation_store.LOG_V2_FIELDS))
+        self.assertEqual(row["dir"], "en2th")
         self.assertEqual(row["status"], "pass")
-        self.assertEqual(row["en_raw"], "cut round engine")
-        self.assertEqual(row["en_final"], "rev limiter engine")
+        self.assertEqual(row["en_raw_from_aws"], "cut round engine")
+        self.assertEqual(row["en_final"], "cut round engine")
         original_raw = raw_path.read_bytes()
         filtered = log_filter.filter_daily_log(dt.date.fromisoformat(time_utils.get_log_date()), emit=False)
         self.assertEqual((filtered["moved_pass"], filtered["moved_fail"]), (1, 0))
         self.assertEqual(raw_path.read_bytes(), original_raw)
         self.assertEqual(
-            translation_store.load_index()["ตัดรอบเครื่องยนต์"]["en2th::tech_pcx160"],
-            "tech/tech_pcx160.jsonl",
+            translation_store.load_index()["ตัดรอบเครื่องยนต์"]["en2th::general"],
+            "general.v2.jsonl",
         )
 
     def test_reverse_filter_failure_is_logged_but_never_approved_or_recovered(self):
@@ -441,29 +520,48 @@ class TranslationFlowTests(unittest.TestCase):
             mock.patch.object(aws_translator, "_make_client", return_value=client),
         ):
             result = aws_translator.th_to_en("ตัดรอบเครื่องยนต์", translator="aws")
-        self.assertEqual(result["text"], "rev limiter engine limiter")
+        self.assertEqual(result["text"], "cut round engine limiter")
         self.assertTrue(result["approved"])
         self.assertEqual(result["score"], 80)
         self.assertEqual(client.calls[0]["SourceLanguageCode"], "th")
         saved = translation_store.get("ตัดรอบเครื่องยนต์")
+        self.assertEqual(result["pivot"], saved["pivot"])
         self.assertEqual(saved["src"], "aws")
         self.assertEqual(saved["score"], round(saved["ok"] / saved["use"] * 100))
         self.assertEqual(
-            translation_store.load_index()["ตัดรอบเครื่องยนต์"]["tech_pcx160"],
-            "tech/tech_pcx160.jsonl",
+            translation_store.load_index()["ตัดรอบเครื่องยนต์"]["general"],
+            "general.v2.jsonl",
         )
         raw_path = self.log_dir / f"logs_{dt.date.fromisoformat(time_utils.get_log_date()).isoformat()}.jsonl"
         raw_row = json.loads(raw_path.read_text(encoding="utf-8").splitlines()[0])
-        self.assertEqual(
-            set(raw_row),
-            {"date", "th", "en_raw", "en_final", "status", "reason"},
-        )
-        self.assertEqual(raw_row["date"], dt.date.fromisoformat(time_utils.get_log_date()).isoformat())
+        self.assertEqual(set(raw_row), set(translation_store.LOG_V2_FIELDS))
+        self.assertEqual(raw_row["log_date_utc"].split("T", 1)[0], time_utils.get_log_date())
         self.assertEqual(raw_row["status"], "pass")
-        self.assertEqual(raw_row["reason"], "fixed_cut_round")
+        self.assertEqual(raw_row["reason"], "pass")
         logs = translation_db.get_recent_logs()
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0]["status"].startswith("pass:"))
+
+    def test_aws_translation_saves_a_new_explicit_topic_without_registration(self):
+        client = FakeClient("an all-new replacement part")
+        topic = "Vintage / electrical custom"
+        topic_key = "vintage / electrical custom"
+        with (
+            mock.patch.object(aws_translator, "_read_settings", return_value=("ap-southeast-1", "fixture", "fixture")),
+            mock.patch.object(aws_translator, "_make_client", return_value=client),
+        ):
+            result = aws_translator.th_to_en(
+                "อะไหล่ไฟฟ้ารุ่นใหม่",
+                translator="aws",
+                topic=topic,
+            )
+
+        saved = translation_store.get("อะไหล่ไฟฟ้ารุ่นใหม่", topic_key)
+        self.assertTrue(result["approved"])
+        self.assertEqual(result["topic"], topic_key)
+        self.assertEqual(result["pivot"], saved["pivot"])
+        self.assertRegex(saved["pivot"], r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+        self.assertTrue(translation_store.load_index()["อะไหล่ไฟฟ้ารุ่นใหม่"][topic_key].endswith(".v2.jsonl"))
 
     def test_three_aws_translation_attempts_write_today_only_pass_and_fail_rows(self):
         class SequenceClient:
@@ -492,14 +590,11 @@ class TranslationFlowTests(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         self.assertEqual([row["status"] for row in rows], ["pass", "fail", "pass"])
         self.assertEqual(rows[1]["reason"], "untranslated")
-        self.assertEqual(rows[2]["en_raw"], "cut round engine limiter")
-        self.assertEqual(rows[2]["en_final"], "rev limiter engine limiter")
+        self.assertEqual(rows[2]["en_raw_from_aws"], "cut round engine limiter")
+        self.assertEqual(rows[2]["en_final"], "cut round engine limiter")
         for row in rows:
-            self.assertEqual(
-                set(row),
-                {"date", "th", "en_raw", "en_final", "status", "reason"},
-            )
-            self.assertEqual(row["date"], dt.date.fromisoformat(time_utils.get_log_date()).isoformat())
+            self.assertEqual(set(row), set(translation_store.LOG_V2_FIELDS))
+            self.assertEqual(row["log_date_utc"].split("T", 1)[0], time_utils.get_log_date())
 
     def test_aws_provider_failure_is_recorded_as_a_daily_fail_row(self):
         class BrokenClient:
@@ -517,23 +612,24 @@ class TranslationFlowTests(unittest.TestCase):
         row = json.loads(raw_path.read_text(encoding="utf-8").splitlines()[0])
         self.assertEqual(row["status"], "fail")
         self.assertEqual(row["reason"], "aws_unavailable")
-        self.assertEqual(row["en_raw"], "")
+        self.assertEqual(row["en_raw_from_aws"], "")
         self.assertEqual(row["en_final"], "สวัสดีครับ")
 
-    def test_aws_filter_fail_logs_but_does_not_save_and_returns_raw_result(self):
-        client = FakeClient("สวัสดี")
+    def test_aws_filter_rejects_placeholder_and_does_not_save(self):
+        client = FakeClient("unknown")
         with (
             mock.patch.object(aws_translator, "_read_settings", return_value=("ap-southeast-1", "fixture", "fixture")),
             mock.patch.object(aws_translator, "_make_client", return_value=client),
         ):
             result = aws_translator.th_to_en("สวัสดี", translator="aws")
-        self.assertEqual(result["text"], "สวัสดี")
+        self.assertEqual(result["text"], "unknown")
         self.assertEqual(result["reason"], "filter_rejected")
+        self.assertEqual(result["filter_reason"], "untranslated")
         self.assertFalse(result["approved"])
         self.assertIsNone(translation_store.get("สวัสดี"))
         logs = translation_db.get_recent_logs()
         self.assertEqual(len(logs), 1)
-        self.assertTrue(logs[0]["status"].startswith("fail:unchanged"))
+        self.assertTrue(logs[0]["status"].startswith("fail:untranslated"))
 
     def test_missing_credentials_does_not_use_environment_keys_and_says_offline(self):
         env_path = self.db_path.parent / ".env"
@@ -636,6 +732,7 @@ class TranslationFlowTests(unittest.TestCase):
             "date": day.isoformat(),
             "th": "Honda Click เปลี่ยนชุด",
             "en_raw": "replace the belt",
+            "topic": "tech_honda",
             "en_final": "replace the belt",
             "status": "pass",
             "reason": "pass",
@@ -648,7 +745,7 @@ class TranslationFlowTests(unittest.TestCase):
         self.assertIn("pass 1, fail 0", stdout.getvalue())
         self.assertEqual(
             translation_store.load_index()["Honda Click เปลี่ยนชุด"]["tech_honda"],
-            "tech/tech_honda.jsonl",
+            "tech_honda.v2.jsonl",
         )
         self.assertEqual(raw_path.read_bytes(), original)
 

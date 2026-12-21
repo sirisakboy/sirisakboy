@@ -84,7 +84,8 @@ class DropboxSyncTests(unittest.TestCase):
                 for line in archive.read(relative_path).decode("utf-8").splitlines()
             ]
             self.assertEqual(len(rows), 2)
-            self.assertTrue(all(row["approved"] for row in rows))
+            self.assertTrue(all(set(row) == set(translation_store.CACHE_V2_FIELDS) for row in rows))
+            self.assertTrue(all(row["teach_th"] and row["teach_en"] and row["read_easy"] for row in rows))
             self.assertNotIn("old alias", [row["en"] for row in rows])
             manifest = json.loads(archive.read("manifest.json"))
             self.assertTrue(manifest["approved_only"])

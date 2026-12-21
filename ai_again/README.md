@@ -67,7 +67,13 @@ flowchart LR
     F2 --> U
 ```
 
-`tools.agent_translator.user_to_model(th_text, topic=...)` และ `model_to_user(en_text, topic=...)` เป็นสะพานระหว่าง input/output ของ agent กับ translator: เช็ก cache ของ topic และทิศทางที่ขอก่อน, เมื่อไม่มี exact topic จึงเลือกความหมายจาก topic อื่นในทิศทางเดิมและแจ้ง `ใช้ความหมายจาก topic อื่นแทน`, จากนั้นจึงเรียก provider เมื่อ cache miss. JSON index คงรูป `th -> topic-key -> path`; key ปกติใช้กับ `th2en` และ key `en2th::<topic>` แยกชุด `en2th` โดยไม่เพิ่มชั้นใน index. `get(th_text, topic, dir="th2en")` จึงไม่อ่านข้ามทิศทาง; `get_all_topics(th_text)` แสดงทุก topic รวม alias ที่ไม่อนุมัติ โดยไม่เพิ่มตัวนับการใช้งาน. การบันทึกซ้ำ upsert คู่ `(th, topic, dir)` และไม่ทับ topic/ทิศทางอื่น. ทุก record มี `topic`, `dir`, `approved`, `use`, `ok`, `fail`; `score` คำนวณจาก `ok / use * 100` และอัปเดตเมื่อมีการใช้งาน. ตอนเริ่ม session จะเติม metadata ให้ JSONL/index รุ่นเก่าและรักษาข้อมูลทุกความหมาย: `กล่อง = box` อยู่ `general`, `กล่อง = ECU` อยู่ `tech_pcx160`; บรรทัดที่ผิด topic ใน named shard จะถูกเก็บเป็น alias ไม่อนุมัติ พร้อมคัดลอกความหมายเดิมไป shard ที่ถูกต้อง. ผล AWS ที่ผ่าน filter เริ่มที่ `score=80`; คู่ที่ผู้ใช้สอนด้วยมือเริ่มที่ `score=100`. ไฟล์แบ่งตามหมวดและ shard เช่น `tech/tech_pcx160.jsonl`, `general/th_a.jsonl`; แต่ละไฟล์จำกัด 1,000 บรรทัด. SQLite `translation_logs` เก็บประวัติ filter ฝั่งไทย→อังกฤษ ส่วน raw LOG รายวันรองรับทั้งสองทิศทาง. ใช้จากโค้ดได้โดยตรง:
+`tools.agent_translator.user_to_model(th_text, topic=...)` และ `model_to_user(en_text, topic=...)` เป็นสะพานระหว่าง input/output ของ agent กับ translator: เช็ก cache ของ topic และทิศทางที่ขอก่อน, เมื่อไม่มี exact topic จึงเลือกความหมายจาก topic อื่นในทิศทางเดิมและแจ้ง `ใช้ความหมายจาก topic อื่นแทน`, จากนั้นจึงเรียก provider เมื่อ cache miss. **ชื่อ topic เป็น label ที่ผู้ใช้กำหนดเอง**: ไม่มี allowlist, ไม่ต้องลงทะเบียนหรือขออนุมัติล่วงหน้า; ชื่อ Unicode/ช่องว่าง/เครื่องหมายต่าง ๆ ใช้ได้และระบบสร้างชื่อไฟล์ที่ปลอดภัยให้เอง. `translate-fix --topic "ชื่อใหม่"` หรือการส่ง `topic` ใหม่ให้ translator จะสร้าง topic เมื่อบันทึกรายการแรก. ไม่มี fixed vocabulary list; term ใหม่ที่ผ่าน quality filter ถูกเก็บได้ทันที.
+
+JSON index ผูก `th -> topic-key -> path`; key ปกติใช้กับ `th2en` และ `en2th::<topic>` แยกทิศทาง. `get(th_text, topic, dir)` อ่านคู่ตาม topic/direction; `get_exact()` ไม่ fallback ข้าม topic. `get_all_topics()` แบบไม่ส่ง argument คืนชื่อทุก topic ที่พบในฐานข้อมูล (รวมชื่อใหม่โดยอัตโนมัติ); รูปแบบเดิม `get_all_topics(th_text)` ยังใช้ตรวจแถวของ term เดียวได้. topic ไม่มี allowlist และไม่ต้องลงทะเบียน.
+
+Cache ใหม่เขียนเฉพาะ `data/translation/{topic}.v2.jsonl` (ชื่อไม่ปลอดภัยจะถูกทำเป็น slug พร้อม hash) ด้วย schema 14 field ตามลำดับ: `th`, `pivot`, `en`, `topic`, `dir`, `src`, `score`, `use`, `ok`, `fail`, `teach_th`, `teach_en`, `read_easy`, `alias`. `teach_th`, `teach_en` และ `read_easy` ต้องไม่ว่าง. Cache v1 อ่านได้เพื่อค้นหา/เปรียบเทียบแต่เป็น read-only; การบันทึกใหม่จะไป v2 เท่านั้น. การ upsert เก็บคำแปลเดิมไว้ใน `alias` เมื่อมีคำแปลใหม่ และไม่ลบประวัติ raw LOG. ทุก incoming translation ถูก filter ซ้ำที่ขอบเขต `save()` ก่อนเขียน.
+
+`pivot` สร้างแบบ dynamic เป็น `UPPER_SNAKE_CASE` จากความหมายที่ได้รับ; term เดิมภายใน topic เดิมใช้ pivot เดียวและอัปเดตแถวเดิม, ส่วน collision ของคนละ term ภายใน topic เดียวกันได้ suffix ที่ deterministic. ไม่มี pivot catalogue หรือกฎคำศัพท์ส่วนกลาง; topic เดียวกัน/ต่างกันเลือกคำแปลและ pivot ตาม context. ผล AWS ที่ผ่าน filter เริ่มที่ `score=80`, คู่ที่สอนด้วยมือเริ่มที่ `score=100`, และ `score` คำนวณจาก `ok / use * 100`. `tools.translation_store.pivot_for_term(term, topic, english=None)` สร้าง pivot ได้โดยไม่ต้องลงทะเบียน term/topic. ใช้จากโค้ดได้โดยตรง:
 
 ```python
 from tools.agent_translator import model_to_user, user_to_model
@@ -77,7 +83,9 @@ tech_meaning = user_to_model("กล่อง", topic="tech_pcx160")  # คำ�
 th_text = model_to_user("Hello there")  # ส่งคำตอบกลับผู้ใช้
 ```
 
-กฎตัวกรองหลัก: ตรวจ topic/direction, ปฏิเสธข้อความไทยที่เป็นตัวเลขล้วนหรือสั้นกว่า 2 ตัวอักษร (ยกเว้น `555` ใน topic slang), แก้ `cut round` เป็น `rev limiter` เมื่อข้อความไทยมี `ตัดรอบ`, แก้ `555` เป็น `lol` เมื่อพบทั้งคู่ และปฏิเสธคำแปลที่เหมือนข้อความต้นฉบับ. ผล AWS ที่ผ่านเริ่มที่ score 80 ซึ่งคำนวณจาก counter; หากไม่มี AWS key/เครือข่าย ระบบใช้เฉพาะ cache ที่อนุมัติใน direction ตรงกัน และเมื่อ cache miss จะคงข้อความเดิมพร้อมแจ้ง “ออฟไลน์”.
+ตัวกรองตรวจข้อความว่าง, placeholder, ภาษาเป้าหมาย, direction และ topic ที่ปลอดภัย แต่ไม่เทียบ topic กับ allowlist หรือจำกัด vocabulary. คำสั้น, ตัวเลข, รหัส และคำที่แปลเหมือนเดิมอาจผ่านได้. `ตัดรอบ`, `555`, `ต้มยำ` และ `บอส` เป็นเพียงตัวอย่างที่ขึ้นกับบริบท ไม่ใช่กฎแปลส่วนกลาง. หากไม่มี AWS key/เครือข่าย ระบบค้นหาเฉพาะ cache ของ topic/direction ที่ขอ; เมื่อ cache miss จะคืนข้อความต้นฉบับ, บันทึก LOG ว่า offline และแจ้ง “ออฟไลน์”.
+
+`tools.live_translator.translate_live(th_text, topic="general", dir="th2en", requester="user")` ตรวจ cache exact ก่อน, เรียก AWS Translate เฉพาะเมื่อไม่มีแถวและ `.env` มี AWS credentials, filter/dedupe/generate pivot แล้ว upsert v2 พร้อม append LOG. คืนค่า `(en_final, log_id)`; เมื่อ `dir="en2th"` argument เป็น English source และผลลัพธ์เป็น Thai. `provider` กับ `requester` เป็นคนละ field ใน LOG.
 
 คำสั่งใช้ได้ทั้ง `python main.py` และ interactive CLI (`/` นำหน้า):
 
@@ -87,6 +95,7 @@ python main.py translate --topic tech_pcx160 "กล่อง"
 python main.py translate "Hello there"
 python main.py translate-fix --topic tech_pcx160 "กล่อง" "ECU"
 python main.py translate-fix --topic general "กล่อง" "box"
+python main.py translate-fix --topic "EV / vintage & custom" "อะไหล่รุ่นใหม่" "new model part"
 python main.py translate-logs --date 2026-12-21
 python main.py translate-filter --date 2026-12-21
 python main.py translate-stats
@@ -96,17 +105,17 @@ python -m tools.agent_translator translate "สวัสดีครับ"
 | คำสั่ง | ทำอะไร |
 | :--- | :--- |
 | `translate [--topic หัวข้อ] [ข้อความ]` | ตรวจภาษา ค้นคู่ topic ที่ระบุก่อน แล้วแจ้งเมื่อ fallback ไป topic อื่น; cache miss จึงเรียก provider ที่เลือก |
-| `translate-fix [--topic หัวข้อ] ไทย อังกฤษ` | สอน/แก้คู่ `(th, topic)` ด้วยมือและอนุมัติทันที (`score=100`; ค่าเริ่มต้น `general`, รองรับ `--th`/`--en`) |
+| `translate-fix [--topic หัวข้อ] ไทย อังกฤษ` | สอน/แก้คู่ `(th, topic)` ด้วยมือและอนุมัติทันที (`score=100`; topic ใหม่สร้างได้ทันทีโดยไม่ต้องลงทะเบียน; ค่าเริ่มต้น `general`, รองรับ `--th`/`--en`) |
 | `translate-logs --date YYYY-MM-DD` | แสดง raw JSONL ของวันนั้นโดยไม่แก้ไฟล์; ไม่ใส่ `--date` จะแสดง 20 ผล SQLite ล่าสุด |
 | `translate-filter --date YYYY-MM-DD` | คัดกรอง LOG ของวันนั้นลงไฟล์เรื่อง; LOG ดิบคงเดิม (ไม่ระบุวันใช้วันปัจจุบัน UTC) |
 | `translate-stats` | แสดงจำนวนแถวและพื้นที่คงเหลือทุก shard/LOG, เตือนเมื่อเหลือไม่เกิน 100 แถว และนับ AWS calls ที่ cache ช่วยประหยัด |
 | `session-start` | ตรวจ LOG เก่าด้วยมือ (ทำอัตโนมัติก่อนเริ่ม session อยู่แล้ว) |
 
-ผล AWS จะ append เป็น JSONL รายวันใน `data/translation/logs/logs_YYYY-MM-DD.jsonl`; ไทย→อังกฤษใช้ schema `date`, `th`, `en_raw`, `en_final`, `status`, `reason`, ส่วนอังกฤษ→ไทยเพิ่ม `direction=en_to_th` เพื่อแยกทิศทาง. ใน topic shards ใช้ `dir=th2en` หรือ `dir=en2th`. เก็บทั้ง pass/fail; หนึ่งไฟล์จำกัด 1,000 แถว. เมื่อเต็ม รายการถัดไปจะไปไฟล์วันที่ถัดไป และตัวเขียนจะไม่แก้ไฟล์วันก่อนหน้า. `translate-filter --date ...` อ่านทีละบรรทัด, บันทึกเฉพาะผลผ่านลง topic shards และคง raw LOG ไว้เสมอ.
+ทุก attempt จะ append เป็น JSONL รายวันใน `data/translation/logs/logs_YYYY-MM-DD.jsonl`; LOG v2 มี 15 field ตาม schema ตายตัว: `th`, `en_raw_from_aws`, `en_final`, `topic`, `dir`, `pivot`, `provider`, `requester`, `status`, `reason`, `fail_stage`, `score`, `log_date_utc`, `display_time`, `log_id`. เก็บทั้ง pass/fail/cache hit; หนึ่งไฟล์จำกัด 1,000 แถว. เมื่อเต็ม รายการถัดไปจะไปไฟล์วันที่ถัดไป และตัวเขียนจะไม่แก้ไฟล์วันก่อนหน้า. `translate-filter --date ...` อ่านทีละบรรทัด, บันทึกเฉพาะผลผ่านลงไฟล์ topic v2 และคง raw LOG ไว้เสมอ.
 
 ขอบเขตวันของ raw translation LOG และการกรองใช้ UTC จาก `tools.time_utils` เท่านั้น; ไม่เปลี่ยนเวลาระบบหรือเวลาที่ใช้กับส่วนอื่นของแอป. คำสั่ง `translate-logs`, `translate-stats` และ `session-start` แสดงวัน LOG แบบ UTC พร้อมเวลาเครื่องตามปกติและเวลา Bangkok สำหรับการแสดงผลเท่านั้น.
 
-เมื่อเริ่ม RCMB ระบบเติม topic/direction/counters ให้ JSONL/index เก่าและตรวจ LOG ที่เก่ากว่าวันปัจจุบัน UTC ทีละบรรทัด โดยบันทึกเฉพาะผลผ่านลง topic shard: `tech/tech_pcx160.jsonl`, `tech/tech_honda.jsonl`, `slang/slang_thai.jsonl` หรือ `general/`. PCX160 ใช้ชื่อ topic `tech_pcx160` เท่านั้น; ถ้าพบบรรทัด `tech` ที่เป็น PCX160 จะ canonicalize เป็นชื่อนี้ โดยไม่ลบความหมายอื่น. ใน `tech_pcx160.jsonl` ทุกบรรทัดยังคงอยู่และใช้ `topic=tech_pcx160`; ความหมายทั่วไปที่เคยอยู่ผิด shard เช่น `กล่อง=box` จะถูกเก็บใน `general/` และบรรทัดเดิมกลายเป็น alias ที่ไม่อนุมัติ. คู่ไทยเดียวกันในคนละ topic อยู่ร่วมกันได้: `กล่อง` มี `tech_pcx160=ECU` และ `general=box`, ส่วน `ตัดรอบ` แยก `tech_pcx160=rev limiter` กับ `general=cut round`. ตัวอย่าง alias `555` ใน PCX จะคงเป็น `ดูที่ slang`, `approved=false`, `score=0`, `alias_to` ชี้ไฟล์ slang; canonical `555=lol` อยู่ `slang_thai` และ approved. ไฟล์ topic มีเพดาน 1,000 บรรทัดและต่อ suffix ตัวเลขเมื่อเต็ม. ผลไม่ผ่านไม่ถูกบันทึกลง cache และ raw LOG วันนั้นคงเดิม. **LOG วันเก่าจะไม่ถูกย้ายหรือลบเด็ดขาด**; การลบ archive อัตโนมัติถูกปิดแล้ว. ไฟล์ LOG/archive มีข้อความของผู้ใช้จึง ignore ไว้ใน Git. สั่งตรวจเองได้ด้วย `python main.py session-start` หรือ `/session-start`.
+เมื่อเริ่ม RCMB ระบบ rebuild index จาก v2 และ v1 ที่มีอยู่ โดยไม่แก้หรือย้าย cache v1. topic ที่อยู่ในแถวเป็นค่าหลัก; แถวเก่าที่ไม่มี topic ใช้ shard เดิมเป็นค่า fallback. สำหรับ raw LOG, หากมี `topic` จะใช้ label นั้นตรง ๆ; หากไม่มีจะใช้ค่าเริ่มต้น `general` โดยเนื้อหา term ไม่บังคับให้เข้า topic ใด. topic ใหม่เขียนเป็น `{safe-topic}.v2.jsonl`; ทุกไฟล์จำกัด 1,000 บรรทัดและต่อ suffix เมื่อเต็ม. ผลไม่ผ่านไม่ถูกบันทึกลง cache และ raw LOG วันนั้นคงเดิม. **LOG วันเก่าจะไม่ถูกย้ายหรือลบเด็ดขาด**; การลบ archive อัตโนมัติถูกปิดแล้ว. ไฟล์ LOG/archive มีข้อความของผู้ใช้จึง ignore ไว้ใน Git. สั่งตรวจเองได้ด้วย `python main.py session-start` หรือ `/session-start`.
 
 ยิ่งใช้ยิ่งเก่ง ยิ่งประหยัด เพราะคำแปลดีๆ จะถูกเก็บเป็นออฟไลน์
 
@@ -518,6 +527,9 @@ brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโ�
 | `/offline diagnose <error>` / `/offline repair <error>` | วิเคราะห์ปัญหาและแสดง repair plan ที่รู้จัก; preview เท่านั้น |
 | `/offline install <manager> <package>` | สร้างคำสั่งติดตั้งจาก local cache/feed; ไม่ execute และไม่มี winget online command |
 | `/offline review [folder]` | ตรวจ source/config, syntax และ bug/security heuristics; แนะนำ fix/roadmap โดยไม่แก้ไฟล์ |
+| `/offline think ...` | Sequential Thinking ใน process memory: estimate, step, hypothesis, verification, revision, branch และ final answer ได้หนึ่งครั้ง |
+| `python main.py --offline` | เปิด RCMB แบบ local-only; ข้าม startup sync/filter และปิด OSIRIS/web/public providers เพื่อใช้ `/offline think` แบบไม่พึ่ง network |
+| Local MCP stdio | `python sequential_thinking.py` เปิด tool `sequentialthinking` ให้ MCP-capable offline agent โดยไม่ใช้ network/dependency |
 | `/shell [คำสั่ง]` | รันคำสั่งใน whitelist; ภาษาคนที่รองรับจะเข้า Auto Shell read-only |
 | `/shell auto [เป้าหมาย]` หรือ `/run [เป้าหมาย]` | วางแผนและรันงานที่มั่นใจโดยอัตโนมัติ พร้อมผลและ metrics |
 | `/shell metrics` | ดูอัตราสำเร็จ เวลา CPU/RAM และสถิติงานอัตโนมัติย้อนหลัง |
@@ -1060,7 +1072,39 @@ AI อ่านได้ 4 รูปแบบอัตโนมัติ:
 /offline install pip requests
 /offline install npm lodash
 /offline review ./my-project
+/offline think
+/offline think start 4 "ตรวจสมมติฐานเรื่อง cache"
+/offline think hypothesis มี cache local ที่ทำให้ผลต่างกัน
+/offline think verify ทดสอบซ้ำด้วย fixture แบบไม่แตะข้อมูลจริง
+/offline think final ผลเกิดจาก cache local ตามการตรวจข้างต้น
 ```
+
+### Sequential Thinking และ MCP สำหรับ offline agent
+
+หากต้องการให้ **AI Again ทั้ง session ออฟไลน์จริง** ให้เริ่มจาก `ai_again/` ด้วย `python main.py --offline`. โหมดนี้ข้าม session-startup hook (รวม Dropbox snapshot sync และงานจัดการ translation logs/cache), ไม่โหลด OSIRIS จากภายนอก, ปิด web/public providers และบล็อกคำสั่ง network เช่น `/news`, `/wiki`, `/translate`, `/cloud`, `/ai-tools`, `/draw`, `/music`, `/shell` และ `/session-start`; local commands เช่น `/offline check`, `/offline think` และ `/offline review` ยังใช้ได้. คำสั่งนี้ไม่เปลี่ยนค่าเริ่มต้นของ session ปกติ.
+
+`/offline think` เปิดลำดับคิดในหน่วยความจำของ `App` ปัจจุบันเท่านั้น; เริ่มใหม่ด้วย `start`/`reset`, ปรับประมาณการด้วย `estimate`, เพิ่ม `step`, `hypothesis`, `verify`, แก้ thought เดิมด้วย `revise <หมายเลข> <ข้อความ>`, หรือแตกแขนงด้วย `branch <จากหมายเลข> <branch-id> <ข้อความ>`. `more`/`pause` บันทึกสัญญาณ `needsMoreThoughts` และ `nextThoughtNeeded`. การส่ง `final` ถูกปิดกั้นจนมี hypothesis ที่ยัง active และ verification ที่ตามหลัง hypothesis ล่าสุด; final answer รับได้ครั้งเดียวต่อ sequence. `status` แสดง notes ใน session ปัจจุบัน และ `start`/`reset` ล้างลำดับเดิม. เนื้อหา thought เป็นข้อมูลที่ผู้ใช้หรือ offline agent ป้อน — เครื่องมือนี้เป็น state manager ไม่ได้เรียก LLM หรือสร้างเหตุผลแทน agent.
+
+MCP-capable offline agent เรียก local server ผ่าน stdio ได้โดยตรงจากโฟลเดอร์ `ai_again/`:
+
+```bash
+python sequential_thinking.py
+```
+
+ตัวอย่างรูปแบบการตั้งค่า MCP client (ปรับ `python` และ path ให้ตรงเครื่อง):
+
+```json
+{
+  "mcpServers": {
+    "ai-again-sequential-thinking": {
+      "command": "python",
+      "args": ["/absolute/path/to/sirisakboy/ai_again/sequential_thinking.py"]
+    }
+  }
+}
+```
+
+Server มี tool `sequentialthinking` ที่รับ `thought`, `thoughtNumber`, `totalThoughts`, `nextThoughtNeeded` และ optional `isRevision`, `revisesThought`, `branchFromThought`, `branchId`, `needsMoreThoughts`, `thoughtType` (`thought|hypothesis|verification|final`) และ `verifiesThought`. จำนวน `totalThoughts` เป็นค่าประมาณและปรับได้ในแต่ละ call; ถ้าทำเกินค่าที่ประมาณ ระบบขยายให้ไม่น้อยกว่าหมายเลขปัจจุบัน. แต่ละ MCP process เก็บได้หนึ่ง sequence; restart process เพื่อเริ่ม sequence ใหม่. ไม่มี third-party dependency, network listener, network request, file persistence หรือการเขียน thought ลง RCMB memory.
 
 `review` เดิน source/config ที่รองรับในโฟลเดอร์ที่ระบุ (ไม่ระบุ = current directory), ตัด dependencies/build/cache/private `memory/` ออก และมีเพดานไฟล์/ขนาดเพื่อไม่ให้ค้าง. ตรวจ Python/JSON syntax ด้วย parser ในเครื่อง และให้ตำแหน่งพร้อมแนวทางสำหรับ pattern ที่พบบ่อย เช่น `shell=True`, dynamic `eval`, mutable defaults, error ที่ถูกกลืน และ `innerHTML`; report ไม่แสดงค่า credential ที่อาจพบ. มีคำแนะนำต่อเรื่อง tests, CI, lint/type-check, lockfile และ docs. ผลเป็น heuristic ไม่ใช่ semantic review/bug-free guarantee; ไม่รัน build/tests, shell, network หรือแก้ source. ใช้ report เป็น patch plan แล้วตรวจ diff และทดสอบเองก่อนรับ fix.
 
@@ -1141,16 +1185,17 @@ drwxr-xr-x ...
 
 ```bash
 python main.py --selftest
+python -m unittest discover -s tests -q
 ```
 
-รันทดสอบ **549 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
+`--selftest` ตรวจ **556 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
 [2] การสอนความรู้           [7ข] ภาษาอีสาน (คลังสอนเอง)
 [3] สกิล (Skills)           [8] Safe Shell (whitelist)
 [8ข] Auto Shell: fixed plans, refusals, stability/resource metrics, CLI and self-test
-[8ค] Offline support: local checks, manuals, diagnosis/repair previews and install plans
+[8ค] Offline support: local checks, manuals, diagnosis/repair/install previews and Sequential Thinking CLI
 [4] Google Search / ไม่ถามสอนอัตโนมัติ      [9] ความจำแชท
 [5] ค้นความจำ               [5ข] ฐานพื้นฐาน/วันเวลา/คำนวณ
 [10] Export / โปรไฟล์ / สรุป
@@ -1168,6 +1213,13 @@ python main.py --selftest
 [21] Offline system support/code review: local checks, manuals, diagnosis/repair/install previews, static syntax/security hints, suggested fixes/roadmap and no-execution wiring
 [22] AI Tools CLI: PublicAI model catalog parsing/transport guards; all network mocked
 [23] Model inventory: fixture weights/images, bounded header checks, trigger metadata, Brain research routing/owner precedence and no persistence/network
+```
+
+Unittest suite ปัจจุบันมี **104 tests**; รวม MCP stdio handshake/tools/call, revision/branch/final gate, `--offline` startup guards, `/offline think` และ open-topic/pivot behavior โดยใช้ fixture ในเครื่องและไม่มี network:
+
+```bash
+cd ai_again
+python -m unittest discover -s tests -q
 ```
 
 ---

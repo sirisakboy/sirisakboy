@@ -3,19 +3,16 @@
 
 from __future__ import annotations
 
-import re
 import unicodedata
 
 from tools.translation_context import (
     TranslationContextError,
-    expected_topic,
     infer_topic,
     normalize_dir,
     normalize_topic,
 )
 
 PASS_SCORE = 80
-_CUT_ROUND_RE = re.compile(r"\bcut\s+round\b", re.IGNORECASE)
 
 
 def _filter_th_to_en(th_text: str, en_text: str) -> tuple[bool, str, str]:
@@ -27,12 +24,6 @@ def _filter_th_to_en(th_text: str, en_text: str) -> tuple[bool, str, str]:
     translated = en_text.strip()
     if not source:
         return False, "empty_source", translated
-    # Thai chat slang uses the numeric-looking token "555" for laughter.
-    # Other number-only inputs are not useful translation-cache entries.
-    if source.isnumeric() and source != "555":
-        return False, "numeric_only", translated
-    if len(source) < 2:
-        return False, "source_too_short", translated
     if not translated:
         return False, "empty_translation", translated
     normalized_translation = " ".join(translated.casefold().split()).strip(" .!?;:")
@@ -51,18 +42,7 @@ def _filter_th_to_en(th_text: str, en_text: str) -> tuple[bool, str, str]:
     }:
         return False, "untranslated", translated
 
-    fixes: list[str] = []
-    if "ตัดรอบ" in source and _CUT_ROUND_RE.search(translated):
-        translated = _CUT_ROUND_RE.sub("rev limiter", translated)
-        fixes.append("fixed_cut_round")
-
-    if "555" in source and "555" in translated:
-        translated = translated.replace("555", "lol")
-        fixes.append("fixed_555")
-
-    if translated.casefold() == source.casefold():
-        return False, "unchanged", translated
-    return True, "+".join(fixes) if fixes else "pass", translated
+    return True, "pass", translated
 
 
 def _has_thai_letter(text: str) -> bool:
@@ -73,13 +53,11 @@ def _has_thai_letter(text: str) -> bool:
 
 
 def _validate_topic(thai: str, english: str, topic: object) -> tuple[bool, str]:
+    """Normalize a caller-defined topic without term-specific restrictions."""
     try:
         normalized = infer_topic(thai, english) if topic is None else normalize_topic(topic)
     except TranslationContextError:
         return False, "invalid_topic"
-    expected = expected_topic(thai, english)
-    if expected is not None and normalized != expected:
-        return False, "topic_mismatch"
     return True, normalized
 
 
@@ -93,11 +71,11 @@ def filter_translation(
 ) -> tuple[bool, str, str]:
     """Return ``(pass, reason, fixed_target)`` for a canonical Thai/English pair.
 
-    ``topic`` is normalized and checked against explicit dictionary meanings
-    such as ``กล่อง = box`` (general), ``กล่อง = ECU`` (PCX160), and ``555``
-    (slang). ``dir`` is checked on every call so Thai→English and English→Thai
-    rows can never bleed into one another. ``direction`` is a compatibility
-    spelling for callers that prefer a descriptive keyword.
+    ``topic`` is an unrestricted user-defined label; the term itself does not
+    force a topic or require prior registration. ``dir`` is checked on every
+    call so Thai→English and English→Thai rows can never bleed into one
+    another. ``direction`` is a compatibility spelling for callers that prefer
+    a descriptive keyword.
     """
     if direction is not None:
         if dir != "th2en":
