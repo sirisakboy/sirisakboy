@@ -15,6 +15,11 @@
 # ไฟล์ที่เสีย (ถูก quarantine)
 *.broken-*
 
+# Translation cache contains user text and stays local-only
+translation_cache.db
+translation_cache.db-*
+data/translation/
+
 # Cache สาธารณะ: แยกจาก knowledge.json และอาจมีคำค้นของผู้ใช้ จึงเก็บเฉพาะในเครื่อง
 public_knowledge.json
 

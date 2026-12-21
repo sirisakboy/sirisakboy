@@ -52,7 +52,7 @@ import public_ai
 import storage
 import user_settings
 import wikipedia_research
-from tools import aws_translator
+from tools import agent_translator, aws_translator, log_filter, session_startup, translation_db, translation_store
 
 # ---------------------------------------------------------------
 # สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
@@ -674,6 +674,12 @@ class App:
                 ("/shell metrics", "ดูอัตราสำเร็จ เวลา CPU/RAM ของงานอัตโนมัติย้อนหลัง"),
                 ("/นโยบาย", "ดูนโยบาย Safe Shell"),
                 ("/ช่องทาง", "ดูสถานะจริง: opt-in ภายนอก, local whisper.cpp, เนื้อเพลง และ Facebook ที่ปิดไว้"),
+                ("/translate [ข้อความ]", "แปลไทย-อังกฤษโดยใช้คำแปล JSONL ที่อนุมัติก่อน แล้วจึงเรียก provider ที่เลือก"),
+                ("/translate-fix ไทย = English", "สอน/แก้คำแปลด้วยมือ; บันทึก source=manual, score=100, approved=1"),
+                ("/translate-logs [--date YYYY-MM-DD]", "ดูผลล่าสุด หรือ LOG ดิบรายวันที่ระบุ"),
+                ("/translate-filter [--date YYYY-MM-DD]", "คัดกรอง LOG รายวันลงไฟล์ JSONL ตามเรื่อง โดยคง LOG ดิบไว้"),
+                ("/translate-stats", "ดูจำนวนแถวต่อไฟล์, ไฟล์ใกล้เต็ม และ AWS calls ที่ประหยัด"),
+                ("/session-start", "สั่งตรวจ LOG เก่าด้วยมือ; เก็บ LOG วันเดิมไว้เสมอ"),
                 ("/ai-tools models", "ดึงเฉพาะรายชื่อ model จาก PublicAI เมื่อเรียกคำสั่ง; ไม่ส่ง prompt/ความจำ"),
                 ("/model-assets [scan <path>|findings]", "สแกน weights/ภาพในเครื่องแบบ read-only หรือดูบันทึกผลค้น MotorBoy; ไม่อัปโหลด/คัดลอกไฟล์"),
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
@@ -2963,6 +2969,126 @@ class App:
         result = ai_tools_cli.list_models()
         return ai_tools_cli.format_result(result), False
 
+    def cmd_translate(self, arg: str = "") -> tuple[str, bool]:
+        """Translate with topic-aware approved cache before the selected provider."""
+        topic, text, parse_error = _extract_translation_topic(str(arg or ""), default=None)
+        if parse_error:
+            return "รูปแบบ: /translate [--topic หัวข้อ] ข้อความไทยหรืออังกฤษ ครับ", False
+        if not text:
+            return "รูปแบบ: /translate [--topic หัวข้อ] ข้อความไทยหรืออังกฤษ ครับ", False
+        source = aws_translator.detect_language(text)
+        if source not in {"th", "en"}:
+            return "ตรวจภาษาไม่สำเร็จ — ระบุข้อความไทยหรืออังกฤษที่ต้องการแปลครับ", False
+        result = (
+            agent_translator.user_to_model_result(text, topic=topic)
+            if source == "th"
+            else agent_translator.model_to_user_result(text, topic=topic)
+        )
+        reply = f"คำแปล: {aws_translator._safe_terminal_text(result['text'])}"
+        if result.get("warning"):
+            reply += f"\n{aws_translator._safe_terminal_text(result['warning'])}"
+        return reply, False
+
+    def cmd_translate_fix(self, arg: str = "") -> tuple[str, bool]:
+        """Store a user's correction as an approved pair under the requested topic."""
+        topic, pair_text, parse_error = _extract_translation_topic(str(arg or ""), default="general")
+        if parse_error or topic is None:
+            return "รูปแบบ: /translate-fix [--topic หัวข้อ] ข้อความไทย = English translation ครับ", False
+        thai, separator, english = pair_text.partition("=")
+        if not separator:
+            return "รูปแบบ: /translate-fix [--topic หัวข้อ] ข้อความไทย = English translation ครับ", False
+        try:
+            saved = translation_store.save(thai, english, topic, "manual", 100)
+        except translation_store.TranslationStoreError as exc:
+            return f"บันทึกคำแปลไม่สำเร็จ ({exc}) ครับ", False
+        return (
+            "รับคำแปลที่พี่แก้แล้วครับ — "
+            f"{aws_translator._safe_terminal_text(saved['th'])} = "
+            f"{aws_translator._safe_terminal_text(saved['en'])} "
+            f"(topic={saved['topic']}, source=manual, score={saved['score']}, approved={saved['approved']})"
+        ), False
+
+    def cmd_translate_logs(self, arg: str = "") -> tuple[str, bool]:
+        """Show the latest filter decisions or one date's raw daily LOG."""
+        tokens = _split_paths(str(arg or "").strip()) if str(arg or "").strip() else []
+        if tokens:
+            if len(tokens) == 2 and tokens[0] == "--date":
+                date = tokens[1]
+            elif len(tokens) == 1 and tokens[0].startswith("--date="):
+                date = tokens[0].split("=", 1)[1]
+            else:
+                return "รูปแบบ: /translate-logs [--date YYYY-MM-DD] ครับ", False
+            try:
+                raw = log_filter.read_daily_log(date)
+            except log_filter.LogFilterError as exc:
+                return f"อ่าน raw LOG ไม่สำเร็จ ({exc}) ครับ", False
+            clock_context = aws_translator.format_log_clock_context(raw["date"])
+            if raw["error"] == "log_missing":
+                return f"{clock_context}\nไม่พบ raw LOG {raw['file']} ครับ", False
+            lines = [
+                clock_context,
+                f"=== Raw LOG {raw['date']} UTC ({raw['total_lines']} แถว) ===",
+            ]
+            for line in raw["lines"]:
+                safe_line = aws_translator._safe_terminal_text(line)
+                if len(safe_line) > 4000:
+                    safe_line = safe_line[:4000] + " … [ตัดทอนเพื่อแสดงผล]"
+                lines.append(safe_line)
+            if raw["truncated"]:
+                lines.append(f"แสดง {len(raw['lines'])} จาก {raw['total_lines']} แถว")
+            return "\n".join(lines), False
+        try:
+            rows = translation_db.get_recent_logs(20)
+        except translation_db.TranslationDBError as exc:
+            return f"อ่าน translation logs ไม่สำเร็จ ({exc}) ครับ", False
+        clock_context = aws_translator.format_log_clock_context()
+        if not rows:
+            return f"{clock_context}\nยังไม่มี translation logs ครับ", False
+        lines = [clock_context, "=== Translation logs ล่าสุด 20 รายการ ==="]
+        for row in rows:
+            lines.append(
+                f"{aws_translator._safe_terminal_text(row['created_at'])} | "
+                f"{aws_translator._safe_terminal_text(row['status'])} | "
+                f"ไทย: {aws_translator._safe_terminal_text(row['th_text'])[:200]} | "
+                f"AWS ดิบ: {aws_translator._safe_terminal_text(row['en_text_raw_from_aws'])[:200]} | "
+                f"สุดท้าย: {aws_translator._safe_terminal_text(row['en_text_final'])[:200]}"
+            )
+        return "\n".join(lines), False
+
+    def cmd_translate_filter(self, arg: str = "") -> tuple[str, bool]:
+        """Filter a selected daily raw LOG into indexed topic shards."""
+        tokens = _split_paths(str(arg or "").strip()) if str(arg or "").strip() else []
+        date: str | None = None
+        if tokens:
+            if len(tokens) == 2 and tokens[0] == "--date":
+                date = tokens[1]
+            elif len(tokens) == 1 and tokens[0].startswith("--date="):
+                date = tokens[0].split("=", 1)[1]
+            else:
+                return "รูปแบบ: /translate-filter [--date YYYY-MM-DD] ครับ", False
+        try:
+            result = log_filter.filter_daily_log(date, emit=False)
+        except log_filter.LogFilterError as exc:
+            return f"คัดกรอง raw LOG ไม่สำเร็จ ({exc}) ครับ", False
+        return aws_translator.format_filter_summary(result), False
+
+    def cmd_translate_stats(self, arg: str = "") -> tuple[str, bool]:
+        """Show per-file capacity, cache hits, AWS savings and legacy archive stats."""
+        if str(arg or "").strip():
+            return "รูปแบบ: /translate-stats ครับ", False
+        try:
+            return aws_translator.format_translation_stats(), False
+        except (translation_store.TranslationStoreError, log_filter.LogFilterError) as exc:
+            return f"อ่านสถิติ translation cache/LOG ไม่สำเร็จ ({exc}) ครับ", False
+
+    def cmd_session_start(self, arg: str = "") -> tuple[str, bool]:
+        """Manually rescan old raw logs; keep any incomplete source file."""
+        if str(arg or "").strip():
+            return "รูปแบบ: /session-start ครับ", False
+        result = session_startup.on_session_start(force=True, emit=False)
+        message = result.get("message") or "ไม่มี LOG เก่าค้าง เริ่มงานได้เลย"
+        return f"{aws_translator.format_log_clock_context()}\n{message}", False
+
     def cmd_model_assets(self, arg: str = "") -> tuple[str, bool]:
         """Inspect local model/image files or show the bundled MotorBoy search note."""
         text = str(arg or "").strip()
@@ -3297,6 +3423,12 @@ COMMANDS = {
     "voice": App.cmd_voice,
     "ai-tools": App.cmd_ai_tools,
     "aitools": App.cmd_ai_tools,
+    "translate": App.cmd_translate,
+    "translate-fix": App.cmd_translate_fix,
+    "translate-logs": App.cmd_translate_logs,
+    "translate-filter": App.cmd_translate_filter,
+    "translate-stats": App.cmd_translate_stats,
+    "session-start": App.cmd_session_start,
     "model-assets": App.cmd_model_assets,
     "modelassets": App.cmd_model_assets,
     "ช่องทาง": App.cmd_channels,
@@ -3360,6 +3492,38 @@ def _split_paths(text: str) -> list[str]:
         return shlex.split(text)
     except ValueError:
         return text.split()
+
+
+def _extract_translation_topic(
+    text: str,
+    *,
+    default: str | None,
+) -> tuple[str | None, str, bool]:
+    """Remove one ``--topic`` option while preserving the remaining phrase."""
+    tokens = _split_paths(text)
+    topic = default
+    retained: list[str] = []
+    found_topic = False
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if token == "--topic":
+            if found_topic or index + 1 >= len(tokens) or tokens[index + 1].startswith("--"):
+                return topic, "", True
+            topic = tokens[index + 1]
+            found_topic = True
+            index += 2
+            continue
+        if token.startswith("--topic="):
+            if found_topic or not token.partition("=")[2]:
+                return topic, "", True
+            topic = token.partition("=")[2]
+            found_topic = True
+            index += 1
+            continue
+        retained.append(token)
+        index += 1
+    return topic, " ".join(retained).strip(), False
 
 
 # ===============================================================
@@ -3442,12 +3606,30 @@ def run_selftest(db: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "session-start":
+        result = session_startup.on_session_start(force=True, emit=False)
+        print(aws_translator.format_log_clock_context())
+        print(result.get("message") or "ไม่มี LOG เก่าค้าง เริ่มงานได้เลย")
+        return 0
+    if arguments and arguments[0] in {
+        "translate", "translate-fix", "translate-logs", "translate-filter", "translate-stats",
+    }:
+        session_startup.on_session_start()
+        return agent_translator.main(arguments)
+
     parser = argparse.ArgumentParser(
         description="RCMB v2.0.0 — Self-Learning AI สำหรับ Motorboy Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
                "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"\n"
-               "  python main.py --ai-tools models",
+               "  python main.py --ai-tools models\n"
+               "  python main.py translate \"สวัสดีครับ\"\n"
+               "  python main.py translate-fix \"สวัสดีครับ\" \"Hello\"\n"
+               "  python main.py translate-logs --date 2026-12-21\n"
+               "  python main.py translate-filter --date 2026-12-21\n"
+               "  python main.py translate-stats\n"
+               "  python main.py session-start",
     )
     parser.add_argument("--once", metavar="คำถาม", help="ถามครั้งเดียวแล้วจบ")
     parser.add_argument("--teach", metavar="หัวข้อ=คำตอบ", help="สอนความรู้แล้วจบ")
@@ -3467,6 +3649,8 @@ def main(argv: list[str] | None = None) -> int:
         result = ai_tools_cli.list_models()
         print(ai_tools_cli.format_result(result))
         return 0 if result.get("status") == "ok" else 1
+
+    session_startup.on_session_start()
 
     # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
     if args.memory:
