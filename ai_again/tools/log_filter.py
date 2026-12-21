@@ -15,13 +15,7 @@ from tools.translation_filter import filter_english_to_th, filter_translation
 LOG_DIR = translation_store.LOG_DIR
 ARCHIVE_DIR = LOG_DIR / "archive"
 LOG_FILE_RE = re.compile(r"^logs_(\d{4}-\d{2}-\d{2})\.jsonl$")
-TOPIC_TARGETS = {
-    "tech_pcx160": ("tech", "tech/tech_pcx160.jsonl"),
-    "tech_honda": ("tech", "tech/tech_honda.jsonl"),
-    "slang_thai": ("slang", "slang/slang_thai.jsonl"),
-    "general_chat": ("general", "general/general_chat.jsonl"),
-}
-TOPICS = frozenset(TOPIC_TARGETS)
+DEFAULT_TOPIC = "general"
 
 
 class LogFilterError(RuntimeError):
@@ -143,7 +137,14 @@ def append_raw_log(
     status: str,
     *,
     created_at: str | None = None,
-    direction: str = "th_to_en",
+    direction: str = "th2en",
+    topic: str = "general",
+    pivot: str = "",
+    provider: str = "aws",
+    requester: str = "user",
+    fail_stage: str = "",
+    score: int | None = None,
+    log_id: str | None = None,
 ) -> Path:
     """Append a daily raw-log row, optionally marking an English→Thai result."""
     logged_date: dt.date | None = None
@@ -175,6 +176,13 @@ def append_raw_log(
             reason,
             date=logged_date,
             direction=direction,
+            topic=topic,
+            pivot=pivot,
+            provider=provider,
+            requester=requester,
+            fail_stage=fail_stage,
+            score=score,
+            log_id=log_id,
         )
     except translation_store.TranslationStoreError as exc:
         raise LogFilterError(str(exc)) from None
@@ -189,107 +197,21 @@ def _text_field(row: dict[str, Any], names: tuple[str, ...]) -> str:
 
 
 def classify_topic(thai: str, english: str, *, metadata: dict[str, Any] | None = None) -> str:
-    """Prefer an explicit record topic, then apply the established keyword rules."""
-    if not isinstance(thai, str) or not isinstance(english, str):
-        return "general_chat"
+    """Use any explicit topic label; otherwise fall back to the neutral default."""
+    del thai, english
     if isinstance(metadata, dict):
         explicit_topic = metadata.get("topic")
         if isinstance(explicit_topic, str):
             try:
-                normalized_topic = translation_store.normalize_topic(explicit_topic)
+                return translation_store.normalize_topic(explicit_topic)
             except translation_store.TranslationStoreError:
-                normalized_topic = ""
-            if normalized_topic == "general":
-                return "general_chat"
-            if normalized_topic in TOPIC_TARGETS:
-                return normalized_topic
-
-    extra_english = ""
-    if isinstance(metadata, dict):
-        extra_english = _text_field(metadata, ("en_final", "en_fixed"))
-    combined = f"{thai} {english} {extra_english}".casefold()
-    pcx160_markers = ("pcx160", "k1zg", "ecu")
-    has_specific_pcx160 = any(keyword in combined for keyword in pcx160_markers)
-    generic_box = (
-        thai.strip().casefold() == "กล่อง"
-        and " ".join(f"{english} {extra_english}".strip().casefold().split()) == "box"
-        and not has_specific_pcx160
-    )
-
-    # The more specific PCX160 rule comes before broad Honda and generic-tech
-    # routing. ``กล่อง = box`` is a general dictionary meaning, not an ECU.
-    if has_specific_pcx160 or ("กล่อง" in combined and not generic_box):
-        return "tech_pcx160"
-    if any(keyword in combined for keyword in ("honda", "pcx", "click")):
-        return "tech_honda"
-    if "ตัดรอบ" in combined:
-        return "tech_pcx160"
-    if any(keyword in combined for keyword in ("555", "ขำ", "จัดเลย")):
-        return "slang_thai"
-    return "general_chat"
+                return DEFAULT_TOPIC
+    return DEFAULT_TOPIC
 
 
 def reclassify_indexed_topics() -> dict[str, int]:
-    """Route stale approved tech rows to slang without deleting their old rows."""
-    result = {"checked": 0, "moved": 0, "aliases": 0, "errors": 0}
-    try:
-        records = list(translation_store.iter_indexed_records())
-        for relative_path, row in records:
-            if Path(relative_path).parts[0] != "tech":
-                continue
-            thai = _text_field(row, ("th",))
-            english = _text_field(row, ("en",))
-            source_topic = str(row.get("topic") or "tech")
-            classification_metadata = dict(row)
-            classification_metadata.pop("topic", None)
-            if (
-                not thai
-                or not english
-                or source_topic.startswith("slang")
-                or classify_topic(thai, english, metadata=classification_metadata) != "slang_thai"
-            ):
-                continue
-            result["checked"] += 1
-            source = row.get("src")
-            source = source.strip().casefold() if isinstance(source, str) else "aws"
-            if source not in {"manual", "aws"}:
-                source = "aws"
-            try:
-                score = max(0, min(100, int(row.get("score", 80))))
-            except (TypeError, ValueError):
-                score = 80
-            direction = translation_store.normalize_dir(str(row.get("dir", "th2en")))
-            category, topic_file = TOPIC_TARGETS["slang_thai"]
-            try:
-                translation_store.save(
-                    thai,
-                    english,
-                    "slang_thai",
-                    source,
-                    score,
-                    category=category,
-                    topic_file=topic_file,
-                    dir=direction,
-                )
-                target_key = "slang_thai" if direction == "th2en" else "en2th::slang_thai"
-                target_path = translation_store.load_index().get(thai, {}).get(target_key)
-                if target_path is None:
-                    result["errors"] += 1
-                    continue
-                if translation_store.mark_topic_alias(
-                    thai,
-                    source_topic,
-                    target_path,
-                    alias_text="ดูที่ slang",
-                    direction=direction,
-                ):
-                    result["aliases"] += 1
-                result["moved"] += 1
-            except translation_store.TranslationStoreError:
-                result["errors"] += 1
-    except translation_store.TranslationStoreError:
-        raise LogFilterError("topic_scan_failed") from None
-    return result
+    """Compatibility no-op: explicit topics are never moved by term heuristics."""
+    return {"checked": 0, "moved": 0, "aliases": 0, "errors": 0}
 
 
 def _count_reason(result: dict[str, Any], reason: str) -> None:
@@ -320,7 +242,7 @@ def filter_daily_log(
         "counts_complete": False,
         "raw_retained": False,
         "raw_bytes": 0,
-        "topic_counts": {topic: 0 for topic in TOPICS},
+        "topic_counts": {},
         "reasons": {},
     }
     if not raw_path.is_file():
@@ -347,10 +269,15 @@ def filter_daily_log(
                     _count_reason(result, "invalid_record")
                     continue
 
+                status = str(row.get("status", "pass")).strip().casefold().partition(":")[0]
+                if status in {"fail", "offline", "rejected"}:
+                    result["moved_fail"] += 1
+                    _count_reason(result, str(row.get("reason") or status))
+                    continue
                 thai = _text_field(row, ("th", "th_text", "source_text"))
                 english = _text_field(row, (
-                    "en_raw", "en_text_raw_from_aws", "en", "aws_translation", "translated_text",
-                    "translatedText", "en_text", "en_final", "en_fixed",
+                    "en_raw_from_aws", "en_raw", "en_text_raw_from_aws", "en", "aws_translation",
+                    "translated_text", "translatedText", "en_text", "en_final", "en_fixed",
                 ))
                 if not thai or not english:
                     result["moved_fail"] += 1
@@ -388,7 +315,6 @@ def filter_daily_log(
                     _count_reason(result, reason)
                     continue
 
-                category, topic_file = TOPIC_TARGETS[topic]
                 source = row.get("src") or row.get("source") or "aws"
                 source = source.strip().casefold() if isinstance(source, str) else "aws"
                 try:
@@ -398,8 +324,6 @@ def filter_daily_log(
                         topic_key,
                         source,
                         80,
-                        category=category,
-                        topic_file=topic_file,
                         dir=direction_key,
                     )
                 except translation_store.TranslationStoreError as exc:
@@ -407,7 +331,7 @@ def filter_daily_log(
                     _count_reason(result, str(exc))
                     continue
                 result["moved_pass"] += 1
-                result["topic_counts"][topic] += 1
+                result["topic_counts"][topic_key] = result["topic_counts"].get(topic_key, 0) + 1
     except (OSError, UnicodeError):
         result["error"] = "log_read_failed"
         result["raw_retained"] = raw_path.is_file()

@@ -53,6 +53,7 @@ class SessionStartupTests(unittest.TestCase):
             {
                 "th": f"PCX160 คำทดสอบ{i}",
                 "en": f"translated sample {i}",
+                "topic": "tech_pcx160",
                 "src": "aws",
             }
             for i in range(10)
@@ -92,7 +93,7 @@ class SessionStartupTests(unittest.TestCase):
         self.assertEqual(raw_path.read_bytes(), original_raw)
         self.assertFalse((self.archive_dir / raw_path.name).exists())
 
-        topic_file = self.data_dir / "tech" / "tech_pcx160.jsonl"
+        topic_file = self.data_dir / "tech_pcx160.v2.jsonl"
         topic_rows = [line for line in topic_file.read_text(encoding="utf-8").splitlines() if line]
         self.assertEqual(len(topic_rows), 10)
 
@@ -118,13 +119,29 @@ class SessionStartupTests(unittest.TestCase):
         self.assertTrue(old_path.is_file())
         self.assertEqual(current_path.read_bytes(), current_bytes)
 
-    def test_keyword_rules_route_passes_to_named_topic_files(self):
+    def test_raw_logs_create_arbitrary_topics_from_explicit_labels(self):
         day = dt.date.fromisoformat(time_utils.get_log_date()) - dt.timedelta(days=4)
         rows = [
-            {"th": "PCX160 K1ZG ECU ตัดรอบกล่อง", "en": "rev limiter"},
-            {"th": "Honda Click เปลี่ยนชุด", "en": "replace the belt"},
-            {"th": "ขำมาก 555", "en": "that is funny 555"},
-            {"th": "สวัสดีครับ", "en": "hello there"},
+            {
+                "th": "PCX160 K1ZG ECU ตัดรอบกล่อง",
+                "en": "rev limiter",
+                "topic": "Bike maintenance / ecu",
+            },
+            {
+                "th": "Honda Click เปลี่ยนชุด",
+                "en": "replace the belt",
+                "topic": "Honda aftermarket",
+            },
+            {
+                "th": "ขำมาก 555",
+                "en": "that is funny 555",
+                "topic": "Thai jokes & memes",
+            },
+            {
+                "th": "สวัสดีครับ",
+                "en": "hello there",
+                "topic": "Everyday greetings v2",
+            },
         ]
         raw_path = self._write_log(day, rows)
 
@@ -134,29 +151,25 @@ class SessionStartupTests(unittest.TestCase):
         self.assertEqual((result["log_dib"], result["moved_pass"], result["moved_fail"]), (4, 4, 0))
         self.assertTrue(result["raw_retained"])
         self.assertTrue(raw_path.is_file())
-        index = translation_store.load_index()
-        expected_paths = {
-            "PCX160 K1ZG ECU ตัดรอบกล่อง": "tech/tech_pcx160.jsonl",
-            "Honda Click เปลี่ยนชุด": "tech/tech_honda.jsonl",
-            "ขำมาก 555": "slang/slang_thai.jsonl",
-            "สวัสดีครับ": "general/general_chat.jsonl",
+        expected_topics = {
+            "PCX160 K1ZG ECU ตัดรอบกล่อง": "bike maintenance / ecu",
+            "Honda Click เปลี่ยนชุด": "honda aftermarket",
+            "ขำมาก 555": "thai jokes & memes",
+            "สวัสดีครับ": "everyday greetings v2",
         }
-        self.assertEqual(
-            {
-                thai: index[thai][topic]
-                for thai, topic in (
-                    ("PCX160 K1ZG ECU ตัดรอบกล่อง", "tech_pcx160"),
-                    ("Honda Click เปลี่ยนชุด", "tech_honda"),
-                    ("ขำมาก 555", "slang_thai"),
-                    ("สวัสดีครับ", "general"),
-                )
-            },
-            expected_paths,
-        )
-        for relative_path in expected_paths.values():
+        self.assertEqual(result["topic_counts"], {
+            topic: 1 for topic in expected_topics.values()
+        })
+        index = translation_store.load_index()
+        for thai, topic in expected_topics.items():
+            relative_path = index[thai][topic]
+            self.assertTrue(relative_path.endswith(".v2.jsonl"))
             topic_file = self.data_dir / relative_path
             self.assertTrue(topic_file.is_file())
             self.assertEqual(len(topic_file.read_text(encoding="utf-8").splitlines()), 1)
+            saved_row = json.loads(topic_file.read_text(encoding="utf-8").splitlines()[0])
+            self.assertEqual(saved_row["topic"], topic)
+            self.assertRegex(saved_row["pivot"], r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
 
     def test_append_log_rolls_full_day_to_next_date_without_editing_past_logs(self):
         today = dt.date.fromisoformat(time_utils.get_log_date())
@@ -198,43 +211,52 @@ class SessionStartupTests(unittest.TestCase):
             for line in destination.read_text(encoding="utf-8").splitlines()
         ]
         self.assertEqual(len(next_rows), 1)
-        self.assertEqual(next_rows[0]["date"], next_day.isoformat())
-        self.assertEqual(
-            set(next_rows[0]),
-            {"date", "th", "en_raw", "en_final", "status", "reason"},
-        )
+        self.assertEqual(next_rows[0]["log_date_utc"].split("T", 1)[0], next_day.isoformat())
+        self.assertEqual(set(next_rows[0]), set(translation_store.LOG_V2_FIELDS))
 
-    def test_filter_moves_existing_indexed_pair_into_keyword_topic_file(self):
+    def test_filter_adds_explicit_topic_without_moving_existing_meaning(self):
         thai = "Honda PCX รอบเครื่อง"
+        topic = "Motorbike / Honda idle"
+        topic_key = "motorbike / honda idle"
         translation_store.save(thai, "engine idle", "general", "aws", 80, category="general")
         old_relative = translation_store.load_index()[thai]["general"]
         old_path = self.data_dir / old_relative
-        self.assertTrue(old_relative.startswith("general/"))
+        self.assertTrue(old_relative.endswith(".v2.jsonl"))
         old_day = dt.date.fromisoformat(time_utils.get_log_date()) - dt.timedelta(days=2)
-        raw_path = self._write_log(old_day, [{"th": thai, "en_raw": "engine idle"}])
+        raw_path = self._write_log(old_day, [{"th": thai, "en_raw": "engine idle", "topic": topic}])
 
         result = log_filter.filter_daily_log(old_day, emit=False)
 
         self.assertTrue(result["complete"])
-        self.assertEqual(translation_store.load_index()[thai], {
-            "general": old_relative,
-            "tech_honda": "tech/tech_honda.jsonl",
-        })
+        index = translation_store.load_index()[thai]
+        self.assertEqual(index["general"], old_relative)
+        self.assertTrue(index[topic_key].endswith(".v2.jsonl"))
         self.assertIn("engine idle", old_path.read_text(encoding="utf-8"))
         self.assertEqual(translation_store.get(thai, topic="general")["en"], "engine idle")
-        self.assertEqual(translation_store.get(thai, topic="tech_honda")["en"], "engine idle")
+        self.assertEqual(translation_store.get(thai, topic=topic_key)["en"], "engine idle")
+        self.assertTrue(translation_store.get(thai, topic="general")["pivot"])
+        self.assertTrue(translation_store.get(thai, topic=topic_key)["pivot"])
         self.assertTrue(raw_path.is_file())
 
     def test_topic_file_rolls_over_at_one_thousand_lines(self):
-        topic_file = self.data_dir / "tech" / "tech_pcx160.jsonl"
-        topic_file.parent.mkdir(parents=True, exist_ok=True)
+        topic_file = self.data_dir / "tech_pcx160.v2.jsonl"
+        rows = [
+            translation_store._cache_v2_row(
+                thai=f"old{i}",
+                pivot=f"OLD_{i}",
+                english=f"translation {i}",
+                topic="tech_pcx160",
+                direction="th2en",
+                source="aws",
+                score=80,
+                use=1,
+                ok=1,
+                fail=0,
+            )
+            for i in range(translation_store.MAX_LINES_PER_FILE)
+        ]
         topic_file.write_text(
-            "".join(
-                json.dumps(
-                    {"th": f"old{i}", "en": f"translation {i}", "src": "aws", "score": 80, "use": 0, "ok": 1}
-                ) + "\n"
-                for i in range(translation_store.MAX_LINES_PER_FILE)
-            ),
+            "".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows),
             encoding="utf-8",
         )
 
@@ -248,19 +270,40 @@ class SessionStartupTests(unittest.TestCase):
             topic_file="tech/tech_pcx160.jsonl",
         )
 
-        continuation = self.data_dir / "tech" / "tech_pcx160_2.jsonl"
+        continuation = self.data_dir / "tech_pcx160.v2_2.jsonl"
         self.assertEqual(len(topic_file.read_text(encoding="utf-8").splitlines()), 1000)
         self.assertEqual(len(continuation.read_text(encoding="utf-8").splitlines()), 1)
         self.assertEqual(
             translation_store.load_index()["PCX160 fresh record"]["tech_pcx160"],
-            "tech/tech_pcx160_2.jsonl",
+            "tech_pcx160.v2_2.jsonl",
         )
+
+    def test_filter_accepts_unregistered_topic_labels_from_raw_logs(self):
+        day = dt.date.fromisoformat(time_utils.get_log_date()) - dt.timedelta(days=2)
+        topic = "EV / vintage & custom"
+        raw_path = self._write_log(day, [{
+            "th": "อะไหล่รุ่นใหม่",
+            "en": "new model replacement part",
+            "topic": topic,
+        }])
+
+        result = log_filter.filter_daily_log(day, emit=False)
+
+        topic_key = "ev / vintage & custom"
+        self.assertTrue(result["complete"])
+        self.assertEqual(result["topic_counts"], {topic_key: 1})
+        self.assertTrue(translation_store.load_index()["อะไหล่รุ่นใหม่"][topic_key].endswith(".v2.jsonl"))
+        saved = translation_store.get("อะไหล่รุ่นใหม่", topic_key)
+        self.assertEqual(saved["topic"], topic_key)
+        self.assertTrue(saved["approved"])
+        self.assertRegex(saved["pivot"], r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+        self.assertTrue(raw_path.is_file())
 
     def test_filter_failures_are_counted_but_never_saved_as_approved_pairs(self):
         old_day = dt.date.fromisoformat(time_utils.get_log_date()) - dt.timedelta(days=2)
         rows = [
             {"th": "คำทดสอบผ่าน", "en": "a good translation", "category": "general"},
-            {"th": "12345", "en": "12345", "category": "general"},
+            {"th": "12345", "en": "unknown", "category": "general"},
         ]
         raw_path = self._write_log(old_day, rows)
         result = log_filter.filter_daily_log(old_day, emit=False)
@@ -290,40 +333,32 @@ class SessionStartupTests(unittest.TestCase):
         self.assertFalse((self.archive_dir / raw_path.name).exists())
         self.assertIn("คัดกรองไม่ครบ ห้ามลบ", output.getvalue())
 
-    def test_startup_reclassifies_555_and_leaves_a_nonapproved_tech_alias(self):
-        translation_store.save(
-            "555",
-            "lol",
-            "tech_pcx160",
-            "manual",
-            100,
-            category="tech",
-            topic_file="tech/tech_pcx160.jsonl",
-        )
-        tech_path = self.data_dir / "tech" / "tech_pcx160.jsonl"
-        self.assertEqual(translation_store.load_index()["555"]["tech_pcx160"], "tech/tech_pcx160.jsonl")
+    def test_startup_preserves_explicit_topics_instead_of_reclassifying_terms(self):
+        topic = "Jokes / memes"
+        translation_store.save("555", "lol", topic, "manual", 100)
+        topic_key = "jokes / memes"
+        relative_path = translation_store.load_index()["555"][topic_key]
 
         with mock.patch.object(session_startup, "_SESSION_STARTED", False):
             result = session_startup.on_session_start(force=True, emit=False)
 
         self.assertEqual(result["topic_reclassification"], {
-            "checked": 1,
-            "moved": 1,
-            "aliases": 1,
+            "checked": 0,
+            "moved": 0,
+            "aliases": 0,
             "errors": 0,
         })
-        self.assertEqual(translation_store.load_index()["555"]["slang_thai"], "slang/slang_thai.jsonl")
-        slang_path = self.data_dir / "slang" / "slang_thai.jsonl"
-        slang_rows = [json.loads(line) for line in slang_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(slang_rows[0]["src"], "manual")
-        self.assertEqual(slang_rows[0]["en"], "lol")
-        tech_rows = [json.loads(line) for line in tech_path.read_text(encoding="utf-8").splitlines()]
-        self.assertEqual(len(tech_rows), 1)
-        self.assertEqual(tech_rows[0]["en"], "ดูที่ slang")
-        self.assertEqual(tech_rows[0]["src"], "alias")
-        self.assertEqual(tech_rows[0]["ok"], 0)
-        self.assertEqual(tech_rows[0]["alias_to"], "slang/slang_thai.jsonl")
-        self.assertTrue(result["message"].startswith("จัดหมวดคู่แปลเดิม 1 รายการ"))
+        self.assertEqual(translation_store.load_index()["555"][topic_key], relative_path)
+        self.assertEqual(translation_store.get("555", topic_key)["en"], "lol")
+        self.assertRegex(translation_store.get("555", topic_key)["pivot"], r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*$")
+        rows = [
+            json.loads(line)
+            for line in (self.data_dir / relative_path).read_text(encoding="utf-8").splitlines()
+        ]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["topic"], topic_key)
+        self.assertEqual(rows[0]["src"], "manual")
+        self.assertNotIn("alias_to", rows[0])
         self.assertEqual(list(self.log_dir.glob("logs_*.jsonl")), [])
 
     def test_no_old_logs_message_and_never_deletes_legacy_archives(self):

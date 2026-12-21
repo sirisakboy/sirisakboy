@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from tools import log_filter, session_startup, time_utils, translation_db, translation_store
-from tools.translation_filter import filter_english_to_th, filter_translation
+from tools.translation_filter import PASS_SCORE, filter_english_to_th, filter_translation
 
 DEFAULT_REGION = "ap-southeast-1"
 DEFAULT_TRANSLATOR = "aws"
@@ -322,6 +322,10 @@ def _translation_from_cache(
         "score": int(row.get("score", 0)),
         "use": int(row.get("use", 0)),
         "topic": str(row.get("topic", topic)),
+        "pivot": str(
+            row.get("pivot")
+            or translation_store.generate_pivot(str(row.get("th", text)), topic)
+        ),
     })
     if row.get("topic_fallback"):
         result.update({
@@ -343,15 +347,29 @@ def _log_aws_attempt(
     raw_text: str,
     final_text: str,
     status: str,
+    *,
+    topic: str = "general",
+    requester: str = "user",
+    fail_stage: str = "",
 ) -> bool:
-    """Log an AWS Thai-to-English attempt; return whether logging succeeded."""
+    """Log an AWS Thai-to-English attempt with separate context and requester."""
     logged = True
     try:
         translation_db.log_translation(th_text, raw_text, final_text, status)
     except translation_db.TranslationDBError:
         logged = False
     try:
-        log_filter.append_raw_log(th_text, raw_text, final_text, status)
+        log_filter.append_raw_log(
+            th_text,
+            raw_text,
+            final_text,
+            status,
+            topic=topic,
+            direction="th2en",
+            provider="aws",
+            requester=requester,
+            fail_stage=fail_stage or ("provider" if status.strip().casefold().startswith("fail") else ""),
+        )
     except log_filter.LogFilterError:
         logged = False
     return logged
@@ -362,15 +380,23 @@ def _log_aws_reverse_attempt(
     english_source: str,
     english_canonical: str,
     status: str,
+    *,
+    topic: str = "general",
+    requester: str = "user",
+    fail_stage: str = "",
 ) -> bool:
-    """Append an English→Thai AWS result to the dated raw log with direction."""
+    """Append an English→Thai AWS attempt to the exact-schema dated LOG."""
     try:
         log_filter.append_raw_log(
             thai_text,
             english_source,
             english_canonical,
             status,
-            direction="en_to_th",
+            direction="en2th",
+            topic=topic,
+            provider="aws",
+            requester=requester,
+            fail_stage=fail_stage or ("provider" if status.strip().casefold().startswith("fail") else ""),
         )
         return True
     except log_filter.LogFilterError:
@@ -749,11 +775,21 @@ def _translate_text(
         if not result.get("translated"):
             if source_language == "th" and target_language == "en":
                 logged = _log_aws_attempt(
-                    text, "", text, f"fail:{result.get('reason', 'aws_unavailable')}"
+                    text,
+                    "",
+                    text,
+                    f"fail:{result.get('reason', 'aws_unavailable')}",
+                    topic=cache_topic,
+                    fail_stage="provider",
                 )
             else:
                 logged = _log_aws_reverse_attempt(
-                    "", text, "", f"fail:{result.get('reason', 'aws_unavailable')}"
+                    "",
+                    text,
+                    "",
+                    f"fail:{result.get('reason', 'aws_unavailable')}",
+                    topic=cache_topic,
+                    fail_stage="provider",
                 )
             if not logged:
                 result = _append_warning(result, "บันทึก raw translation log ไม่สำเร็จ")
@@ -798,9 +834,23 @@ def _translate_text(
 
         log_status = f"pass:{filter_reason}" if passed else f"fail:{filter_reason}"
         if reverse_direction:
-            logged = _log_aws_reverse_attempt(thai_text, raw_english, fixed_english, log_status)
+            logged = _log_aws_reverse_attempt(
+                thai_text,
+                raw_english,
+                fixed_english,
+                log_status,
+                topic=inferred_topic,
+                fail_stage="filter" if not passed else "",
+            )
         else:
-            logged = _log_aws_attempt(thai_text, raw_english, fixed_english, log_status)
+            logged = _log_aws_attempt(
+                thai_text,
+                raw_english,
+                fixed_english,
+                log_status,
+                topic=inferred_topic,
+                fail_stage="filter" if not passed else "",
+            )
         if not passed:
             result = dict(result)
             result.update({
@@ -819,12 +869,6 @@ def _translate_text(
             return result
 
         stored_topic = inferred_topic
-        if topic is None:
-            inferred_label = log_filter.classify_topic(thai_text, fixed_english)
-            category, topic_file = log_filter.TOPIC_TARGETS[inferred_label]
-        else:
-            category = None
-            topic_file = None
         try:
             saved = translation_store.save(
                 thai_text,
@@ -832,8 +876,6 @@ def _translate_text(
                 stored_topic,
                 "aws",
                 80,
-                category=category,
-                topic_file=topic_file,
                 dir="en2th" if reverse_direction else "th2en",
             )
         except translation_store.TranslationStoreError as exc:
@@ -876,10 +918,11 @@ def _translate_text(
         result.update({
             "source": str(saved["src"]),
             "cache_hit": False,
-            "approved": bool(saved.get("approved", saved.get("ok") == 1)),
+            "approved": int(saved.get("score", 0)) >= PASS_SCORE,
             "score": int(saved["score"]),
             "use": int(saved["use"]),
             "topic": str(saved["topic"]),
+            "pivot": str(saved["pivot"]),
             "filter_reason": filter_reason,
         })
         if not logged:
@@ -994,7 +1037,7 @@ def build_parser() -> argparse.ArgumentParser:
     text_group.add_argument("--en", metavar="TEXT", help="English text to translate to Thai")
     text_group.add_argument("--text", metavar="TEXT", help="Auto-detect Thai/English source")
     parser.add_argument("--to", required=True, choices=sorted(SUPPORTED_LANGUAGES), help="target language")
-    parser.add_argument("--topic", default=None, help="translation context (e.g. general, tech_pcx160)")
+    parser.add_argument("--topic", default=None, help="user-defined topic label; any safe name is accepted")
     parser.add_argument(
         "--translator",
         choices=sorted(TRANSLATORS),
@@ -1017,14 +1060,14 @@ def build_command_parser() -> argparse.ArgumentParser:
     translate.add_argument("text_arg", nargs="?", help="text to translate (auto-detected)")
     translate.add_argument("--to", choices=sorted(SUPPORTED_LANGUAGES), help="target language (inferred by default)")
     translate.add_argument("--translator", choices=sorted(TRANSLATORS), default=None)
-    translate.add_argument("--topic", default=None, help="translation context (e.g. general, tech_pcx160)")
+    translate.add_argument("--topic", default=None, help="user-defined topic label; any safe name is accepted")
 
     fix = commands.add_parser("translate-fix", help="teach or correct an approved Thai-English pair")
     fix.add_argument("thai_text", nargs="?", help="Thai text")
     fix.add_argument("english_text", nargs="?", help="correct English translation")
     fix.add_argument("--th", dest="thai_option", metavar="TEXT", help="Thai text")
     fix.add_argument("--en", dest="english_option", metavar="TEXT", help="correct English translation")
-    fix.add_argument("--topic", default="general", help="topic for this Thai-English pair")
+    fix.add_argument("--topic", default="general", help="user-defined topic label; creates a topic on first save")
 
     logs = commands.add_parser("translate-logs", help="show recent filter logs or a date's raw JSONL")
     logs.add_argument("--date", metavar="YYYY-MM-DD", help="show the raw daily JSONL log")
@@ -1063,6 +1106,11 @@ def _translate_cli(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
 
     print(_safe_terminal_text(result["text"]))
     print(f"translated={str(bool(result['translated'])).lower()}")
+    if result.get("pivot"):
+        print(
+            f"topic={_safe_terminal_text(str(result.get('topic', 'general')))} "
+            f"pivot={_safe_terminal_text(str(result['pivot']))}"
+        )
     if result.get("warning"):
         print(f"⚠️ {_safe_terminal_text(result['warning'])}", file=sys.stderr)
     return 0
@@ -1171,7 +1219,9 @@ def _command_cli(argv: list[str]) -> int:
         print(
             f"สอนคำแปลแล้ว: {_safe_terminal_text(saved['th'])} = "
             f"{_safe_terminal_text(saved['en'])} "
-            f"(source={saved['src']}, score={saved['score']}, approved={saved['ok']})"
+            f"(topic={_safe_terminal_text(saved['topic'])}, "
+            f"pivot={_safe_terminal_text(saved['pivot'])}, "
+            f"source={saved['src']}, score={saved['score']}, approved={saved['ok']})"
         )
         return 0
 
@@ -1260,6 +1310,11 @@ def main(argv: list[str] | None = None) -> int:
 
     print(_safe_terminal_text(result["text"]))
     print(f"translated={str(bool(result['translated'])).lower()}")
+    if result.get("pivot"):
+        print(
+            f"topic={_safe_terminal_text(str(result.get('topic', 'general')))} "
+            f"pivot={_safe_terminal_text(str(result['pivot']))}"
+        )
     if result.get("warning"):
         print(f"⚠️ {_safe_terminal_text(result['warning'])}", file=sys.stderr)
     return 0

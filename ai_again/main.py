@@ -49,6 +49,7 @@ import motozmo
 import offline_support
 import osiris
 import public_ai
+import sequential_thinking
 import storage
 import user_settings
 import wikipedia_research
@@ -470,6 +471,20 @@ def _google_setup_feedback(status: dict | None = None) -> str:
     return details
 
 
+_OFFLINE_BLOCKED_COMMANDS = {
+    # Explicit routes that can contact a provider, run a network-capable shell
+    # command, sync cloud data, or migrate/filter logs at startup.
+    "news", "ข่าว", "ข่าวการเงิน",
+    "wiki", "วิกิ", "wikipedia",
+    "translate", "translate-filter", "session-start",
+    "cloud", "คลาวด์", "sync",
+    "ai-tools", "aitools",
+    "draw", "วาดรูป",
+    "music", "แต่งเพลง",
+    "shell", "run", "รัน",
+}
+
+
 class App:
     def __init__(
         self,
@@ -479,6 +494,7 @@ class App:
         online_google_search: bool | None = None,
         online_public_ai: bool | None = None,
         online_motozmo: bool | None = None,
+        offline_mode: bool = False,
     ):
         self.db = db
         self.settings_load_error = ""
@@ -500,6 +516,7 @@ class App:
         self.online_google_search = bool(online_google_search)
         self.online_public_ai = bool(online_public_ai)
         self.online_motozmo = bool(online_motozmo)
+        self.offline_mode = bool(offline_mode)
         if osiris_context is _LOAD_OSIRIS_CONTEXT:
             try:
                 # Load cached/fresh briefs and the selected public map layers once at startup.
@@ -507,6 +524,9 @@ class App:
             except Exception:  # noqa: BLE001 — optional live data must not prevent startup
                 osiris_context = osiris.empty_session_context("unavailable")
         self.osiris_context = osiris_context
+        # Sequential-thinking notes are kept only in this App process; they are
+        # never copied into RCMB's persistent memory or sent to providers.
+        self.sequential_thinking = sequential_thinking.SequentialThinkingSession()
         self.brain = brain_mod.Brain(
             db,
             session_context=osiris_context,
@@ -598,6 +618,13 @@ class App:
                     name = candidate
                     break
 
+        if self.offline_mode and name in _OFFLINE_BLOCKED_COMMANDS:
+            return (
+                f"ปิด /{name} ในโหมด --offline เพื่อไม่เรียกบริการภายนอก/เครือข่ายครับ "
+                "ใช้ /offline think หรือคำสั่ง local แทนได้",
+                False,
+            )
+
         handler = COMMANDS.get(name)
         if handler is None:
             guess = _closest_command(name)
@@ -668,7 +695,7 @@ class App:
             ("🛡️ อื่น ๆ", [
                 ("/คิด [คำถาม]", "โชว์การคิด 4 ขั้น (ULTRATHINK) ก่อนตอบ"),
                 ("/cleanup [ยืนยัน]", "ตรวจ/ลบเฉพาะไฟล์ชั่วคราวเก่าที่ RCMB สร้างเอง"),
-                ("/offline [check|manual|diagnose|repair|install|review]", "ตรวจระบบ/เปิดคู่มือ/วิเคราะห์ซ่อม ติดตั้ง หรือ review source แบบ offline; ไม่รันคำสั่งหรือแก้ไฟล์ให้"),
+                ("/offline [check|manual|diagnose|repair|install|review|think]", "ใช้เครื่องมือระบบแบบ offline หรือคิดเป็นลำดับในหน่วยความจำ process; ไม่รันคำสั่งหรือบันทึก thought ลงไฟล์"),
                 ("/shell [คำสั่ง]", "รัน shell เดี่ยวใน whitelist; ภาษาคนจะเข้าแผนอัตโนมัติ read-only ที่รู้จัก"),
                 ("/shell auto [งาน] หรือ /run [งาน]", "วางแผน/รันงานที่มั่นใจโดยไม่ถามซ้ำ; มีงบเวลาและรายงานผล/CPU/RAM"),
                 ("/shell metrics", "ดูอัตราสำเร็จ เวลา CPU/RAM ของงานอัตโนมัติย้อนหลัง"),
@@ -1482,6 +1509,8 @@ class App:
         action = action.casefold()
         rest = rest.strip() if separator else ""
 
+        if action in {"think", "thinking", "sequential", "sequentialthinking"}:
+            return self.cmd_offline_think(rest), False
         if action in {"check", "ตรวจ", "เช็ค", "สถานะ", "status"}:
             return offline_support.system_check_text(), False
         if action in {"manual", "คู่มือ", "help", "วิธีใช้"}:
@@ -1503,10 +1532,196 @@ class App:
             return offline_support.package_install_plan(fields[0], fields[1]), False
         return (
             "ไม่รู้จักหัวข้อครับ ใช้ /offline check, /offline manual <ระบบ>, "
-            "/offline diagnose <error>, /offline repair <error>, /offline install <manager> <package> "
-            "หรือ /offline review [โฟลเดอร์]",
+            "/offline diagnose <error>, /offline repair <error>, /offline install <manager> <package>, "
+            "/offline review [โฟลเดอร์] หรือ /offline think",
             False,
         )
+
+    def cmd_offline_think(self, arg: str = "") -> str:
+        """Drive the local Sequential Thinking session without touching disk/network."""
+        import shlex
+
+        session = self.sequential_thinking
+        raw = str(arg or "").strip()
+        if not raw:
+            return (
+                "🧠 Sequential Thinking (เก็บใน process ปัจจุบันเท่านั้น)\n"
+                "   /offline think start [จำนวนโดยประมาณ] [หัวข้อ] — เริ่ม/ล้างลำดับใหม่ (ค่าเริ่มต้น 4)\n"
+                "   /offline think estimate <จำนวน> — ปรับจำนวน thought ที่คาดไว้\n"
+                "   /offline think step <ข้อความ> — เพิ่ม thought ปกติ\n"
+                "   /offline think hypothesis <ข้อความ> — ระบุสมมติฐาน\n"
+                "   /offline think verify <ข้อความ> — ตรวจสมมติฐานล่าสุด\n"
+                "   /offline think revise <หมายเลข> <ข้อความ> — แก้ thought เดิมโดยเก็บประวัติ revision\n"
+                "   /offline think branch <จากหมายเลข> <branch-id> <ข้อความ> — แตก branch ที่มี ID\n"
+                "   /offline think more <ข้อความ> / pause <ข้อความ> — ระบุว่าต้องคิดต่อหรือพัก\n"
+                "   /offline think final <คำตอบ> — ส่ง final ได้ครั้งเดียว หลัง hypothesis + verification\n"
+                "   /offline think status | reset — ดูสถานะ/เริ่มใหม่\n"
+                "ไม่มีการเรียก AI, network หรือบันทึก thought ลงไฟล์ครับ"
+            )
+
+        action, _, rest = raw.partition(" ")
+        action = action.casefold()
+        rest = rest.strip()
+
+        if action in {"help", "menu", "?"}:
+            return self.cmd_offline_think("")
+        if action in {"status", "ดู", "สถานะ"}:
+            status = session.status(include_thoughts=True)
+            lines = ["🧠 Sequential Thinking — สถานะในหน่วยความจำ"]
+            if status.get("topic"):
+                lines.append(f"หัวข้อ: {status['topic']}")
+            lines.append(
+                f"สถานะ {status['sessionStatus']} · thought {status['thoughtNumber']}/"
+                f"{status['totalThoughts']} โดยประมาณ · nextThoughtNeeded="
+                f"{str(status['nextThoughtNeeded']).lower()}"
+            )
+            if status.get("needsMoreThoughts") is not None:
+                lines.append(f"needsMoreThoughts={str(status['needsMoreThoughts']).lower()}")
+            for item in status.get("thoughts", [])[-30:]:
+                labels = [item["thoughtType"], f"#{item['thoughtNumber']}"]
+                if item.get("isRevision"):
+                    labels.append(f"แก้ #{item['revisesThought']}")
+                if item.get("branchId"):
+                    labels.append(f"branch={item['branchId']}")
+                if item.get("verifiesThought"):
+                    labels.append(f"ตรวจ hypothesis #{item['verifiesThought']}")
+                lines.append("\n[" + " · ".join(labels) + "]")
+                lines.extend("   " + part for part in item["thought"].split("\n"))
+                if item.get("supersededBy"):
+                    lines.append(f"   (ถูกแทนที่โดย thought #{item['supersededBy']})")
+            if not status.get("thoughts"):
+                lines.append("ยังไม่มี thought ครับ")
+            if status["sessionStatus"] == "complete":
+                lines.extend(["", "Final answer:", str(status.get("finalAnswer") or "")])
+            elif not status["readyToFinalize"]:
+                if status.get("finalizationReason"):
+                    lines.append("\nก่อน final: " + status["finalizationReason"])
+            else:
+                lines.append("\nพร้อมใช้ /offline think final <คำตอบ> ได้หนึ่งครั้ง")
+            if len(status.get("thoughts", [])) > 30:
+                lines.append("\nแสดง 30 thought ล่าสุด; ข้อมูลก่อนหน้ายังอยู่ใน session นี้")
+            return "\n".join(lines)
+
+        if action in {"start", "new", "reset", "เริ่ม", "เริ่มใหม่"}:
+            try:
+                tokens = shlex.split(rest)
+            except ValueError as exc:
+                return f"รูปแบบหัวข้อไม่ถูกต้องครับ: {exc}"
+            total = sequential_thinking.DEFAULT_TOTAL_THOUGHTS
+            if tokens and tokens[0].isdigit():
+                try:
+                    total = int(tokens.pop(0))
+                except ValueError:
+                    return "จำนวน thought ต้องเป็นเลข 1–1000 ครับ"
+            topic = " ".join(tokens)
+            try:
+                session.reset(total_thoughts=total, topic=topic)
+            except sequential_thinking.ThinkingInputError as exc:
+                return f"เริ่มลำดับไม่ได้ครับ: {exc}"
+            title = f" หัวข้อ: {topic}" if topic else ""
+            return (
+                f"เริ่มลำดับ Sequential Thinking ใหม่แล้วครับ{title}\n"
+                f"จำนวน thought โดยประมาณ {session.total_thoughts} (ปรับได้ด้วย /offline think estimate <จำนวน>); "
+                "เพิ่ม hypothesis และ verification ก่อนส่ง final answer หนึ่งครั้ง"
+            )
+
+        if action in {"estimate", "total", "ประมาณ", "จำนวน"}:
+            try:
+                tokens = shlex.split(rest)
+                if len(tokens) != 1:
+                    raise sequential_thinking.ThinkingInputError("รูปแบบ: /offline think estimate <จำนวน>")
+                updated = session.set_estimate(tokens[0] if not tokens[0].isdigit() else int(tokens[0]))
+            except (ValueError, sequential_thinking.ThinkingInputError) as exc:
+                return f"ปรับจำนวนไม่ได้ครับ: {exc}"
+            return f"ปรับจำนวนโดยประมาณเป็น {updated['totalThoughts']} thought แล้วครับ (ทำไป {updated['thoughtNumber']})"
+
+        try:
+            tokens = shlex.split(rest)
+        except ValueError as exc:
+            return f"อ่านข้อความไม่สำเร็จครับ: {exc}"
+        if not tokens and action not in {"reset", "new"}:
+            return "ต้องใส่ข้อความด้วยครับพี่ — ใช้ /offline think เพื่อดูรูปแบบ"
+
+        next_number = session.thought_number + 1
+        fields: dict[str, object] = {
+            "thoughtNumber": next_number,
+            "totalThoughts": session.total_thoughts,
+            "nextThoughtNeeded": True,
+        }
+        content = ""
+        if action in {"step", "thought", "คิด"}:
+            content = rest
+        elif action in {"hypothesis", "assumption", "สมมติฐาน"}:
+            content = rest
+            fields.update({"thoughtType": "hypothesis", "needsMoreThoughts": True})
+        elif action in {"verify", "verification", "ตรวจสมมติฐาน"}:
+            content = rest
+            latest_hypothesis = session.status()["hypothesisNumber"]
+            if latest_hypothesis is None:
+                return "ยังไม่มี hypothesis ให้ตรวจครับ — เพิ่มด้วย /offline think hypothesis <ข้อความ> ก่อน"
+            fields.update({
+                "thoughtType": "verification",
+                "verifiesThought": latest_hypothesis,
+                "nextThoughtNeeded": False,
+                "needsMoreThoughts": False,
+            })
+        elif action in {"revise", "revision", "แก้"}:
+            if len(tokens) < 2 or not tokens[0].isdigit():
+                return "รูปแบบ: /offline think revise <หมายเลข thought เดิม> <ข้อความใหม่>"
+            fields.update({"isRevision": True, "revisesThought": int(tokens[0])})
+            content = " ".join(tokens[1:])
+        elif action in {"branch", "แตกแขนง"}:
+            if len(tokens) < 3 or not tokens[0].isdigit():
+                return "รูปแบบ: /offline think branch <จากหมายเลข> <branch-id> <ข้อความ>"
+            fields.update({"branchFromThought": int(tokens[0]), "branchId": tokens[1]})
+            content = " ".join(tokens[2:])
+        elif action in {"more", "ต่อ", "คิดต่อ"}:
+            content = rest
+            fields["needsMoreThoughts"] = True
+        elif action in {"pause", "พัก"}:
+            content = rest
+            fields.update({"nextThoughtNeeded": False, "needsMoreThoughts": False})
+        elif action in {"final", "answer", "สรุป", "คำตอบ"}:
+            content = rest
+            fields.update({
+                "thoughtType": "final",
+                "nextThoughtNeeded": False,
+                "needsMoreThoughts": False,
+            })
+        else:
+            return (
+                "ไม่รู้จักคำสั่งคิดครับ ใช้ /offline think start|estimate|step|hypothesis|verify|revise|branch|more|pause|final|status"
+            )
+
+        if not content.strip():
+            return "ข้อความ thought ห้ามว่างครับพี่"
+        fields["thought"] = content
+        try:
+            outcome = session.submit(fields)
+        except sequential_thinking.ThinkingInputError as exc:
+            return f"บันทึกไม่ได้ครับ: {exc}"
+        if outcome["thoughtType"] == "final":
+            return "✅ รับ final answer หนึ่งคำตอบแล้วครับ:\n" + str(outcome["finalAnswer"])
+        flags = (
+            f"nextThoughtNeeded={str(outcome['nextThoughtNeeded']).lower()}"
+            + (
+                f" · needsMoreThoughts={str(outcome['needsMoreThoughts']).lower()}"
+                if outcome["needsMoreThoughts"] is not None else ""
+            )
+        )
+        lines = [
+            f"บันทึก {outcome['thoughtType']} thought #{outcome['thoughtNumber']}/"
+            f"{outcome['totalThoughts']} โดยประมาณแล้วครับ ({flags})"
+        ]
+        if outcome.get("isRevision"):
+            lines.append(f"   revision ของ thought #{outcome['revisesThought']}")
+        if outcome.get("branchId"):
+            lines.append(f"   branch: {outcome['branchId']}")
+        if outcome["thoughtType"] == "hypothesis":
+            lines.append("   ขั้นต่อไป: /offline think verify <วิธี/ผลตรวจ>")
+        elif outcome["readyToFinalize"]:
+            lines.append("   พร้อม final ได้ด้วย /offline think final <คำตอบ> (รับได้หนึ่งครั้ง)")
+        return "\n".join(lines)
 
     def cmd_shell(self, arg: str) -> tuple[str, bool]:
         text = str(arg or "").strip()
@@ -2985,6 +3200,11 @@ class App:
             else agent_translator.model_to_user_result(text, topic=topic)
         )
         reply = f"คำแปล: {aws_translator._safe_terminal_text(result['text'])}"
+        if result.get("pivot"):
+            reply += (
+                f"\n(topic={aws_translator._safe_terminal_text(str(result.get('topic', 'general')))}, "
+                f"pivot={aws_translator._safe_terminal_text(str(result['pivot']))})"
+            )
         if result.get("warning"):
             reply += f"\n{aws_translator._safe_terminal_text(result['warning'])}"
         return reply, False
@@ -3005,7 +3225,10 @@ class App:
             "รับคำแปลที่พี่แก้แล้วครับ — "
             f"{aws_translator._safe_terminal_text(saved['th'])} = "
             f"{aws_translator._safe_terminal_text(saved['en'])} "
-            f"(topic={saved['topic']}, source=manual, score={saved['score']}, approved={saved['approved']})"
+            f"(topic={aws_translator._safe_terminal_text(saved['topic'])}, "
+            f"pivot={aws_translator._safe_terminal_text(saved['pivot'])}, "
+            f"source=manual, score={saved['score']}, "
+            f"approved={int(saved['score']) >= translation_store.PASS_SCORE})"
         ), False
 
     def cmd_translate_logs(self, arg: str = "") -> tuple[str, bool]:
@@ -3529,11 +3752,30 @@ def _extract_translation_topic(
 # ===============================================================
 # ลูปหลัก
 # ===============================================================
-def run_cli(db: dict) -> int:
+def _make_app(db: dict, *, offline_mode: bool = False) -> App:
+    """Create an App with external integrations explicitly disabled when offline."""
+    if not offline_mode:
+        return App(db)
+    return App(
+        db,
+        osiris_context=osiris.empty_session_context("offline_mode"),
+        online_research=False,
+        online_google_search=False,
+        online_public_ai=False,
+        online_motozmo=False,
+        offline_mode=True,
+    )
+
+
+def run_cli(db: dict, *, offline_mode: bool = False) -> int:
     banner(db)
-    say(Paint.gray("🌐 กำลังโหลด OSIRIS briefs และ public map layers สำหรับ session นี้..."))
-    app = App(db)
-    say(Paint.gray("  " + osiris.startup_status(app.osiris_context)))
+    if offline_mode:
+        say(Paint.gray("🖥️ Offline mode: ข้าม startup sync/filter, ปิด OSIRIS/web/providers และบล็อกคำสั่งที่ใช้ network"))
+    else:
+        say(Paint.gray("🌐 กำลังโหลด OSIRIS briefs และ public map layers สำหรับ session นี้..."))
+    app = _make_app(db, offline_mode=offline_mode)
+    if not offline_mode:
+        say(Paint.gray("  " + osiris.startup_status(app.osiris_context)))
     say("")
 
     try:
@@ -3587,8 +3829,8 @@ def run_cli(db: dict) -> int:
 # ===============================================================
 # โหมดไม่โต้ตอบ (ใช้เทส/สคริปต์)
 # ===============================================================
-def run_once(db: dict, text: str) -> int:
-    app = App(db)
+def run_once(db: dict, text: str, *, offline_mode: bool = False) -> int:
+    app = _make_app(db, offline_mode=offline_mode)
     try:
         reply, _ = app.handle(text)
         ai_say(reply)
@@ -3621,7 +3863,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="RCMB v2.0.0 — Self-Learning AI สำหรับ Motorboy Studio",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog="ตัวอย่าง:\n  python main.py\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
+        epilog="ตัวอย่าง:\n  python main.py\n  python main.py --offline\n  python main.py --once \"วิธีเปลี่ยนน้ำมันเครื่อง\"\n"
                "  python main.py --teach \"ราคาเปลี่ยนน้ำมัน=150 บาท\"\n"
                "  python main.py --ai-tools models\n"
                "  python main.py translate \"สวัสดีครับ\"\n"
@@ -3640,17 +3882,27 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--export", action="store_true", help="สำรองข้อมูลแล้วจบ")
     parser.add_argument("--selftest", action="store_true", help="ทดสอบตัวเองทั้งระบบ")
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="ปิด OSIRIS/web/public providers และข้าม startup sync/filter; ใช้คำสั่ง local อย่าง /offline think",
+    )
     parser.add_argument("--memory", metavar="โฟลเดอร์", help="ใช้โฟลเดอร์ข้อมูลอื่น")
     args = parser.parse_args(argv)
 
     # AI Tools is a separate, explicit catalog-only request. Keep it outside the
     # normal RCMB startup path so it neither reads nor writes local memory/state.
     if args.ai_tools is not None:
+        if args.offline:
+            print("โหมด --offline ปิด AI Tools ที่ต้องเรียก catalog ภายนอกครับ", file=sys.stderr)
+            return 2
         result = ai_tools_cli.list_models()
         print(ai_tools_cli.format_result(result))
         return 0 if result.get("status") == "ok" else 1
 
-    session_startup.on_session_start()
+    # Offline runs and the self-test must not migrate/filter local logs or run
+    # the optional Dropbox snapshot sync performed by the normal startup hook.
+    if not args.offline and not args.selftest:
+        session_startup.on_session_start()
 
     # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
     if args.memory:
@@ -3688,9 +3940,9 @@ def main(argv: list[str] | None = None) -> int:
         db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
 
         if args.once:
-            return run_once(db, args.once)
+            return run_once(db, args.once, offline_mode=args.offline)
         if args.teach:
-            return run_once(db, "/สอน " + args.teach)
+            return run_once(db, "/สอน " + args.teach, offline_mode=args.offline)
         if args.status:
             app = App(db, osiris_context=None)
             ai_say(app.cmd_status()[0])
@@ -3701,7 +3953,7 @@ def main(argv: list[str] | None = None) -> int:
             ai_say(app.cmd_export()[0])
             app.save_all()
             return 0
-        return run_cli(db)
+        return run_cli(db, offline_mode=args.offline)
     except KeyboardInterrupt:
         say("")
         say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
