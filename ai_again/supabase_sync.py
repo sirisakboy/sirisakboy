@@ -47,6 +47,8 @@ _ENV_URL = "AI_AGAIN_SUPABASE_URL"
 _ENV_KEY = "AI_AGAIN_SUPABASE_KEY"
 _ENV_DEVICE = "AI_AGAIN_DEVICE_ID"
 _ENV_TOKEN = "AI_AGAIN_DEVICE_TOKEN"
+SUPABASE_PROJECTS_URL = "https://supabase.com/dashboard/projects"
+SUPABASE_API_KEYS_GUIDE_URL = "https://supabase.com/docs/guides/api/api-keys"
 
 
 # ==============================================================
@@ -193,7 +195,11 @@ def _explain_http_error(code: int, detail: str) -> str:
     if code == 404:
         return "ยังไม่ได้สร้างตาราง ai_again_* ใน Supabase ครับ (ต้องรัน migration ก่อน)"
     if code in (401, 403):
-        return "กุญแจ (API key) ไม่ถูกต้องหรือไม่มีสิทธิ์ครับ"
+        return (
+            "Supabase ปฏิเสธ API key หรือสิทธิ์ครับ ตรวจว่า URL กับ key มาจาก project เดียวกัน, "
+            "ใช้ publishable key (ไม่ใช้ service_role/secret key) และตรวจ migration/RPC permissions. "
+            f"คู่มือ key: {SUPABASE_API_KEYS_GUIDE_URL}; Dashboard: {SUPABASE_PROJECTS_URL}"
+        )
     if code == 429:
         return "ถูกจำกัดความถี่ครับ รอสักครู่แล้วลองใหม่"
     if code >= 500:
@@ -467,19 +473,24 @@ def setup_instructions() -> str:
     return (
         "☁️ วิธีตั้งค่าคลาวด์ (ทำครั้งเดียว)\n"
         "\n"
-        "1) ตั้งค่า environment ใน Termux:\n"
+        f"1) สร้าง/เลือก project ใน Supabase Dashboard: {SUPABASE_PROJECTS_URL}\n"
+        "   หา Project URL และ publishable key ใน project settings; คู่มือ key: "
+        f"{SUPABASE_API_KEYS_GUIDE_URL}\n"
+        "   ใช้ publishable key เท่านั้น — ห้ามใช้ secret/service_role key; ตรวจ RLS/SQL policy ก่อนซิงค์\n"
+        "\n"
+        "2) ตั้งค่า environment ใน Termux หรือใช้ /ตั้งค่า ตั้ง ทีละค่า:\n"
         f"   export AI_AGAIN_SUPABASE_URL=\"https://whomuaclbjixxnttpdbs.supabase.co\"\n"
         "   export AI_AGAIN_SUPABASE_KEY=\"<publishable key จาก Supabase dashboard>\"\n"
         f"   export AI_AGAIN_DEVICE_ID=\"{device}\"\n"
         f"   export AI_AGAIN_DEVICE_TOKEN=\"{token}\"\n"
         "   (เก็บ token นี้ไว้ให้ดี — ไม่ต้องส่งให้ใคร)\n"
         "\n"
-        "2) เพิ่มเครื่องนี้ในฐานข้อมูล (รันใน Supabase SQL editor):\n"
+        "3) เพิ่มเครื่องนี้ในฐานข้อมูล (รันใน Supabase SQL editor):\n"
         "   INSERT INTO public.ai_again_devices (device_id, label, token_sha256)\n"
         f"   VALUES ('{device}', 'มือถือพี่บอย',\n"
         f"           '{token_sha256(token)}');\n"
         "\n"
-        "3) ทดสอบ:  /คลาวด์ ตรวจ\n"
+        "4) ทดสอบ:  /คลาวด์ ตรวจ\n"
         "\n"
         "หมายเหตุ: token ด้านบนสร้างใหม่ทุกครั้งที่เปิดหน้านี้\n"
         "ถ้าสร้างใหม่แล้ว ให้ UPDATE token_sha256 ในตารางให้ตรงกัน"

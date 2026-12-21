@@ -38,8 +38,9 @@ MODEL_TIMEOUT_SECONDS = 10
 CHAT_TIMEOUT_SECONDS = 60
 USER_AGENT = "RCMB/2.0.0 (opt-in public AI; no user API key)"
 SYSTEM_PROMPT = (
-    "Answer in the same language as the user's question. Be concise and clear. "
-    "Do not claim to have checked live sources. If uncertain, say so."
+    "Answer in the same language as the user's question. Be concise and clear, usually in one to three short sentences. "
+    "If the wording is unclear or may contain a typo, ask one brief clarification instead of guessing. "
+    "Do not repeat phrases or sentences. Do not claim to have checked live sources. If uncertain, say so."
 )
 _UNSAFE_BIDI = frozenset("\u202a\u202b\u202c\u202d\u202e\u2066\u2067\u2068\u2069\u200b\u200e\u200f")
 _MODEL_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,159}$")

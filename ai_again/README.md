@@ -14,6 +14,51 @@ RCMB จะไม่ถามให้สอนอัตโนมัติ — �
 
 ---
 
+## Thai ↔ English Translation Tools - แปล ไทย ↔ อังกฤษ
+
+ชุดเครื่องมือแปลที่เลือก provider ได้ โดยไม่เปลี่ยนโมเดลหรือเส้นทางสนทนาของ RCMB:
+
+- `tools.aws_translator.th_to_en(text)` แปลไทย (`th`) → อังกฤษ (`en`)
+- `tools.aws_translator.en_to_th(text)` แปลอังกฤษ (`en`) → ไทย (`th`)
+- `tools.aws_translator.auto_translate(text, target_lang)` ตรวจภาษาไทย/อังกฤษจากตัวอักษรในเครื่อง แล้วส่งเฉพาะข้อความที่ขอแปลไปยัง provider ที่เลือก
+- รองรับ AWS Translate, Google Cloud Translation API ทางการ, LibreTranslate instance ที่ผู้ใช้กำหนด และ offline passthrough; API คืน `text`, `translated`, `source_language`, `target_language`, `warning` และ `reason`
+
+เลือก provider ในเมนู `/ตั้งค่า`:
+
+```text
+/ตั้งค่า แปล aws
+/ตั้งค่า แปล google
+/ตั้งค่า แปล libretranslate
+/ตั้งค่า แปล offline
+```
+
+ตัวเลือกถูกบันทึกใน `memory/settings.local` ของเครื่องและแสดงสถานะโดยไม่แสดง API key. เลือกใช้ทีละ provider; **หาก provider ที่เลือกไม่มี credentials/ใช้ไม่ได้ จะคืนข้อความเดิมแบบ offline และไม่ส่งต่อไป provider ออนไลน์รายอื่น**. การแสดงเมนูหรือเปลี่ยน provider ไม่ส่งข้อความออกไป
+
+เรียก CLI จากโฟลเดอร์ `ai_again/`; ถ้าไม่ระบุ `--translator` จะใช้ provider ที่เลือกใน `/ตั้งค่า` (หรือค่าเริ่มต้น AWS) และระบุ option เพื่อ override ได้:
+
+```bash
+python -m tools.aws_translator --th "สวัสดี" --to en
+python -m tools.aws_translator --en "Hello" --to th --translator google
+python -m tools.aws_translator --text "สวัสดี" --to en --translator libretranslate
+python -m tools.aws_translator --th "สวัสดี" --to en --translator offline
+```
+
+**AWS Translate:** ใช้ AWS Account ของผู้ใช้เอง; ติดตั้ง `boto3` เฉพาะเมื่อต้องการเรียก AWS (`python -m pip install boto3`). ตั้ง `AWS_REGION` (ค่าเริ่มต้น `ap-southeast-1`), `AWS_ACCESS_KEY_ID` และ `AWS_SECRET_ACCESS_KEY` จาก environment หรือไฟล์ local `ai_again/.env` ที่สร้างจาก `.env.example`. สร้าง IAM access key ที่ [IAM Users console](https://console.aws.amazon.com/iam/home#/users) ตาม [คู่มือ AWS](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_credentials_access-keys.html); **อย่าใช้ root key**. ให้สิทธิ์เท่าที่จำเป็นคือ `translate:TranslateText` ([IAM actions](https://docs.aws.amazon.com/service-authorization/latest/reference/list_amazontranslate.html)); ไม่มีการใช้หรือแสดง credentials ผ่าน log/URL
+
+**Google Cloud Translation:** ใช้ API ทางการ ไม่ scrape หน้า Google Translate. ใน [Cloud Console](https://console.cloud.google.com/apis/library/translate.googleapis.com) เลือก project และเปิด API; ดู [คู่มือตั้งค่า](https://cloud.google.com/translate/docs/setup). สร้าง API key ที่ [Credentials](https://console.cloud.google.com/apis/credentials) ตาม [คู่มือ API keys](https://cloud.google.com/docs/authentication/api-keys), จำกัด key ให้ใช้ Cloud Translation API และตรวจ billing/ค่าใช้จ่ายของบัญชีเอง. ตั้ง `GOOGLE_TRANSLATE_API_KEY` แบบซ่อนด้วย `/ตั้งค่า ตั้ง google-translate-key` หรือผ่าน environment/`.env`; ค่านี้แยกจาก Google Search `GOOGLE_API_KEY` และ Gemini key ใช้แทนไม่ได้
+
+**LibreTranslate:** ไม่ hardcode public server; เลือก instance ที่เชื่อถือได้และตั้ง HTTPS root URL ด้วย `/ตั้งค่า ตั้ง libretranslate-url` หรือ `AI_AGAIN_LIBRETRANSLATE_URL`. อ่าน [API docs](https://docs.libretranslate.com/) และ [โครงการ LibreTranslate](https://github.com/LibreTranslate/LibreTranslate). หาก instance ต้องใช้ key ให้ขอจาก operator ของ instance นั้นแล้วตั้งแบบซ่อนด้วย `/ตั้งค่า ตั้ง libretranslate-key` หรือ `AI_AGAIN_LIBRETRANSLATE_API_KEY` — ไม่มี key กลาง. ข้อความที่แปลถูกส่งไปยัง operator ของ endpoint นั้น; ตรวจ privacy/เงื่อนไขก่อนใช้
+
+ค่าทั้งหมดใน `.env.example` เว้น secret ว่าง; `.env` ถูก ignore และห้าม commit. ค่า key ที่ตั้งผ่าน `/ตั้งค่า` อยู่ใน `memory/settings.local` ซึ่งจำกัด permission เท่าที่ระบบรองรับแต่ไม่ได้เข้ารหัส — ปกป้องเครื่องและ backup เอง. หาก credentials ขาด, endpoint/เครือข่าย/provider ใช้ไม่ได้ หรือเลือก offline ระบบจะคืนข้อความเดิมพร้อม `translated=false` และข้อความเตือนของ provider; **ไม่มี auto-failover ไป provider อื่น**
+
+รันทดสอบได้จาก `ai_again/` โดยไม่เรียก provider จริง:
+
+```bash
+python -m unittest discover -s tests -v
+python main.py --selftest
+python -m compileall tools/aws_translator.py tests/test_aws_translator.py
+```
+
 ## ⚡ เริ่มใช้งานใน 10 วินาที (Termux บนมือถือ)
 
 ```bash
@@ -151,7 +196,7 @@ python main.py
 - คำถามข้อมูลสด/เปลี่ยนเร็ว (เช่น ราคา อากาศ หรือข่าวล่าสุด) อาจค้นเพื่ออ้างแหล่งได้ แต่จะไม่ถูกเก็บเป็นความรู้ถาวร; หน้าเว็บหรือ snippets อาจเก่า ต้องตรวจผู้ให้บริการปัจจุบันก่อนตัดสินใจ
 - ถ้าเปิด `AI_AGAIN_PUBLIC_AI=1` AI Horde จะวิเคราะห์คำถามทั่วไปที่ยังไม่รู้ก่อนการค้นเว็บ; เมื่อได้คำตอบจึงค้น Google เพื่อแสดงหลักฐานแยก. ถ้า AI ปิดหรือใช้ไม่ได้จะกลับไป Wikipedia/Google ตามลำดับเดิม. ถ้ายังไม่มีคำตอบจะไม่เดาและ **ไม่ถามให้สอนอัตโนมัติ**; หากต้องการเติมความรู้ใช้ `/สอน` ได้เอง
 
-Google Search ต้องมี **ทั้งสองค่า**: `GOOGLE_API_KEY` คือ API key จาก Google Cloud project ที่เปิดใช้ **Custom Search JSON API** (ไม่ใช่ Gemini API key จาก AI Studio) และ `GOOGLE_CSE_ID` คือ Search Engine ID จาก Programmable Search Engine. ตั้งได้จาก terminal ด้วย `/ตั้งค่า ตั้ง google-key` และ `/ตั้งค่า ตั้ง google-cse-id`; โปรแกรมถามผ่าน prompt ที่ซ่อนการพิมพ์และจะแจ้งว่าขาดค่าใดอยู่ ห้ามส่ง key ในแชตหรือใส่ต่อท้ายคำสั่ง. จากนั้นเปิดการค้นด้วย `/ตั้งค่า เปิด google` และตรวจด้วย `/channels`. สถานะ “ตั้งค่าแล้ว” ยืนยันเพียงว่ามีค่า ไม่ได้ทดสอบว่า Google ยอมรับ key หรือเชื่อมต่อ API ได้; เมื่อค้นจริงระบบจะแจ้งสาเหตุที่ตรวจจับได้ เช่น key ผิด, API ยังไม่เปิด, quota หรือเครือข่าย โดยไม่แสดง key/response ดิบ. `/ตั้งค่า เปิด public-ai` เป็นการ opt-in **AI Horde** อีกบริการหนึ่ง ไม่ได้เปิด Google Search และไม่แทน API key/CSE ID ของ Google. `/ตั้งค่า` แสดงเพียงสถานะตั้งแล้ว/ยังไม่ตั้ง ไม่แสดงค่าจริง; ค่าที่บันทึกใน `memory/settings.local` เป็น local-only, ไม่ได้เข้ารหัส และตั้ง permission owner-only เมื่อระบบรองรับ; ปกป้องอุปกรณ์และ backup ด้วย. environment ของ shell ยังใช้ได้ และมีสิทธิ์เหนือค่าที่บันทึกเมื่อเริ่มโปรแกรมใหม่.
+Google Search ต้องมี **ทั้งสองค่า**: `GOOGLE_API_KEY` คือ API key จาก Google Cloud project ที่เปิดใช้ **Custom Search JSON API** (ไม่ใช่ Gemini API key จาก AI Studio) และ `GOOGLE_CSE_ID` คือ Search Engine ID จาก Programmable Search Engine. ทางลัด: [เปิด API ใน Cloud Console](https://console.cloud.google.com/apis/library/customsearch.googleapis.com), [สร้าง/จำกัด API key](https://cloud.google.com/docs/authentication/api-keys) หรือ [เปิดหน้า Credentials](https://console.cloud.google.com/apis/credentials), [สร้าง Search Engine ID](https://programmablesearchengine.google.com/controlpanel/all), [เอกสาร API](https://developers.google.com/custom-search/v1/overview). ตั้งได้ด้วย `/ตั้งค่า ตั้ง google-key` และ `/ตั้งค่า ตั้ง google-cse-id`; โปรแกรมถามผ่าน prompt ที่ซ่อนการพิมพ์และแจ้งว่าขาดค่าใดอยู่ ห้ามส่ง key ในแชตหรือใส่ต่อท้ายคำสั่ง. จากนั้นเปิดการค้นด้วย `/ตั้งค่า เปิด google` และตรวจด้วย `/channels`. สถานะ “ตั้งค่าแล้ว” ยืนยันเพียงว่ามีค่า ไม่ได้ทดสอบว่า Google ยอมรับ key หรือเชื่อมต่อ API ได้; เมื่อค้นจริงระบบจะแจ้งสาเหตุที่ตรวจจับได้ เช่น key ผิด, API ยังไม่เปิด, quota หรือเครือข่าย โดยไม่แสดง key/response ดิบ. `/ตั้งค่า เปิด public-ai` เป็นการ opt-in **AI Horde** อีกบริการหนึ่ง ไม่ได้เปิด Google Search และไม่แทน API key/CSE ID ของ Google. `/ตั้งค่า` แสดงเพียงสถานะตั้งแล้ว/ยังไม่ตั้ง ไม่แสดงค่าจริง; ค่าที่บันทึกใน `memory/settings.local` เป็น local-only, ไม่ได้เข้ารหัส และตั้ง permission owner-only เมื่อระบบรองรับ; ปกป้องอุปกรณ์และ backup ด้วย. environment ของ shell ยังใช้ได้ และมีสิทธิ์เหนือค่าที่บันทึกเมื่อเริ่มโปรแกรมใหม่.
 
 หรือกำหนดค่าใน environment ของเครื่องโดยตรง:
 
@@ -415,6 +460,10 @@ brief โลก/ไทยยังใช้ cache แยก 48 ชั่วโ�
 | `/เสียง สอน <ไฟล์>` | ถอดเสียงและบันทึกเป็นความรู้ confidence 60; สั่งเฉพาะเมื่อตรวจแล้วต้องการสอน |
 | `/help` หรือ `/ช่วยเหลือ` | โชว์รายการทั้งหมด |
 | `/ออก` | บันทึกแล้วออกจากโปรแกรม |
+
+### แยกสถานะก่อนเริ่มงาน คำตอบ และคำเตือน
+
+ใน terminal แบบ interactive RCMB แสดงสถานะก่อนประมวลผลเป็น **เหลือง** (ยังไม่ใช่คำตอบ), แยกบล็อก **คำตอบ/ผลลัพธ์สีเขียว** ออกจากขั้นตอนหรือแหล่งข้อมูลประกอบสีเหลือง และทำคำเตือน/ข้อผิดพลาด/การลบเป็น **แดง**. คำตอบจาก AI Horde และ Google Search จะอยู่คนละส่วน โดยส่วนแหล่งข้อมูลไม่ได้หมายความว่าโมเดลตรวจยืนยันคำตอบแล้ว. ตั้ง `NO_COLOR=1` หากต้องการปิดสี; ป้ายหัวข้อและเส้นคั่นยังช่วยแยกส่วนใน terminal ที่ไม่รองรับสี
 
 ---
 
@@ -1056,7 +1105,7 @@ python main.py --selftest
 
 ### ตั้งค่าครั้งเดียว
 
-กำหนดค่าใน shell ได้ตามตัวอย่าง หรือใช้ `/ตั้งค่า ตั้ง supabase-url`, `/ตั้งค่า ตั้ง supabase-key`, `/ตั้งค่า ตั้ง device-id` และ `/ตั้งค่า ตั้ง device-token` เพื่อพิมพ์ทีละค่าผ่าน prompt ที่ซ่อนการพิมพ์. ห้ามส่ง publishable key/device token ในแชต; `/ตั้งค่า` ไม่แสดงค่าจริงและไฟล์ local ถูก ignore ใน Git.
+สร้าง/เลือก project ที่ [Supabase Dashboard](https://supabase.com/dashboard/projects); ดูวิธีหา key ที่ [Supabase API keys guide](https://supabase.com/docs/guides/api/api-keys). ใช้ **publishable key** เท่านั้น ไม่ใช้ `service_role`/secret key; ตรวจ RLS และ SQL policy ก่อนซิงค์. Project URL และ publishable key ตั้งผ่าน `/ตั้งค่า ตั้ง supabase-url` และ `/ตั้งค่า ตั้ง supabase-key`; `/คลาวด์ ตั้งค่า` สร้าง device token แบบสุ่มและแสดง SQL สำหรับลงทะเบียนเครื่อง — เก็บ token เป็นความลับและห้ามส่งในแชต. ค่าที่ตั้งผ่าน Settings เก็บ local-only, permission จำกัดตามระบบ แต่ไม่ได้เข้ารหัส.
 
 ```bash
 export AI_AGAIN_SUPABASE_URL="https://whomuaclbjixxnttpdbs.supabase.co"
