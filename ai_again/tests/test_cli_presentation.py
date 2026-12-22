@@ -6,6 +6,7 @@ import unittest
 from unittest import mock
 
 import main
+import osiris
 import public_ai
 
 
@@ -108,11 +109,12 @@ class CliPresentationTests(unittest.TestCase):
         self.assertIn("\x1b[32m", rendered)
         self.assertIn("\x1b[33;1m", rendered)
         self.assertIn("\x1b[31;1m", rendered)
-        self.assertIn("🟢 คำตอบ", rendered)
-        self.assertIn("🟡 แหล่งข้อมูลประกอบ", rendered)
-        self.assertIn("🔴 คำเตือน", rendered)
-        self.assertLess(rendered.index("🟢 คำตอบ"), rendered.index("🔴 คำเตือน"))
-        self.assertLess(rendered.index("🔴 คำเตือน"), rendered.index("🟡 แหล่งข้อมูลประกอบ"))
+        self.assertIn("✓ คำตอบ", rendered)
+        self.assertIn("ℹ แหล่งข้อมูลประกอบ", rendered)
+        self.assertIn("⚠ คำเตือน", rendered)
+        self.assertNotIn("────────────────────", rendered)
+        self.assertLess(rendered.index("✓ คำตอบ"), rendered.index("⚠ คำเตือน"))
+        self.assertLess(rendered.index("⚠ คำเตือน"), rendered.index("ℹ แหล่งข้อมูลประกอบ"))
 
     def test_processing_hints_mark_queries_and_long_tasks_without_leaking_input(self):
         query = main._processing_hint("ทำไรย")
@@ -123,15 +125,16 @@ class CliPresentationTests(unittest.TestCase):
         self.assertIsNone(main._processing_hint("/ตั้งค่า"))
         self.assertIsNone(main._processing_hint("/cloud"))
 
-    def test_processing_status_is_framed_and_yellow(self):
+    def test_processing_status_is_one_quiet_line_without_box_borders(self):
         output = io.StringIO()
         with mock.patch.object(main.Paint, "enabled", True), contextlib.redirect_stdout(output):
             main._processing_say("กำลังตรวจแผน read-only")
         rendered = output.getvalue()
-        self.assertIn("🟡 กำลังประมวลผล", rendered)
-        self.assertIn("กำลังตรวจแผน read-only", rendered)
-        self.assertIn("\x1b[33;1m", rendered)
-        self.assertGreaterEqual(rendered.count("────────────────────"), 2)
+        self.assertIn("⏳ กำลังตรวจแผน read-only", rendered)
+        self.assertIn("\x1b[90m", rendered)
+        self.assertNotIn("กำลังประมวลผล", rendered)
+        self.assertNotIn("────────────────────", rendered)
+        self.assertEqual(len(rendered.splitlines()), 1)
 
     def test_renderer_neutralizes_terminal_controls_and_bidi(self):
         output = io.StringIO()
@@ -144,6 +147,64 @@ class CliPresentationTests(unittest.TestCase):
         self.assertIn("ปลอดภัย", rendered)
         self.assertIn("ข้อความ", rendered)
         self.assertIn("ต่อ", rendered)
+
+    def test_plain_help_routes_to_local_quick_menu_without_processing(self):
+        app = object.__new__(main.App)
+        with mock.patch.object(main.App, "cmd_help", return_value=("quick menu", False)) as help_mock:
+            reply, should_exit = main.App.handle(app, "help")
+        self.assertEqual((reply, should_exit), ("quick menu", False))
+        help_mock.assert_called_once_with()
+        self.assertIsNone(main._processing_hint("help"))
+        self.assertIsNone(main._processing_hint("help all"))
+
+    def test_help_defaults_to_compact_menu_and_keeps_full_reference_available(self):
+        quick, _ = main.App.cmd_help(None)
+        full, _ = main.App.cmd_help(None, "all")
+        self.assertIn("RCMB · เริ่มต้นเร็ว", quick)
+        self.assertIn("/help all", quick)
+        self.assertLess(len(quick), 500)
+        self.assertIn("/model-assets [scan <path>|findings]", full)
+        self.assertIn("/ข่าว [คำค้น]", full)
+
+    def test_wrapped_text_respects_a_narrow_terminal_width(self):
+        lines = main._wrap_terminal_line("Short phrases should wrap cleanly on a phone terminal.", 22)
+        self.assertGreater(len(lines), 1)
+        self.assertTrue(all(len(line) <= 22 for line in lines))
+
+    def test_startup_summary_is_compact_and_points_to_detailed_status(self):
+        context = {
+            "global": {"ok": True, "items": [{}] * 20, "from_cache": True},
+            "thailand": {"ok": True, "items": [{}]},
+            "layers": {
+                "selected": [{}] * 39,
+                "data_count": 27,
+                "error_count": 1,
+            },
+        }
+        status = osiris.startup_status(context)
+        self.assertIn("โลก 20 cache", status)
+        self.assertIn("แผนที่ 27/39", status)
+        self.assertIn("/osiris for details", status)
+        self.assertNotIn("fetched_at", status)
+        self.assertLess(len(status), 120)
+
+    def test_banner_uses_compact_lines_instead_of_fixed_width_borders(self):
+        stats = {
+            "owner": "พี่บอย",
+            "studio": "Motorboy Studio",
+            "knowledge": 4,
+            "skills": 2,
+            "memory": 20,
+            "learned_today": 1,
+            "unknown_today": 0,
+        }
+        output = io.StringIO()
+        with mock.patch.object(main.learner, "stats", return_value=stats), contextlib.redirect_stdout(output):
+            main.banner({})
+        rendered = output.getvalue()
+        self.assertIn("RCMB v2.0.0 · ULTRATHINK", rendered)
+        self.assertIn("help = เมนู", rendered)
+        self.assertNotIn("────────────────────", rendered)
 
     def test_public_ai_prompt_asks_for_concise_clarification_and_no_repetition(self):
         prompt = public_ai.SYSTEM_PROMPT.casefold()

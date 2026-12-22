@@ -293,7 +293,12 @@ def _run_finance_news_suite(db: dict, report: Report) -> None:
         before_messages = len(db["memory"].get("messages", []))
         reply, should_exit = app.handle("/ข่าว Thailand")
         alias_reply, alias_exit = app.handle("/news CPI")
-        help_reply, _ = app.handle("/help")
+        help_reply, _ = app.handle("/help all")
+        quick_help, _ = app.handle("help")
+        report.check("CLI: พิมพ์ help ตรง ๆ แล้วได้ quick help โดยไม่ค้น provider",
+                     "RCMB · เริ่มต้นเร็ว" in quick_help
+                     and "/help all" in quick_help
+                     and observed_queries == ["Thailand", "CPI"])
         report.check("คำสั่ง: /ข่าว ทำงานผ่าน command router", not should_exit and "Thailand CPI rises" in reply)
         report.check("คำสั่ง: /news เป็น alias และส่งคำค้นให้ตัวกรอง", not alias_exit and observed_queries == ["Thailand", "CPI"])
         report.check("คำสั่ง: แสดงแหล่งข่าว วันที่ และลิงก์ต้นทาง", all(value in reply for value in (
@@ -869,7 +874,7 @@ def _run_osiris_suite(db: dict, report: Report, temp_dir: str) -> None:
         command_reply, _ = app.handle("/osiris thailand")
         layer_reply, _ = app.handle("/osiris layers")
         answer_reply, _ = app.handle("สถานการณ์โลกวันนี้เป็นอย่างไร")
-        help_reply, _ = app.handle("/help")
+        help_reply, _ = app.handle("/help all")
         after_messages = len(db["memory"].get("messages", []))
         after_unknown = len(db["memory"].get("unknown_log", []))
     finally:
@@ -1264,7 +1269,7 @@ def _run_wikipedia_suite(temp_dir: str, report: Report) -> None:
             command_app.handle("/wiki sample subject")
             command_app.handle("/wiki refresh sample subject")
         calls = research_mock.call_args_list
-        help_reply, _ = command_app.handle("/help")
+        help_reply, _ = command_app.handle("/help all")
         report.check("Commands: /wiki และ /wiki refresh ใช้งานได้, ตั้ง force_refresh ถูกและ help บอกคำสั่ง",
                      len(calls) == 2
                      and calls[0].args[0] == "sample subject"
@@ -2489,7 +2494,7 @@ def _run_future_media_suite(temp_dir: str, report: Report) -> None:
         }):
             disabled_reply, _ = app.handle("/วาดรูป red motorcycle")
             channels_reply, _ = app.handle("/channels")
-            help_reply, _ = app.handle("/help")
+            help_reply, _ = app.handle("/help all")
         with mock.patch.object(public_image, "generate", return_value={
             "status": "done",
             "prompt": "red motorcycle, detailed digital illustration",
@@ -2923,7 +2928,7 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
         app = main_module.App(db, osiris_context=None)
 
         menu, exit_flag = app.handle("/ตั้งค่า")
-        help_text, _ = app.handle("/help")
+        help_text, _ = app.handle("/help all")
         report.check(
             "Command: /ตั้งค่า และ alias /settings เปิดเมนู; help แสดงคำสั่ง",
             not exit_flag
@@ -3521,7 +3526,7 @@ def _run_model_inventory_suite(db: dict, report: Report, temp_dir: str) -> None:
     report.check(
         "Help/registry: ลงทะเบียน /model-assets และอธิบายโหมด scan/findings",
         main_module.COMMANDS.get("model-assets") == main_module.App.cmd_model_assets
-        and "/model-assets [scan <path>|findings]" in app.cmd_help()[0],
+        and "/model-assets [scan <path>|findings]" in app.cmd_help("all")[0],
     )
 
 
@@ -4423,7 +4428,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         report.check("rm -rf / ถูกบล็อกพร้อมแนะนำคำสั่ง cleanup ที่จำกัดขอบเขต",
                      "🚫 บล็อก" in blocked_root_delete and "/cleanup" in blocked_root_delete)
         cleanup_preview_text = cleanup_app.handle("/cleanup")[0]
-        cleanup_help = cleanup_app.handle("/help")[0]
+        cleanup_help = cleanup_app.handle("/help all")[0]
         report.check("/cleanup แสดง preview และอยู่ใน help",
                      "knowledge.json.tmp" in cleanup_preview_text and "/cleanup" in cleanup_help)
         cleanup_reply = cleanup_app.handle("/cleanup ยืนยัน")[0]
@@ -4737,7 +4742,7 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         offline_repair_reply, _ = auto_app.handle("/offline repair dpkg was interrupted")
         offline_install_reply, _ = auto_app.handle("/offline install npm lodash")
         offline_review_reply, _ = auto_app.handle("/offline review " + review_dir)
-        offline_help_reply, _ = auto_app.handle("/help")
+        offline_help_reply, _ = auto_app.handle("/help all")
         thinking_menu, _ = auto_app.handle("/offline think")
         thinking_start, _ = auto_app.handle("/offline think start 3 selftest local sequence")
         thinking_hypothesis, _ = auto_app.handle("/offline think hypothesis local fixture is sufficient")

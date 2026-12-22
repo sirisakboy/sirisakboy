@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import getpass
 import os
+import shutil
 import sys
 import textwrap
 import unicodedata
@@ -271,20 +272,46 @@ def _paint_tone(text: str, tone: str) -> str:
     return paint(text)
 
 
+def _terminal_text_width() -> int:
+    """Choose a conservative text width for mobile and desktop terminals."""
+    try:
+        columns = shutil.get_terminal_size(fallback=(80, 24)).columns
+    except OSError:
+        columns = 80
+    return max(32, min(100, columns - 2))
+
+
+def _wrap_terminal_line(line: str, width: int) -> list[str]:
+    """Wrap prose to the terminal without splitting URLs or control sequences."""
+    safe_line = _safe_terminal_line(line)
+    if not safe_line.strip():
+        return [""]
+    return textwrap.wrap(
+        safe_line,
+        width=max(24, int(width)),
+        subsequent_indent="  ",
+        break_long_words=False,
+        break_on_hyphens=False,
+        replace_whitespace=True,
+        drop_whitespace=True,
+    ) or [safe_line]
+
+
 def ai_say(text: str) -> None:
-    """Show answers, work notes, evidence, and warnings as distinct color-coded blocks."""
+    """Render a compact chat-style reply with clear answer/evidence/warning labels."""
     sections = response_sections(text)
+    width = _terminal_text_width()
     for index, (label, body, section_tone) in enumerate(sections):
-        badge = {"red": "🔴", "yellow": "🟡", "green": "🟢"}.get(section_tone, "🟢")
-        say(Paint.gray("────────────────────"))
-        say(_paint_tone(f"RCMB ▸ {badge} {label}", section_tone))
+        badge = {"red": "⚠", "yellow": "ℹ", "green": "✓"}.get(section_tone, "✓")
+        say(_paint_tone(f"{badge} {label}", section_tone))
         for line in body.splitlines():
             if not line.strip():
                 say("")
                 continue
-            safe_line = _safe_terminal_line(line)
-            say(_paint_tone(safe_line, _response_line_tone(line, section_tone)))
-        say(Paint.gray("────────────────────"))
+            for wrapped_line in _wrap_terminal_line(line, width):
+                # Color the heading, not every sentence. This keeps long replies
+                # readable while preserving the warning/evidence distinction.
+                say(wrapped_line)
         if index + 1 < len(sections):
             say("")
 
@@ -295,6 +322,10 @@ def _processing_hint(text: str) -> str | None:
     if not value:
         return None
     if not value.startswith("/"):
+        if value.casefold() in {
+            "help", "help all", "commands", "commands all", "ช่วยเหลือ", "คำสั่ง", "คำสั่งทั้งหมด", "?",
+        }:
+            return None
         return "กำลังคิดคำตอบและตรวจแหล่งที่เปิดไว้ถ้าจำเป็น — ข้อความนี้ยังไม่ใช่คำตอบ"
 
     command, _, argument = value[1:].partition(" ")
@@ -321,33 +352,26 @@ def _processing_hint(text: str) -> str | None:
 
 
 def _processing_say(progress: str) -> None:
-    """Render pre-result status as its own yellow, framed block."""
-    border = Paint.yellow("────────────────────")
-    say(border)
-    say(Paint.yellow("RCMB ▸ 🟡 กำลังประมวลผล"))
-    say(Paint.yellow(_safe_terminal_line(progress)))
-    say(border)
+    """Render one unobtrusive status line before longer operations."""
+    line = "⏳ " + _safe_terminal_line(progress)
+    for wrapped_line in _wrap_terminal_line(line, _terminal_text_width()):
+        say(Paint.gray(wrapped_line))
 
 
 def banner(db: dict) -> None:
-    """หน้าจอต้อนรับ + สถิติ (ตามสเปก: ต้องมีบรรทัด === RCMB v2.0.0 ... ===)"""
+    """Show a compact, mobile-friendly session summary and a clear first action."""
     stats = learner.stats(db)
-    width = 56
     say("")
-    say(Paint.bold(C.APP_TITLE))
-    say(Paint.gray("─" * width))
-    say(f"  👤 เจ้าของ : {stats['owner']} — {stats['studio']}")
-    say(f"  🧠 ความรู้ : {Paint.green(str(stats['knowledge']))} เรื่อง"
-        f"   🛠️ สกิล: {Paint.green(str(stats['skills']))} อย่าง"
-        f"   💬 ความจำแชท: {stats['memory']}/{C.MAX_CHAT_MEMORY}")
-    say(f"  📅 วันนี้   : {C.thai_datetime(C.now())}")
-    say(f"  📈 วันนี้เรียนไปแล้ว {stats['learned_today']} เรื่อง"
-        f" | คำถามที่ยังตอบไม่ได้ {stats['unknown_today']} ข้อ")
-    if stats["knowledge"] == 0:
-        say(Paint.yellow("  💡 เริ่มต้น: พิมพ์ /สอน [หัวข้อ] = [ความรู้] เพื่อสอนผมเรื่องแรกครับ"))
-    else:
-        say(Paint.gray("  💡 พิมพ์ /help ดูคำสั่งทั้งหมด | /status ดูสถิติละเอียด"))
-    say(Paint.gray("─" * width))
+    say(Paint.bold("RCMB v2.0.0 · ULTRATHINK"))
+    say(f"{stats['owner']} · {stats['studio']}")
+    say(
+        f"ความรู้ {Paint.green(str(stats['knowledge']))} · "
+        f"สกิล {Paint.green(str(stats['skills']))} · "
+        f"แชต {stats['memory']}/{C.MAX_CHAT_MEMORY}"
+    )
+    say(f"วันนี้ {C.thai_datetime(C.now())}")
+    say(f"เรียนแล้ว {stats['learned_today']} · คำถามค้าง {stats['unknown_today']}")
+    say(Paint.gray("พิมพ์คำถามได้เลย · help = เมนู · /help all = คำสั่งทั้งหมด"))
     say("")
 
 
@@ -557,6 +581,13 @@ class App:
         if not text:
             return "", False
 
+        # Make the most common command discoverable without requiring a slash.
+        plain_command = " ".join(text.casefold().split())
+        if plain_command in {"help", "commands", "ช่วยเหลือ", "คำสั่ง", "?"}:
+            return self.cmd_help()[0], False
+        if plain_command in {"help all", "commands all", "คำสั่งทั้งหมด"}:
+            return self.cmd_help("all")[0], False
+
         # ---------- 1) คำสั่งขึ้นต้นด้วย / ----------
         if text.startswith("/"):
             return self.handle_command(text)
@@ -634,7 +665,21 @@ class App:
 
     # ---------------- คำสั่ง: /help ----------------
     def cmd_help(self, arg: str = "") -> tuple[str, bool]:
-        # จัดเป็นบล็อกคำสั่ง + คำอธิบาย (ไม่พยายามจัดคอลัมน์ เพราะฟอนต์ไทยกว้างไม่เท่ากัน)
+        mode = " ".join(str(arg or "").casefold().split())
+        if mode not in {"all", "full", "ทั้งหมด", "เต็ม", "commands"}:
+            return (
+                "RCMB · เริ่มต้นเร็ว\n"
+                "ถาม        พิมพ์คำถามได้เลย · /ถาม [คำถาม]\n"
+                "สอน        /สอน [หัวข้อ] = [ความรู้]\n"
+                "แปล        /translate [ข้อความ]\n"
+                "ค้นหา      /wiki [question] · /news [query]\n"
+                "สถานะ      /status · /ตั้งค่า\n"
+                "เครื่องมือ  /offline · /shell · /cleanup\n"
+                "คำสั่งทั้งหมด: /help all (หรือพิมพ์ help all)",
+                False,
+            )
+
+        # Full reference stays available on demand; keep the default view short.
         groups = [
             ("🧠 การเรียนรู้", [
                 ("/สอน [หัวข้อ] = [ความรู้]", "สอนความรู้ใหม่ (หัวข้อซ้ำ = อัปเดตของเดิม)"),
@@ -717,7 +762,7 @@ class App:
                 ("/ออก", "บันทึกแล้วออกจากโปรแกรม"),
             ]),
         ]
-        lines = ["=== คำสั่งทั้งหมดของ RCMB v2.0.0 ==="]
+        lines = ["RCMB · คำสั่งทั้งหมด", "พิมพ์ help หรือ /help เพื่อกลับหน้าเริ่มต้น"]
         for title, rows in groups:
             lines.append("")
             lines.append(title)
@@ -3770,9 +3815,9 @@ def _make_app(db: dict, *, offline_mode: bool = False) -> App:
 def run_cli(db: dict, *, offline_mode: bool = False) -> int:
     banner(db)
     if offline_mode:
-        say(Paint.gray("🖥️ Offline mode: ข้าม startup sync/filter, ปิด OSIRIS/web/providers และบล็อกคำสั่งที่ใช้ network"))
+        say(Paint.gray("Offline mode · ปิดแหล่งข้อมูลภายนอกและข้าม startup sync"))
     else:
-        say(Paint.gray("🌐 กำลังโหลด OSIRIS briefs และ public map layers สำหรับ session นี้..."))
+        say(Paint.gray("⏳ กำลังเตรียมข้อมูล session…"))
     app = _make_app(db, offline_mode=offline_mode)
     if not offline_mode:
         say(Paint.gray("  " + osiris.startup_status(app.osiris_context)))
