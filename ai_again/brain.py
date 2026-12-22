@@ -9,8 +9,8 @@ brain.py — สมองกลางของ RCMB (Central Brain)
   ก่อนค้นความจำ                   — วัน/เวลาจากระบบ และ brief ปัจจุบันที่ตรง intent
   ขั้น 2 ค้นความจำ (recall)         — ค้น knowledge + skills (หลายคำ, ให้คะแนน)
   ขั้น 3 ฐานพื้นฐาน / Motozmo (ซ่อมมอเตอร์ไซค์) — ตอบจากแหล่งที่เหมาะสม
-  ขั้น 4 AI Horde (ถ้า opt-in)       — วิเคราะห์คำถามปัจจุบันก่อนเว็บ; Google แสดงหลักฐานแยก
-  ขั้น 5 หาก AI ปิด/ใช้ไม่ได้        — Wikipedia / Google; ไม่ส่งประวัติ/ความจำและไม่บันทึกคำตอบ AI
+  ขั้น 4 Public AI (ถ้า opt-in)       — ใช้ประวัติในเครื่องช่วยเข้าใจ follow-up; search ได้เฉพาะข้อความรอบปัจจุบัน แล้วให้ AI วิเคราะห์ snippets/บริบทที่จำกัด
+  ขั้น 5 หากไม่มีผล/AI ปิด            — Wikipedia / Google ตามเงื่อนไข; ไม่ส่ง transcript เต็มและไม่ auto-learn คำตอบ AI
 
 หลักการที่ต้องยึด:
 - ไม่เดา ถ้าไม่พบ → แจ้งตรง ๆ และจด unknown โดยไม่ถามให้สอนอัตโนมัติ
@@ -36,6 +36,7 @@ import model_inventory
 import motozmo
 import osiris
 import public_ai
+import public_search
 import wikipedia_research
 
 # ---------------------------------------------------------------
@@ -65,6 +66,50 @@ _COMMAND_MARKERS = (
 
 # คำตอบรับสั้น ๆ ของเจ้าของ
 _ACK_WORDS = {"อืม", "เออ", "โอเค", "ok", "ได้", "จ้า", "จ้ะ", "ครับ", "ค่ะ", "嗯"}
+_FOLLOWUP_PREFIXES = (
+    "แล้ว", "และ", "มัน", "อันนี้", "อันนั้น", "เรื่องนี้", "แบบนี้", "ตัวนี้", "รุ่นนี้", "รุ่นนั้น",
+    "ยี่ห้อนี้", "คนนี้", "ต่ออีก", "ขยายความ", "ขอเพิ่ม", "หมายถึงอะไร", "เพราะอะไร",
+    "what about", "how about", "and then", "tell me more",
+)
+_FOLLOWUP_MARKERS = (
+    "เท่าไหร่", "เท่าไร", "ต่อจาก", "มัน", "อันนี้", "อันนั้น", "เรื่องนี้", "ตัวนี้", "รุ่นนี้",
+    "รุ่นนั้น", "ยี่ห้อนี้", "แบบนั้น", "แบบนี้", "นั่น", "อันดังกล่าว",
+)
+
+
+def resolve_followup_query(query: str, messages: object) -> tuple[str, bool]:
+    """Resolve follow-ups for local classification only; never use the result as a search query."""
+    current = wikipedia_research.sanitize_query(query)
+    if not wikipedia_research.is_safe_query(current):
+        return query, False
+    normalized = C.normalize(current)
+    if not normalized or len(normalized) > 100:
+        return current, False
+    english_followup = re.search(r"(?<![a-z0-9])(?:it|its|that|this|they|them|those)(?![a-z0-9])", normalized)
+    is_followup = normalized.startswith(tuple(C.normalize(item) for item in _FOLLOWUP_PREFIXES))
+    is_followup = is_followup or any(C.normalize(marker) in normalized for marker in _FOLLOWUP_MARKERS)
+    is_followup = is_followup or bool(english_followup)
+    if not is_followup or not isinstance(messages, list):
+        return current, False
+
+    for message in reversed(messages[-12:]):
+        if not isinstance(message, dict) or message.get("role") not in {"owner", "user"}:
+            continue
+        previous = wikipedia_research.sanitize_query(message.get("text", ""))
+        if not previous or not wikipedia_research.is_safe_query(previous):
+            continue
+        previous_normalized = C.normalize(previous)
+        if len(previous_normalized) < 4 or previous_normalized in {C.normalize(word) for word in _ACK_WORDS}:
+            continue
+        budget = min(100, wikipedia_research.MAX_QUERY_CHARS - len(current) - 3)
+        if budget < 12:
+            return current, False
+        context = C.one_line(previous, budget)
+        combined = wikipedia_research.sanitize_query(f"{context} — {current}")
+        if wikipedia_research.is_safe_query(combined):
+            return combined, True
+        return current, False
+    return current, False
 
 
 class Brain:
@@ -91,6 +136,180 @@ class Brain:
         self.online_public_ai = bool(online_public_ai)
         self.online_motozmo = bool(online_motozmo)
         self.last_thought: dict = {}
+
+    def _search_then_analyze(
+        self,
+        current_query: str,
+        *,
+        require_sources: bool = False,
+        context_messages: object = None,
+    ) -> dict:
+        """Search only the current turn; Public AI may also receive bounded, scrubbed context."""
+        allow_network = self.online_public_ai and public_ai.is_enabled()
+        if not allow_network:
+            return {
+                "keyless": {"status": "disabled"}, "google": None, "selected": None,
+                "sources": [], "source_records": [], "analysis": None, "generic": None,
+            }
+        try:
+            keyless = public_search.search(current_query, allow_network=allow_network)
+        except Exception:  # noqa: BLE001 — optional public search must not stop the assistant
+            keyless = {"status": "unavailable"}
+
+        selected = keyless if keyless.get("status") == "found" else None
+        google_result = None
+        source_rows = selected.get("results", []) if isinstance(selected, dict) else []
+        source_records = []
+        if not selected and keyless.get("status") not in {"unsafe_query", "disabled"} and self.online_google_search:
+            try:
+                google_result = google_search.search(current_query, allow_network=True)
+            except Exception:  # noqa: BLE001 — a configured Google fallback is optional
+                google_result = {"status": "unavailable", "error": "network_unavailable"}
+            if isinstance(google_result, dict) and google_result.get("status") == "found":
+                source_rows = [
+                    {
+                        **item,
+                        "snippet": item.get("content_excerpt") or item.get("snippet", ""),
+                        "provider": "Google Search",
+                    }
+                    for item in google_search._result_sources(google_result)
+                ]
+                if source_rows:
+                    selected = google_result
+
+        if not isinstance(source_rows, list):
+            source_rows = []
+        source_rows = source_rows[:public_ai.MAX_SEARCH_RESULTS]
+
+        if selected and source_rows:
+            try:
+                analysis = public_ai.analyze_search_results(
+                    current_query, source_rows, allow_network=allow_network,
+                    context_messages=context_messages,
+                )
+            except Exception:  # noqa: BLE001 — preserve citations if the model is unavailable
+                analysis = {"status": "unavailable"}
+        else:
+            analysis = None
+
+        if isinstance(selected, dict) and selected is keyless:
+            fetched_at = selected.get("fetched_at")
+            provider = selected.get("provider_label") or "Public Search"
+            source_records = [
+                {
+                    "id": f"public-search:{item.get('provider', 'public')}:{index}",
+                    "topic": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "snippet": item.get("snippet", ""),
+                    "source": provider,
+                    "time": fetched_at,
+                    "evidence_type": "public_search_snippet",
+                }
+                for index, item in enumerate(source_rows, 1) if isinstance(item, dict)
+            ]
+        elif selected is not None and google_result:
+            source_records = [
+                {
+                    "id": f"google-search:{index}",
+                    "topic": item.get("title", ""),
+                    "url": item.get("url", ""),
+                    "search_url": item.get("search_url", ""),
+                    "snippet": item.get("snippet", ""),
+                    "content_excerpt": item.get("content_excerpt", ""),
+                    "page_read_status": item.get("page_read_status", ""),
+                    "page_fetched_at": item.get("page_fetched_at", ""),
+                    "content_type": item.get("content_type", ""),
+                    "source": "Google Search",
+                    "time": google_result.get("fetched_at"),
+                    "evidence_type": "google_search_snippet",
+                }
+                for index, item in enumerate(source_rows, 1) if isinstance(item, dict)
+            ]
+
+        generic = None
+        if (
+            not selected and not require_sources
+            and keyless.get("status") not in {"unsafe_query", "disabled"}
+        ):
+            try:
+                # Preserve the old no-source fallback, but only after the keyless
+                # engines (and any explicitly enabled Google fallback) were tried.
+                generic = public_ai.ask(
+                    current_query, allow_network=allow_network, context_messages=context_messages,
+                )
+            except Exception:  # noqa: BLE001 — optional model must not stop the assistant
+                generic = {"status": "unavailable", "query": C.one_line(current_query, 120)}
+        return {
+            "keyless": keyless,
+            "google": google_result,
+            "selected": selected,
+            "sources": source_rows if selected else [],
+            "source_records": source_records,
+            "analysis": analysis,
+            "generic": generic,
+        }
+
+    @staticmethod
+    def _search_bundle_text(bundle: dict, current_query: str) -> str:
+        keyless = bundle.get("keyless")
+        google_result = bundle.get("google")
+        selected = bundle.get("selected")
+        if selected is not None and selected is keyless:
+            return public_search.format_result(keyless)
+        if selected is not None and selected is google_result:
+            records = bundle.get("source_records", [])
+            lines = ["🔎 ผลค้น Google Search — snippets/ข้อความคัดจากผลค้น; อ้างอิง [เลข] ด้านล่าง"]
+            for index, item in enumerate(records, 1):
+                if not isinstance(item, dict):
+                    continue
+                title = C.one_line(str(item.get("topic") or "ผลค้น Google"), 180)
+                evidence = C.one_line(str(item.get("content_excerpt") or item.get("snippet") or ""), 700)
+                url = str(item.get("url") or "")
+                if not evidence or not url:
+                    continue
+                lines.append(f"[{index}] {title}\n    {evidence}\n    {url}")
+            lines.append("ข้อความค้นอาจไม่ครบหรือล้าสมัย; เปิดต้นทางตรวจสอบก่อนใช้")
+            return "\n".join(lines)
+        parts = [public_search.format_result(keyless)]
+        if isinstance(google_result, dict) and google_result.get("status") not in {"not_configured", "disabled"}:
+            parts.append(google_search.format_result(google_result, current_query))
+        return "\n\n".join(part for part in parts if part)
+
+    def _answer_with_required_search(
+        self,
+        result: dict,
+        steps: list[str],
+        current_query: str,
+        context_messages: object,
+    ) -> dict:
+        """Require live evidence, searching only this turn; context is sent to Public AI only."""
+        steps.append("3) ค้น DuckDuckGo/Bing ด้วยข้อความรอบนี้เท่านั้น; ใช้ Google เฉพาะเมื่อเปิดและ no-key search ไม่มีผล")
+        bundle = self._search_then_analyze(
+            current_query, require_sources=True, context_messages=context_messages,
+        )
+        analysis = bundle.get("analysis")
+        source_text = self._search_bundle_text(bundle, current_query)
+        if isinstance(analysis, dict) and analysis.get("status") == "found":
+            steps.append("4) Public AI วิเคราะห์ snippets พร้อมเลขอ้างอิงและบริบท follow-up ที่กรอง/จำกัด; ไม่ส่ง transcript เต็ม")
+            result["reply"] = public_ai.format_search_analysis(analysis) + "\n\n" + source_text
+            result["sources"] = [{
+                "id": "public-ai:search-analysis",
+                "topic": current_query,
+                "source": "AI Horde public AI",
+                "model": analysis.get("model", ""),
+                "time": analysis.get("fetched_at"),
+                "evidence_type": "search_grounded_generated",
+            }] + bundle.get("source_records", [])
+        elif bundle.get("selected") is not None:
+            steps.append("4) พบผลค้นสดแต่ AI วิเคราะห์ไม่ได้ → แสดง snippets พร้อมแหล่งอ้างอิง โดยไม่เดาแทน")
+            result["reply"] = public_ai.format_search_analysis(analysis or {"status": "unavailable"}) + "\n\n" + source_text
+            result["sources"] = bundle.get("source_records", [])
+        else:
+            steps.append("4) ไม่พบผลค้นสดที่ใช้ยืนยัน → ไม่ใช้ AI แบบไม่มีแหล่งหรือข้อมูล cache ตอบแทน")
+            result["reply"] = "⚠️ ยังหาผลค้นสดที่ใช้ยืนยันไม่ได้ จึงไม่เดาคำตอบปัจจุบันครับ\n\n" + source_text
+        result["topic_hint"] = current_query
+        self.last_thought = result
+        return result
 
     # ==========================================================
     # ขั้น 1: เข้าใจเจตนา
@@ -303,13 +522,32 @@ class Brain:
             self.last_thought = result
             return result
 
-        # --- ราคาสด/อากาศ/ผู้ดำรงตำแหน่งต้องใช้แหล่งเฉพาะ ห้ามให้ brief ข่าวเก่ามาแทน ---
-        if wikipedia_research.requires_live_source(text):
-            steps.append("2) คำถามราคา/สภาพอากาศ/ผู้ดำรงตำแหน่ง → ต้องใช้แหล่งสดเฉพาะ; ไม่ใช้ snapshot, cache หรือคำสอนเก่า")
-            result["reply"] = wikipedia_research.format_result({"status": "volatile"}, text)
-            result["topic_hint"] = "ข้อมูลเปลี่ยนเร็ว"
-            self.last_thought = result
-            return result
+        # Resolve short follow-ups locally for classification only. This local-only
+        # expansion must never be used as a search-provider query; Public AI receives
+        # the current turn plus bounded, filtered history under its explicit opt-in.
+        public_ai_enabled = self.online_public_ai and public_ai.is_enabled()
+        current_query = text
+        contextual_query = current_query
+        history_context_used = False
+        history_messages = []
+        if public_ai_enabled:
+            history_messages = learner.recent_messages(self.db, count=public_ai.MAX_CHAT_CONTEXT_LOOKBACK)
+            contextual_query, history_context_used = resolve_followup_query(current_query, history_messages)
+            if history_context_used:
+                steps.append("2) ใช้ประวัติในเครื่องช่วยจำแนก follow-up; ส่ง excerpts ที่กรอง/จำกัดให้ Public AI เท่านั้น ไม่เติมลงคำค้นเว็บ")
+        public_ai_context = history_messages if history_context_used else []
+
+        # Current/volatile questions must use fresh search evidence; never answer
+        # them from old knowledge, startup snapshots, or query-only model guesses.
+        # Context may help local classification, but every external search gets current_query only.
+        if wikipedia_research.requires_live_source(contextual_query):
+            if not public_ai_enabled:
+                steps.append("2) คำถามราคา/อากาศ/ข่าวปัจจุบันต้องใช้แหล่งสด; ยังไม่ได้เปิด Public AI search จึงไม่เดาจากข้อมูลเก่า")
+                result["reply"] = wikipedia_research.format_result({"status": "volatile"}, text)
+                result["topic_hint"] = "ข้อมูลเปลี่ยนเร็ว"
+                self.last_thought = result
+                return result
+            return self._answer_with_required_search(result, steps, current_query, public_ai_context)
 
         # --- ข้อมูลสถานการณ์ปัจจุบันจาก OSIRIS ที่โหลดไว้ตอนเริ่ม session ---
         # ใช้เฉพาะคำถามเรื่องข่าว/เหตุการณ์ปัจจุบัน; ไม่ยิง API ตามคำถามและไม่เก็บคำตอบนี้ลง chat memory
@@ -329,7 +567,9 @@ class Brain:
             return result
 
         # --- ข้อมูลเปลี่ยนเร็วห้ามตอบจากสำเนา evergreen หรือคำสอนเก่า ---
-        if wikipedia_research.is_volatile_query(text):
+        if wikipedia_research.is_volatile_query(contextual_query):
+            if public_ai_enabled:
+                return self._answer_with_required_search(result, steps, current_query, public_ai_context)
             steps.append("2) ตรวจพบคำถามข้อมูลเปลี่ยนเร็ว → ไม่ใช้ความจำเก่าหรือ Wikipedia เป็นราคาปัจจุบัน")
             result["reply"] = wikipedia_research.format_result({"status": "volatile"}, text)
             result["topic_hint"] = "ข้อมูลเปลี่ยนเร็ว"
@@ -410,76 +650,82 @@ class Brain:
             if motozmo_status in {"not_found", "unavailable", "not_configured"}:
                 steps.append("2ค) Motozmo ไม่มีคู่มือที่ใช้ได้/ยังไม่พร้อม → ไปค้น Wikipedia ต่อ")
 
-        # --- AI Horde opt-in: วิเคราะห์ก่อนค้นเว็บ แล้วแสดง Google เป็นหลักฐานแยก ---
-        # Public AI is an explicit opt-in. Send only the current safe query; never chat history or owner memory.
-        # If the model answers, Google is queried afterward for separate evidence, not fed back to the model.
+        # --- Public AI opt-in: inspect local chat context, search first, then analyze snippets ---
         public_result = None
-        if not recall["found"] and self.online_public_ai:
-            steps.append("2ง) ไม่พบคำตอบในเครื่อง → ส่งคำถามปัจจุบันให้ AI Horde วิเคราะห์ก่อน (opt-in; ไม่ส่งประวัติ)")
+        public_search_bundle = None
+        presearched_google_result = None
+        if not recall["found"] and public_ai_enabled:
+            if history_context_used:
+                steps.append("3) Public AI อาจใช้ excerpts จากประวัติที่กรอง/จำกัด; search engines รับเฉพาะข้อความรอบนี้ ไม่ใช่คำค้นที่ขยายจากประวัติ")
+            steps.append("4) ค้น DuckDuckGo แบบไม่ใช้ key → Bing RSS ด้วยข้อความรอบนี้เท่านั้น; ถ้าไม่พบและเปิด Google ไว้จึงใช้ Google fallback")
             try:
-                public_result = public_ai.ask(text, allow_network=self.online_public_ai)
-            except Exception:  # noqa: BLE001 — optional provider must not stop the assistant
-                public_result = {"status": "unavailable", "query": C.one_line(text, 120)}
-            if isinstance(public_result, dict) and public_result.get("status") == "found":
-                steps.append("3) AI Horde ตอบแล้ว → ค้น Google ต่อเพื่อแสดงแหล่งข้อมูลประกอบแยกต่างหาก")
-                try:
-                    google_result = google_search.search(
-                        text,
-                        allow_network=self.online_google_search,
-                    )
-                except Exception:  # noqa: BLE001 — Google is supplemental; keep the model answer
-                    google_result = {"status": "unavailable", "error": "network_unavailable"}
-
-                google_sources = []
-                if google_result.get("status") == "found":
-                    learning = google_search.save_to_knowledge(self.db, google_result)
-                    google_result["learning_status"] = learning.get("status")
-                    google_sources = [
-                        {
-                            "id": f"google-search:{index}",
-                            "topic": citation.get("title", ""),
-                            "url": citation.get("url", ""),
-                            "search_url": citation.get("search_url", ""),
-                            "snippet": citation.get("snippet", ""),
-                            "content_excerpt": citation.get("content_excerpt", ""),
-                            "page_read_status": citation.get("page_read_status", ""),
-                            "page_fetched_at": citation.get("page_fetched_at", ""),
-                            "content_type": citation.get("content_type", ""),
-                            "source": "Google Search",
-                            "time": google_result.get("fetched_at"),
-                        }
-                        for index, citation in enumerate(google_search._result_sources(google_result), 1)
-                    ]
-                    steps.append("4) Google ส่ง snippets/ข้อความหน้าเว็บพร้อม citations; ไม่ได้ให้โมเดลตรวจยืนยันคำตอบอัตโนมัติ")
-                else:
-                    steps.append(f"4) Google ใช้เสริมไม่ได้ ({google_result.get('status', 'unavailable')}); คงคำตอบ AI พร้อมคำเตือน")
-
-                result["reply"] = (
-                    public_ai.format_result(public_result)
-                    + "\n\n🔎 Google Search — แหล่งข้อมูลประกอบแยกจากคำตอบ AI "
-                    "(ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน)\n"
-                    + google_search.format_result(google_result, text)
+                public_search_bundle = self._search_then_analyze(
+                    current_query, context_messages=public_ai_context,
                 )
-                result["sources"] = [{
-                    "id": "public-ai:ai-horde",
-                    "topic": "AI-generated analysis (unverified)",
-                    "source": "AI Horde public AI",
-                    "model": public_result.get("model", ""),
-                    "time": public_result.get("fetched_at"),
-                    "evidence_type": "generated_unverified",
-                    "citations": [],
-                }] + google_sources
-                result["topic_hint"] = public_result.get("query", C.one_line(text, 50))
+            except Exception:  # noqa: BLE001 — optional public search must not stop the assistant
+                public_search_bundle = {
+                    "keyless": {"status": "unavailable"}, "google": None, "selected": None,
+                    "sources": [], "source_records": [], "analysis": None, "generic": None,
+                }
+            presearched_google_result = public_search_bundle.get("google")
+            keyless_result = public_search_bundle.get("keyless") or {"status": "unavailable"}
+            selected_search = public_search_bundle.get("selected")
+            analysis = public_search_bundle.get("analysis")
+            generic = public_search_bundle.get("generic")
+            public_result = analysis if isinstance(analysis, dict) else generic
+
+            if keyless_result.get("status") == "unsafe_query":
+                steps.append("5) คำค้นหรือบริบทไม่ผ่าน privacy guard → ไม่ส่งไป search engine หรือ Public AI")
+                result["reply"] = public_search.format_result(keyless_result)
+                result["topic_hint"] = "unsafe search query"
                 self.last_thought = result
                 return result
+
+            if selected_search is not None:
+                source_text = self._search_bundle_text(public_search_bundle, current_query)
+                if isinstance(analysis, dict) and analysis.get("status") == "found":
+                    steps.append("5) ค้นเสร็จแล้วให้ Public AI วิเคราะห์ snippets พร้อมเลขอ้างอิงและบริบท follow-up ที่กรอง/จำกัด; ไม่ส่ง transcript เต็ม")
+                    result["reply"] = public_ai.format_search_analysis(analysis) + "\n\n" + source_text
+                    result["sources"] = [{
+                        "id": "public-ai:search-analysis",
+                        "topic": current_query,
+                        "source": "AI Horde public AI",
+                        "model": analysis.get("model", ""),
+                        "time": analysis.get("fetched_at"),
+                        "evidence_type": "search_grounded_generated",
+                    }] + public_search_bundle.get("source_records", [])
+                else:
+                    steps.append("5) มี snippets แต่ Public AI วิเคราะห์ไม่ได้ → แสดงผลค้นพร้อม citation โดยไม่เดา")
+                    result["reply"] = public_ai.format_search_analysis(analysis or {"status": "unavailable"}) + "\n\n" + source_text
+                    result["sources"] = public_search_bundle.get("source_records", [])
+                result["topic_hint"] = current_query
+                self.last_thought = result
+                return result
+
+            if isinstance(generic, dict) and generic.get("status") == "found":
+                steps.append("5) ไม่มี snippets ที่ใช้ได้ → ใช้ Public AI แบบไม่มีหลักฐานเฉพาะหลังจากลองค้นแล้ว")
+                result["reply"] = public_ai.format_result(generic) + "\n\n" + self._search_bundle_text(public_search_bundle, current_query)
+                result["sources"] = [{
+                    "id": "public-ai:ai-horde",
+                    "topic": current_query,
+                    "source": "AI Horde public AI",
+                    "model": generic.get("model", ""),
+                    "time": generic.get("fetched_at"),
+                    "evidence_type": "generated_unverified",
+                    "citations": [],
+                }]
+                result["topic_hint"] = current_query
+                self.last_thought = result
+                return result
+
             if isinstance(public_result, dict) and public_result.get("status") not in {"disabled", "unsafe_query"}:
-                steps.append("2ง) AI Horde ตอบไม่ได้ในครั้งนี้ → ดำเนินต่อด้วย Wikipedia/Google")
+                steps.append("5) ค้น/วิเคราะห์ไม่สำเร็จ → ดำเนินต่อด้วย Wikipedia และ Google fallback ตามการตั้งค่า")
 
         # --- ค้น Wikipedia แบบไม่ใช้ API key เมื่อยังไม่พบคำตอบคงที่ ---
         wiki_result = None
         if not recall["found"]:
             wiki_result = wikipedia_research.research(
-                text,
+                current_query,
                 allow_network=self.online_research,
             )
             wiki_status = wiki_result.get("status") if isinstance(wiki_result, dict) else None
@@ -524,12 +770,18 @@ class Brain:
 
         # --- ขั้น 3: Google API แล้วอ่านข้อความจากหน้าเว็บผลค้นได้ไม่เกิน 2 หน้า ---
         if not recall["found"]:
-            google_result = google_search.search(
-                text,
-                allow_network=self.online_google_search,
-            )
+            google_result = presearched_google_result
+            if google_result is None:
+                google_result = google_search.search(
+                    current_query,
+                    allow_network=self.online_google_search,
+                )
             if google_result.get("status") == "found":
-                learning = google_search.save_to_knowledge(self.db, google_result)
+                learning = (
+                    {"status": "not_saved_public_ai_search"}
+                    if public_search_bundle is not None
+                    else google_search.save_to_knowledge(self.db, google_result)
+                )
                 google_result["learning_status"] = learning.get("status")
                 if learning.get("status") == "manual_preserved":
                     item = learning.get("item") or {}

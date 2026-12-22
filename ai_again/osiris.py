@@ -4,13 +4,15 @@
 World briefs use OSIRIS's documented, read-only Streamable HTTP MCP endpoint;
 public map feeds use a bounded allowlist of fixed read-only routes on the same
 origin. Briefs keep a separate 48-hour cache and stale scopes are hidden and
-retried until a valid replacement can atomically take their place. Map-layer
-summaries are loaded once per session and never enter persistent AI memory.
+retried until a valid replacement can atomically take their place. Startup map
+summaries remain in memory only. An explicit ``/osiris`` refresh may keep one
+owner-only raw snapshot and one short-lived analysis digest under ``.cache``.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
+import ipaddress
 import json
 import math
 import os
@@ -49,6 +51,15 @@ OSIRIS_CACHE_PATH = os.path.abspath(
     os.environ.get("AI_AGAIN_OSIRIS_CACHE")
     or os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "osiris_briefs.json")
 )
+OSIRIS_RAW_SNAPSHOT_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "osiris", "raw_snapshot.json")
+)
+OSIRIS_ANALYSIS_PATH = os.path.abspath(
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache", "osiris", "latest_analysis.json")
+)
+OSIRIS_RAW_SNAPSHOT_MAX_BYTES = 128 * 1024 * 1024
+OSIRIS_ANALYSIS_MAX_AGE = timedelta(hours=24)
+OSIRIS_ANALYSIS_MAX_BYTES = 64 * 1024
 OSIRIS_RETRY_INITIAL_SECONDS = 5.0
 OSIRIS_RETRY_MAX_SECONDS = 300.0
 WORLD_BRIEF_LIMIT = 20
@@ -254,6 +265,7 @@ _ERROR_LABELS = {
     "http_503": "OSIRIS ยังไม่พร้อม (503)",
 }
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_IP_ADDRESS_TOKEN_RE = re.compile(r"\[[0-9A-Fa-f:.]+\]|[0-9A-Fa-f:.]+")
 _CACHE_LOCK = threading.RLock()
 
 
@@ -1296,22 +1308,31 @@ def fetch_selected_layers(
     transport: Callable[[str, float], object] | None = None,
     now: datetime | float | int | None = None,
     sleep_fn: Callable[[float], object] = time.sleep,
+    include_raw: bool = False,
 ) -> dict:
-    """Load the public feeds selected by the OSIRIS map share URL once per session.
+    """Load the public feeds selected by the OSIRIS map share URL.
 
     Data feeds are fetched in parallel from fixed, read-only routes on the
     OSIRIS origin. Visual modifiers are explicitly classified rather than
-    mistaken for independent data sources. Layer snapshots stay in memory only;
-    unlike global/Thailand briefs, they never use persistent cache or learning.
+    mistaken for independent data sources. Raw response objects are returned
+    only when explicitly requested by the on-demand ``/osiris`` workflow.
     """
     current = _as_utc_datetime(now)
     fetched_at = _utc_stamp(current)
+    raw_routes: dict[str, object] = {}
+    raw_routes_lock = threading.Lock()
     try:
         selected = selected_public_layers(map_url)
     except OsirisError as exc:
-        return {"status": "error", "error": exc.code, "selected": [], "results": [], "fetched_at": fetched_at}
+        result = {"status": "error", "error": exc.code, "selected": [], "results": [], "fetched_at": fetched_at}
+        if include_raw:
+            result["raw_routes"] = raw_routes
+        return result
     if not selected:
-        return {"status": "empty", "error": None, "selected": [], "results": [], "fetched_at": fetched_at}
+        result = {"status": "empty", "error": None, "selected": [], "results": [], "fetched_at": fetched_at}
+        if include_raw:
+            result["raw_routes"] = raw_routes
+        return result
 
     selected_set = set(selected)
     results_by_key: dict[str, dict] = {}
@@ -1332,7 +1353,13 @@ def fetch_selected_layers(
                 results_by_key[key] = _layer_entry(key, "unsupported", "", error=exc.code, fetched_at=fetched_at)
 
     def request_json(url: str, timeout: float = PUBLIC_LAYER_TIMEOUT_SECONDS) -> object:
-        return _request_layer_json(url, transport, sleep_fn, timeout=timeout)
+        payload = _request_layer_json(url, transport, sleep_fn, timeout=timeout)
+        if include_raw:
+            parts = urlsplit(url)
+            route = parts.path + (f"?{parts.query}" if parts.query else "")
+            with raw_routes_lock:
+                raw_routes[route] = payload
+        return payload
 
     def load_job(job: str) -> object:
         job_timeout = _LAYER_JOB_TIMEOUTS.get(job, PUBLIC_LAYER_TIMEOUT_SECONDS)
@@ -1439,7 +1466,7 @@ def fetch_selected_layers(
     visual_count = sum(item.get("state") == "visual_only" for item in results)
     derived_count = sum(item.get("state") == "derived_only" for item in results)
     gated_count = sum(item.get("state") == "gated" for item in results)
-    return {
+    snapshot = {
         "status": "partial" if error_count else "loaded",
         "error": None,
         "selected": selected,
@@ -1451,6 +1478,30 @@ def fetch_selected_layers(
         "error_count": error_count,
         "fetched_at": fetched_at,
     }
+    if include_raw:
+        snapshot["raw_routes"] = dict(raw_routes)
+    return snapshot
+
+
+def fetch_all_public_layers(
+    transport: Callable[[str, float], object] | None = None,
+    now: datetime | float | int | None = None,
+    sleep_fn: Callable[[float], object] = time.sleep,
+) -> dict:
+    """Refresh all 39 registered map-layer keys and retain successful raw feeds.
+
+    The registry has fewer distinct network routes than keys: related keys
+    share payloads, while visual/derived keys have no independent API. This
+    always uses the fixed 39-key registry, not a narrower user share URL.
+    """
+    map_url = f"{OSIRIS_ORIGIN}/?{urlencode({'layers': ','.join(PUBLIC_LAYER_KEYS)})}"
+    return fetch_selected_layers(
+        map_url=map_url,
+        transport=transport,
+        now=now,
+        sleep_fn=sleep_fn,
+        include_raw=True,
+    )
 
 
 def _sanitize_item(value: object) -> dict | None:
@@ -1471,6 +1522,424 @@ def _sanitize_item(value: object) -> dict | None:
         "excerpt": _clean_text(value.get("excerpt"), MAX_EXCERPT_CHARS),
         "url": _safe_https_url(value.get("url")),
     }
+
+
+_THAILAND_POLYGON = (
+    (97.35, 20.45), (98.20, 20.45), (99.10, 20.55), (100.15, 20.45),
+    (100.75, 19.80), (101.20, 18.70), (102.10, 17.65), (103.10, 18.05),
+    (104.25, 18.35), (105.60, 17.80), (105.60, 15.80), (104.85, 14.70),
+    (104.10, 13.45), (103.05, 13.05), (102.55, 12.35), (102.20, 11.60),
+    (101.15, 12.10), (100.50, 11.70), (99.95, 10.50), (100.05, 9.30),
+    (100.55, 7.95), (100.40, 6.95), (100.05, 6.00), (99.70, 5.60),
+    (99.15, 6.20), (98.55, 7.45), (97.45, 8.35), (97.90, 9.80),
+    (98.25, 12.00), (98.05, 14.50), (97.60, 16.50), (97.40, 18.50),
+)
+_THAILAND_LOCATION_MARKERS = (
+    "thailand", "ประเทศไทย", "ไทย", "กรุงเทพ", "bangkok", "chiang mai", "เชียงใหม่",
+    "phuket", "ภูเก็ต", "chonburi", "ชลบุรี", "pattaya", "พัทยา", "rayong", "ระยอง",
+    "khon kaen", "ขอนแก่น", "nakhon ratchasima", "korat", "โคราช", "songkhla", "สงขลา",
+    "hat yai", "หาดใหญ่", "chiang rai", "เชียงราย", "ayutthaya", "อยุธยา", "nonthaburi", "นนทบุรี",
+    "samut prakan", "สมุทรปราการ",
+)
+_THAILAND_LOCATION_FIELDS = (
+    "country", "country_name", "country_code", "countryCode", "iso2", "iso3", "place",
+    "location", "area", "city", "province", "region", "destination", "landing_points",
+)
+_TECHNICIAN_CONTEXT_LAYERS = {
+    "earthquakes", "fires", "weather", "global_incidents", "cf_outages", "cf_attacks",
+    "malware", "cyber_attacks",
+}
+_TECHNICIAN_TERMS = (
+    "motorcycle", "motorcycles", "motorbike", "motorbikes", "scooter", "mechanic", "technician",
+    "workshop", "garage", "repair", "maintenance", "vehicle", "vehicles", "automotive", "engine",
+    "traffic", "road", "roads", "highway", "bridge", "transport", "transit", "bus", "truck",
+    "fuel", "gasoline", "diesel", "petrol", "oil", "battery", "batteries", "electricity", "power",
+    "outage", "grid", "factory", "industrial", "machinery", "equipment", "infrastructure", "accident",
+    "collision", "flood", "flooding", "storm", "rain", "earthquake", "fire", "wildfire", "smoke",
+    "hazard", "warning", "utility", "utilities", "internet", "telecom", "cyber", "malware", "port",
+    "ports", "ship", "vessel", "nuclear", "reactor", "cable", "substation", "blackout", "closure",
+    "pollution", "air quality", "heatwave", "heat", "มอเตอร์ไซค์", "รถจักรยานยนต์", "ช่าง", "ซ่อม",
+    "อู่", "รถ", "ขนส่ง", "จราจร", "ถนน", "น้ำมัน", "ไฟฟ้า", "ไฟดับ", "แบตเตอรี่", "เครื่องยนต์",
+    "อะไหล่", "โรงงาน", "อุตสาหกรรม", "น้ำท่วม", "พายุ", "ฝน", "แผ่นดินไหว", "ไฟไหม้", "สะพาน",
+    "สาธารณูปโภค", "โครงสร้างพื้นฐาน", "อุบัติเหตุ", "ภัย", "เตือนภัย", "อินเทอร์เน็ต", "โทรคมนาคม",
+    "ท่าเรือ", "เรือ", "โรงไฟฟ้า", "เตาปฏิกรณ์",
+)
+_ROUTE_RECORD_FIELDS = {
+    "/api/transit": (("feeds", "transit"),),
+    "/api/earthquakes": (("earthquakes", "earthquakes"),),
+    "/api/earthquakes/mexico": (("earthquakes", "earthquakes"),),
+    "/api/news": (("news", "alert_pins"),),
+    "/api/fires": (("fires", "fires"),),
+    "/api/weather": (("events", "weather"),),
+    "/data/submarine-cables.json": (("features", "cables"),),
+    "/api/flights": (
+        ("commercial_flights", "flights"), ("private_flights", "private"),
+        ("private_jets", "jets"), ("military_flights", "military"),
+    ),
+    "/api/maritime": (("ships", "maritime"), ("ports", "maritime"), ("chokepoints", "maritime")),
+    "/api/satellites": (("satellites", "satellites"),),
+    "/api/cctv": (("cameras", "cctv"),),
+    "/api/live-news": (("feeds", "live_news"),),
+    "/api/infrastructure": (("infrastructure", "infrastructure"),),
+    "/api/gdelt": (("events", "global_incidents"),),
+    "/api/gdelt-events": (("events", "gdelt_events"),),
+    "/api/malware": (("threats", "malware"),),
+    "/api/cyber-attacks": (("indicators", "cyber_attacks"),),
+    "/api/cloudflare-radar": (("outages", "cf_outages"), ("attack_origins", "cf_attacks")),
+}
+_AI_COLOR_LABELS = (("🟢", "ปกติ"), ("🟡", "เฝ้าระวัง"), ("🔴", "เร่งด่วน"))
+
+
+def _nested_text(value: object, limit: int = 240, depth: int = 0) -> str:
+    """Extract a small, human-readable label from common feed location objects."""
+    if depth > 2:
+        return ""
+    if isinstance(value, str):
+        return _clean_text(value, limit)
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return _clean_text(str(value), limit)
+    if isinstance(value, list):
+        parts = [_nested_text(item, limit, depth + 1) for item in value[:8]]
+        return _clean_text(" · ".join(part for part in parts if part), limit)
+    if isinstance(value, dict):
+        preferred = (
+            "label", "name", "title", "city", "province", "region", "country_name", "country",
+            "code", "area", "location", "destination", "landing_points", "type", "status",
+        )
+        parts = [_nested_text(value[key], limit, depth + 1) for key in preferred if key in value]
+        return _clean_text(" · ".join(part for part in parts if part), limit)
+    return ""
+
+
+def _record_view(record: dict) -> dict:
+    properties = record.get("properties")
+    view = dict(properties) if isinstance(properties, dict) else dict(record)
+    for key in (
+        "lat", "lng", "lon", "latitude", "longitude", "coords", "coordinates", "geometry",
+        "timestamp", "time", "date", "published", "source", "provider",
+    ):
+        if key in record and key not in view:
+            view[key] = record[key]
+    return view
+
+
+def _coordinate_number(value: object) -> float | None:
+    number = _number(value)
+    if number is not None:
+        return number
+    if isinstance(value, str) and len(value) <= 24:
+        try:
+            number = float(value.strip())
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+    return None
+
+
+def _record_coordinates(record: dict) -> tuple[float, float] | None:
+    view = _record_view(record)
+    lat = next((_coordinate_number(view.get(key)) for key in ("lat", "latitude") if _coordinate_number(view.get(key)) is not None), None)
+    lng = next((_coordinate_number(view.get(key)) for key in ("lng", "lon", "longitude") if _coordinate_number(view.get(key)) is not None), None)
+    if lat is not None and lng is not None and abs(lat) <= 90 and abs(lng) <= 180:
+        return lat, lng
+    coords = view.get("coords")
+    if isinstance(coords, list) and len(coords) >= 2:
+        # OSIRIS /api/news uses [latitude, longitude] for its resolved pin.
+        lat, lng = _coordinate_number(coords[0]), _coordinate_number(coords[1])
+        if lat is not None and lng is not None and abs(lat) <= 90 and abs(lng) <= 180:
+            return lat, lng
+    geometry = view.get("geometry")
+    if isinstance(geometry, dict):
+        coords = geometry.get("coordinates")
+        if isinstance(coords, list) and len(coords) >= 2:
+            # GeoJSON point coordinates are [longitude, latitude].
+            lng, lat = _coordinate_number(coords[0]), _coordinate_number(coords[1])
+            if lat is not None and lng is not None and abs(lat) <= 90 and abs(lng) <= 180:
+                return lat, lng
+    coordinates = view.get("coordinates")
+    if isinstance(coordinates, list) and len(coordinates) >= 2:
+        lng, lat = _coordinate_number(coordinates[0]), _coordinate_number(coordinates[1])
+        if lat is not None and lng is not None and abs(lat) <= 90 and abs(lng) <= 180:
+            return lat, lng
+    return None
+
+
+def _point_in_thailand(lat: float, lng: float) -> bool:
+    """Approximate the Thailand outline for records that have coordinates only."""
+    inside = False
+    previous = _THAILAND_POLYGON[-1]
+    for current in _THAILAND_POLYGON:
+        x1, y1 = previous
+        x2, y2 = current
+        if (y1 > lat) != (y2 > lat):
+            cross_lng = (x2 - x1) * (lat - y1) / (y2 - y1) + x1
+            if lng < cross_lng:
+                inside = not inside
+        previous = current
+    return inside
+
+
+def _record_is_in_thailand(record: dict) -> bool:
+    view = _record_view(record)
+    country_code = _nested_text(
+        next((view[key] for key in ("country_code", "countryCode", "iso2", "iso3", "country") if key in view), ""), 32,
+    ).casefold().strip()
+    if country_code in {"th", "tha", "thailand", "ประเทศไทย"}:
+        return True
+    location_text = " ".join(
+        _nested_text(view[key], 240) for key in _THAILAND_LOCATION_FIELDS if key in view
+    ).casefold()
+    if any(marker in location_text for marker in _THAILAND_LOCATION_MARKERS):
+        return True
+    coords = _record_coordinates(record)
+    return bool(coords and _point_in_thailand(*coords))
+
+
+def _record_is_technician_relevant(layer: str, record: dict) -> bool:
+    if layer in _TECHNICIAN_CONTEXT_LAYERS:
+        return True
+    view = _record_view(record)
+    relevant_fields = (
+        "title", "name", "description", "summary", "event", "eventName", "type", "category",
+        "event_type", "severity", "alert", "cause", "status", "place", "location", "area",
+        "city", "province", "region", "destination", "road", "facility", "source", "provider",
+        "notice", "impact", "mission", "landing_points",
+    )
+    text = " ".join(_nested_text(view[key], 320) for key in relevant_fields if key in view).casefold()
+    for term in _TECHNICIAN_TERMS:
+        if any(0x0E00 <= ord(char) <= 0x0E7F for char in term):
+            if term in text:
+                return True
+        elif re.search(rf"(?<![a-z0-9]){re.escape(term)}(?![a-z0-9])", text):
+            return True
+    return False
+
+
+def _redact_ip_tokens(text: str) -> str:
+    """Remove IPv4/IPv6 literals even when embedded in labels or punctuation."""
+    def replace(match: re.Match[str]) -> str:
+        token = match.group(0)
+        host = token[1:-1] if token.startswith("[") and token.endswith("]") else token
+        candidates = [host]
+        if host.startswith(":"):
+            candidates.append(host[1:])
+        # Accept the common IPv4:port spelling, but retain no part of the host.
+        candidates.extend(
+            candidate.rsplit(":", 1)[0]
+            for candidate in tuple(candidates)
+            if candidate.count(":") == 1 and "." in candidate
+        )
+        for candidate in candidates:
+            try:
+                ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            return "[address omitted]"
+        return token
+
+    return _IP_ADDRESS_TOKEN_RE.sub(replace, text)
+
+
+def _redact_number_groups(text: str) -> str:
+    tokens = text.split()
+    output = []
+    index = 0
+    while index < len(tokens):
+        token = tokens[index]
+        if not any(char.isdigit() for char in token) or any(char.isalpha() for char in token):
+            output.append(token)
+            index += 1
+            continue
+        end = index
+        digit_count = 0
+        while end < len(tokens) and any(char.isdigit() for char in tokens[end]) and not any(char.isalpha() for char in tokens[end]):
+            digit_count += sum(char.isdigit() for char in tokens[end])
+            end += 1
+        if digit_count >= 8:
+            output.append("[number omitted]")
+        else:
+            output.extend(tokens[index:end])
+        index = end
+    return " ".join(output)
+
+
+def _safe_ai_text(value: object, limit: int) -> str:
+    text = _nested_text(value, limit)
+    if "@" in text:
+        return "[contact omitted]"
+    lowered = text.casefold()
+    for marker in ("https://", "http://", "www."):
+        index = lowered.find(marker)
+        if index >= 0:
+            text = text[:index] + "[link omitted]"
+            break
+    return _redact_number_groups(_redact_ip_tokens(text))[:limit]
+
+
+def _normalise_osiris_record(layer: str, record: dict) -> dict:
+    view = _record_view(record)
+    title = ""
+    for key in ("title", "name", "description", "summary", "eventName", "cause", "event_type", "type"):
+        if key in view:
+            title = _safe_ai_text(view[key], 200)
+            if title:
+                break
+    place = ""
+    for key in ("place", "location", "area", "city", "province", "region", "country_name", "country", "destination", "landing_points"):
+        if key in view:
+            place = _safe_ai_text(view[key], 180)
+            if place:
+                break
+    source = ""
+    for key in ("source_name", "source", "provider"):
+        if key in view:
+            source = _safe_ai_text(view[key], 100)
+            if source:
+                break
+    published = ""
+    for key in ("published", "date", "time", "timestamp", "sent", "start"):
+        if key in view:
+            published = _safe_ai_text(view[key], 48)
+            if published:
+                break
+    category = ""
+    for key in ("category", "type", "event_type", "severity", "alert", "status"):
+        if key in view:
+            category = _safe_ai_text(view[key], 80)
+            if category:
+                break
+    details = {}
+    detail_fields = (
+        "magnitude", "depth", "confidence", "frp", "severity", "alert", "event_type", "category",
+        "status", "cause", "impact", "scope", "ongoing", "road", "facility", "notice", "vehiclesAtProbe",
+        "reactors", "capacityMW", "temperature", "wind", "rain", "power", "outage", "share", "level",
+    )
+    for key in detail_fields:
+        value = view.get(key)
+        valid_value = isinstance(value, (str, int, bool)) or (isinstance(value, float) and math.isfinite(value))
+        if valid_value:
+            safe_value = ("true" if value else "false") if isinstance(value, bool) else _safe_ai_text(value, 120)
+            if safe_value:
+                details[key] = safe_value
+    item = {
+        "layer": layer,
+        "title": title or f"{PUBLIC_LAYER_LABELS.get(layer, layer)} record",
+        "place": place,
+        "published": published,
+        "source": source,
+        "category": category,
+        "details": details,
+    }
+    coords = _record_coordinates(record)
+    if coords:
+        item["coordinates"] = {"lat": round(coords[0], 3), "lng": round(coords[1], 3)}
+    return item
+
+
+def _route_records(route: str, payload: object):
+    if not isinstance(payload, dict):
+        return
+    path = urlsplit(route).path
+    fields = _ROUTE_RECORD_FIELDS.get(path, ())
+    root = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(root, dict):
+        return
+    for field, layer in fields:
+        records = root.get(field)
+        if isinstance(records, list):
+            for record in records:
+                if isinstance(record, dict):
+                    yield layer, record
+
+
+def filter_thailand_technician_data(snapshot: object) -> dict:
+    """Filter raw route payloads to Thai events that can matter to a technician.
+
+    Only a small, allowlisted set of normalized fields leaves this function;
+    URLs, personal contact fields, raw payloads and unrelated global records
+    are excluded. Coordinate-only country matching uses an approximate outline.
+    """
+    snapshot = snapshot if isinstance(snapshot, dict) else {}
+    routes = snapshot.get("raw_routes") if isinstance(snapshot.get("raw_routes"), dict) else snapshot
+    routes = routes if isinstance(routes, dict) else {}
+    items: list[dict] = []
+    seen: set[str] = set()
+    considered = thailand_count = 0
+    for route, payload in routes.items():
+        if not isinstance(route, str):
+            continue
+        for layer, record in _route_records(route, payload) or ():
+            considered += 1
+            if not _record_is_in_thailand(record):
+                continue
+            thailand_count += 1
+            if not _record_is_technician_relevant(layer, record):
+                continue
+            item = _normalise_osiris_record(layer, record)
+            identity = json.dumps(item, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if identity in seen:
+                continue
+            seen.add(identity)
+            items.append(item)
+    results = snapshot.get("results") if isinstance(snapshot.get("results"), list) else []
+    failed_layers = [
+        _clean_text(entry.get("key"), 48)
+        for entry in results
+        if isinstance(entry, dict) and entry.get("state") in {"error", "unsupported"}
+    ]
+    return {
+        "scope": "Thailand",
+        "audience": "vehicle/workshop service technician",
+        "fetched_at": _clean_text(snapshot.get("fetched_at"), 32),
+        "fetch_status": _clean_text(snapshot.get("status"), 16) or "unknown",
+        "available_route_count": len(routes),
+        "failed_layers": failed_layers,
+        "considered_count": considered,
+        "thailand_count": thailand_count,
+        "filtered_count": len(items),
+        "items": items,
+    }
+
+
+def format_osiris_color_report(answer: object) -> str:
+    """Reduce an AI completion to three short, fixed traffic-light lines."""
+    values: dict[str, str] = {}
+    emoji_colors = {"🟢": "green", "🟡": "yellow", "🔴": "red"}
+    aliases = {
+        "green": {"ปกติ", "green", "normal"},
+        "yellow": {"เฝ้าระวัง", "yellow", "watch", "caution"},
+        "red": {"เร่งด่วน", "red", "urgent"},
+    }
+    for raw_line in str(answer or "")[:4000].splitlines():
+        line = _clean_text(raw_line, 400).lstrip("-*• ").strip().strip("`")
+        if not line:
+            continue
+        color = ""
+        for emoji, candidate in emoji_colors.items():
+            if line.startswith(emoji):
+                color = candidate
+                line = line[len(emoji):].strip()
+                break
+        body = line
+        for delimiter in (":", "：", "—", "-"):
+            if delimiter not in line:
+                continue
+            label, _separator, remainder = line.partition(delimiter)
+            cleaned_label = label.strip().strip("*").casefold()
+            if color or any(cleaned_label in names for names in aliases.values()):
+                if not color:
+                    color = next((key for key, names in aliases.items() if cleaned_label in names), "")
+                body = remainder.strip()
+                break
+        if color and color not in values:
+            values[color] = _clean_text(body, 180) or "ไม่มีรายการที่ระบุได้"
+    if not values:
+        fallback = "AI ยังไม่ส่งคำตอบรูปแบบสามสีที่คาดไว้"
+        values = {"green": fallback, "yellow": fallback, "red": fallback}
+    lines = []
+    for color, (emoji, label) in zip(("green", "yellow", "red"), _AI_COLOR_LABELS):
+        lines.append(f"{emoji} {label}: {values.get(color, 'ไม่มีรายการที่ระบุได้')}")
+    return chr(10).join(lines)
 
 
 def _extract_tool_data(result: object) -> dict:
@@ -1605,6 +2074,136 @@ def _parse_utc_stamp(value: object) -> datetime | None:
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError):
         return None
+
+
+def _write_private_json(
+    path: str | os.PathLike[str],
+    payload: object,
+    max_bytes: int,
+) -> dict:
+    """Write owner-only JSON atomically; a size/write failure preserves the old file."""
+    temporary: str | None = None
+    try:
+        target = os.path.abspath(os.path.expanduser(os.fspath(path)))
+        parent = os.path.dirname(target)
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+        with _CACHE_LOCK:
+            descriptor, temporary = tempfile.mkstemp(prefix=".osiris-", suffix=".tmp", dir=parent)
+            if hasattr(os, "fchmod"):
+                try:
+                    os.fchmod(descriptor, 0o600)
+                except OSError:
+                    os.close(descriptor)
+                    raise
+            size = 0
+            encoder = json.JSONEncoder(
+                ensure_ascii=False, allow_nan=False, separators=(",", ":"), sort_keys=True,
+            )
+            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+                for chunk in encoder.iterencode(payload):
+                    size += len(chunk.encode("utf-8"))
+                    if size + 1 > max_bytes:
+                        raise OverflowError
+                    handle.write(chunk)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, target)
+            temporary = None
+            return {"ok": True, "path": target, "size_bytes": size + 1}
+    except OverflowError:
+        return {"ok": False, "error": "too_large"}
+    except (OSError, TypeError, ValueError):
+        return {"ok": False, "error": "write_failed"}
+    finally:
+        if temporary:
+            try:
+                os.unlink(temporary)
+            except OSError:
+                pass
+
+
+def save_raw_snapshot(snapshot: object, path: str | os.PathLike[str] | None = None) -> dict:
+    """Persist the latest raw feed responses locally without formatting/displaying them."""
+    if not isinstance(snapshot, dict) or not isinstance(snapshot.get("raw_routes"), dict):
+        return {"ok": False, "error": "invalid_snapshot"}
+    results = snapshot.get("results") if isinstance(snapshot.get("results"), list) else []
+    selected = snapshot.get("selected") if isinstance(snapshot.get("selected"), list) else []
+    payload = {
+        "version": 1,
+        "fetched_at": _clean_text(snapshot.get("fetched_at"), 32) or _utc_stamp(),
+        "layer_keys": [_clean_text(key, 48) for key in selected if isinstance(key, str)],
+        "route_payloads": snapshot["raw_routes"],
+        "layer_status": [
+            {
+                "key": _clean_text(item.get("key"), 48),
+                "state": _clean_text(item.get("state"), 24),
+                "error": _clean_text(item.get("error"), 48) if item.get("error") else None,
+            }
+            for item in results if isinstance(item, dict)
+        ],
+    }
+    return _write_private_json(path or OSIRIS_RAW_SNAPSHOT_PATH, payload, OSIRIS_RAW_SNAPSHOT_MAX_BYTES)
+
+
+def save_osiris_analysis(report: object, path: str | os.PathLike[str] | None = None) -> dict:
+    """Keep only the latest compact AI report, separately from knowledge/chat memory."""
+    if not isinstance(report, dict):
+        return {"ok": False, "error": "invalid_report"}
+    fetched_at = _parse_utc_stamp(report.get("fetched_at"))
+    status = report.get("status")
+    if fetched_at is None or not isinstance(status, str):
+        return {"ok": False, "error": "invalid_report"}
+    answer = format_osiris_color_report(report.get("answer")) if status == "found" else ""
+    payload = {
+        "version": 1,
+        "fetched_at": _utc_stamp(fetched_at),
+        "status": _clean_text(status, 24),
+        "filtered_count": report.get("filtered_count") if isinstance(report.get("filtered_count"), int) else 0,
+        "route_count": report.get("route_count") if isinstance(report.get("route_count"), int) else 0,
+        "model": _clean_text(report.get("model"), 160),
+        "answer": answer,
+    }
+    return _write_private_json(path or OSIRIS_ANALYSIS_PATH, payload, OSIRIS_ANALYSIS_MAX_BYTES)
+
+
+def load_osiris_analysis(
+    path: str | os.PathLike[str] | None = None,
+    now: datetime | float | int | None = None,
+) -> dict | None:
+    """Load a validated latest analysis only while it is at most 24 hours old."""
+    target = path or OSIRIS_ANALYSIS_PATH
+    try:
+        if os.path.getsize(target) > OSIRIS_ANALYSIS_MAX_BYTES:
+            return None
+        with open(target, "r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return None
+    fetched_at = _parse_utc_stamp(payload.get("fetched_at"))
+    if fetched_at is None:
+        return None
+    age = _as_utc_datetime(now) - fetched_at
+    if age < timedelta(0) or age > OSIRIS_ANALYSIS_MAX_AGE:
+        return None
+    status = payload.get("status")
+    if not isinstance(status, str):
+        return None
+    answer = payload.get("answer") if isinstance(payload.get("answer"), str) else ""
+    return {
+        "fetched_at": _utc_stamp(fetched_at),
+        "status": _clean_text(status, 24),
+        "filtered_count": payload.get("filtered_count") if isinstance(payload.get("filtered_count"), int) else 0,
+        "route_count": payload.get("route_count") if isinstance(payload.get("route_count"), int) else 0,
+        "model": _clean_text(payload.get("model"), 160),
+        "answer": format_osiris_color_report(answer) if answer else "",
+    }
 
 
 def _empty_cache() -> dict:
@@ -1856,11 +2455,12 @@ def fetch_session_snapshot(
     retry_interval_seconds: float = OSIRIS_RETRY_INITIAL_SECONDS,
     sleep_fn: Callable[[float], object] = time.sleep,
 ) -> dict:
-    """Build the single in-memory OSIRIS session context at App startup.
+    """Build the in-memory OSIRIS session context at App startup.
 
-    Brief scopes retain their independent 48-hour cache/retry policy. The
-    selected map-layer feeds are fetched once for this session and never enter
-    persistent cache, learner knowledge, or chat memory.
+    Brief scopes retain their independent 48-hour cache/retry policy. Startup
+    map-layer summaries are fetched for the configured selection and are not
+    persisted or learned. The separate, explicit bare ``/osiris`` workflow
+    refreshes the full registry and handles its local raw/analysis files.
     """
     with concurrent.futures.ThreadPoolExecutor(max_workers=2, thread_name_prefix="osiris-startup") as pool:
         brief_future = pool.submit(
@@ -1905,9 +2505,9 @@ def _error_label(code: object) -> str:
 
 
 def startup_status(context: object) -> str:
-    """Return a one-line session summary; detailed diagnostics stay in /osiris."""
+    """Return a compact session summary with explicit refresh/detail commands."""
     if not isinstance(context, dict):
-        return "🌐 OSIRIS · ไม่มี snapshot · /osiris status"
+        return "🌐 OSIRIS · ไม่มี snapshot · /osiris refresh"
 
     parts: list[str] = []
     for key, label in (("global", "โลก"), ("thailand", "ไทย")):
@@ -1938,7 +2538,7 @@ def startup_status(context: object) -> str:
                 layer_label += f" · {errors} ปัญหา"
             parts.append(layer_label)
 
-    return "🌐 OSIRIS · " + " · ".join(parts) + " · /osiris for details"
+    return "🌐 OSIRIS · " + " · ".join(parts) + " · /osiris refresh · /osiris layers"
 
 
 def _format_layer_snapshot(snapshot: object, item_limit: int = 2) -> list[str]:
@@ -1951,7 +2551,7 @@ def _format_layer_snapshot(snapshot: object, item_limit: int = 2) -> list[str]:
     selected = snapshot.get("selected") if isinstance(snapshot.get("selected"), list) else []
     lines = [
         f"🗺 OSIRIS selected public map layers — {len(selected)} keys | session load {stamp} UTC",
-        "   Snapshot ครั้งเดียวตอนเริ่มโปรแกรม; ไม่ลง brief cache, knowledge หรือ chat memory.",
+        "   Snapshot จาก startup หรือ /osiris refresh; raw แสดงเฉพาะไฟล์ local ซ่อน และไม่ลง knowledge/chat memory.",
     ]
     state_labels = {
         "loaded": "โหลดแล้ว",
