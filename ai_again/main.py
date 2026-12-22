@@ -23,12 +23,15 @@ main.py — จุดเริ่มต้นของ RCMB v2.0.0 (Entry + CLI 
 
 from __future__ import annotations
 
+import _thread
 import argparse
 import getpass
 import os
 import shutil
 import sys
 import textwrap
+import threading
+import time
 import unicodedata
 import warnings
 
@@ -55,6 +58,9 @@ import storage
 import user_settings
 import wikipedia_research
 from tools import agent_translator, aws_translator, log_filter, session_startup, translation_db, translation_store
+
+# Hard per-turn boundary: one user message and one displayed response.
+MAX_TURN_CHARS = 1_100
 
 # ---------------------------------------------------------------
 # สีในเทอร์มินัล (ปิดอัตโนมัติถ้าเทอร์มินัลไม่รองรับ/Windows)
@@ -115,6 +121,7 @@ def _response_line_tone(line: str, fallback: str) -> str:
 
 
 _SOURCE_HEADING_PREFIXES = (
+    "🔎 ผลค้น ",
     "🔎 Google Search —",
     "🔎 สรุปสั้นจาก Google Search",
     "🔎 พบข้อความนำจาก Wikipedia",
@@ -230,6 +237,26 @@ def response_sections(text: str) -> list[tuple[str, str, str]]:
     if not any(line.strip() for line in lines):
         return []
 
+    traffic_light_tones = {"🟢": "green", "🟡": "yellow", "🔴": "red"}
+    if any(line.lstrip().startswith(tuple(traffic_light_tones)) for line in lines):
+        sections = []
+        for line in lines:
+            value = line.strip()
+            if not value:
+                continue
+            marker = next((emoji for emoji in traffic_light_tones if value.startswith(emoji)), None)
+            if marker:
+                rest = value[len(marker):].strip()
+                label, separator, body = rest.partition(":")
+                if not separator:
+                    label, separator, body = rest.partition("：")
+                sections.append((label.strip() or "สถานะ", body.strip() if separator else rest, traffic_light_tones[marker]))
+            elif _is_warning_line(value):
+                sections.append(("คำเตือน · ตรวจสอบก่อนใช้", value, "red"))
+            else:
+                sections.append(("สถานะ OSIRIS", value, "yellow"))
+        return sections
+
     thought_heading = next(
         (index for index, line in enumerate(lines) if "ULTRATHINK — บันทึกการคิด" in line),
         None,
@@ -267,6 +294,22 @@ def _safe_terminal_line(line: str) -> str:
     return "".join(safe)
 
 
+def _input_limit_message() -> str:
+    return f"ข้อความยาวเกิน {MAX_TURN_CHARS:,} ตัวอักษรต่อหนึ่งครั้งครับพี่ — กรุณาย่อแล้วส่งใหม่"
+
+
+def _limit_response_chars(text: object, limit: int = MAX_TURN_CHARS) -> str:
+    """Keep one user-facing response within its hard character budget."""
+    value = str(text or "")
+    limit = max(0, int(limit))
+    if len(value) <= limit:
+        return value
+    marker = f"\n… คำตอบถูกตัดที่ {limit:,} ตัวอักษร"
+    if limit <= len(marker):
+        return value[:limit]
+    return value[:limit - len(marker)].rstrip() + marker
+
+
 def _paint_tone(text: str, tone: str) -> str:
     paint = {"red": Paint.red, "yellow": Paint.yellow, "green": Paint.green}.get(tone, Paint.green)
     return paint(text)
@@ -299,7 +342,7 @@ def _wrap_terminal_line(line: str, width: int) -> list[str]:
 
 def ai_say(text: str) -> None:
     """Render a compact chat-style reply with clear answer/evidence/warning labels."""
-    sections = response_sections(text)
+    sections = response_sections(_limit_response_chars(text))
     width = _terminal_text_width()
     for index, (label, body, section_tone) in enumerate(sections):
         badge = {"red": "⚠", "yellow": "ℹ", "green": "✓"}.get(section_tone, "✓")
@@ -333,6 +376,8 @@ def _processing_hint(text: str) -> str | None:
     argument = argument.strip()
     if command in {"คิด", "think", "why"} and argument:
         return "กำลังสรุปขั้นตอนก่อนคำตอบ"
+    if command in {"osiris", "world", "สถานการณ์"} and argument.casefold() in {"", "refresh", "รีเฟรช", "full", "ครบชุด"}:
+        return "กำลังรีเฟรช OSIRIS ทั้ง registry และคัดข้อมูลไทย/งานช่าง — raw จะเก็บในเครื่องเท่านั้น"
     if command in {"shell", "run", "รัน"} and argument.casefold().startswith("auto "):
         return "กำลังตรวจแผน read-only และข้อจำกัดความปลอดภัยก่อนเริ่มงาน"
     if command in {"วาดรูป", "draw"} and argument:
@@ -356,6 +401,256 @@ def _processing_say(progress: str) -> None:
     line = "⏳ " + _safe_terminal_line(progress)
     for wrapped_line in _wrap_terminal_line(line, _terminal_text_width()):
         say(Paint.gray(wrapped_line))
+
+
+class _BusyTurnMonitor:
+    """Lock terminal input during a turn, animate status, and reserve lowercase q to cancel."""
+
+    _SPINNER_FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+    _POLL_SECONDS = 0.08
+
+    def __init__(self, progress: str | None, *, stdin=None, stdout=None):
+        self._stdin = sys.stdin if stdin is None else stdin
+        if stdout is None:
+            default_stdout = sys.stdout
+            self._stdout = (
+                default_stdout
+                if self._stream_is_tty(default_stdout) or not self._stream_is_tty(sys.stderr)
+                else sys.stderr
+            )
+        else:
+            self._stdout = stdout
+        self._has_progress = bool(progress)
+        self._status = _safe_terminal_line(progress or "กำลังประมวลผล")
+        if len(self._status) > 48:
+            self._status = self._status[:47].rstrip() + "…"
+
+        self._stop = threading.Event()
+        self._cancel_requested = threading.Event()
+        self._rejected_send = threading.Event()
+        self._output_lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+        self._keyboard_mode: str | None = None
+        self._keyboard_active = False
+        self._rendered = False
+        self._typed_characters = 0
+        self._fd: int | None = None
+        self._termios = None
+        self._saved_termios = None
+        self._windows_console = None
+
+    @staticmethod
+    def _stream_is_tty(stream) -> bool:
+        try:
+            return bool(stream.isatty())
+        except (AttributeError, OSError, ValueError):
+            return False
+
+    @property
+    def cancelled(self) -> bool:
+        return self._cancel_requested.is_set()
+
+    @property
+    def rejected_send(self) -> bool:
+        return self._rejected_send.is_set()
+
+    def _enable_busy_input(self) -> bool:
+        if not self._stream_is_tty(self._stdin):
+            return False
+        try:
+            self._fd = self._stdin.fileno()
+        except (AttributeError, OSError, ValueError):
+            return False
+
+        if os.name == "nt":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                kernel32 = ctypes.windll.kernel32
+                kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+                kernel32.GetStdHandle.restype = wintypes.HANDLE
+                kernel32.GetConsoleMode.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+                kernel32.GetConsoleMode.restype = wintypes.BOOL
+                kernel32.SetConsoleMode.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel32.SetConsoleMode.restype = wintypes.BOOL
+                handle = kernel32.GetStdHandle(wintypes.DWORD(-10).value)
+                mode = wintypes.DWORD()
+                if not handle or not kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+                    return False
+                self._windows_console = (kernel32, handle, mode.value)
+                # Turn off line buffering, echo, and Ctrl+C signal handling while busy.
+                if not kernel32.SetConsoleMode(handle, mode.value & ~0x0007):
+                    self._windows_console = None
+                    return False
+                self._keyboard_mode = "windows"
+                self._keyboard_active = True
+                return True
+            except (AttributeError, OSError, ImportError, TypeError, ValueError):
+                return False
+
+        try:
+            import termios
+            import tty
+
+            saved = termios.tcgetattr(self._fd)
+            termios.tcflush(self._fd, termios.TCIFLUSH)
+            tty.setraw(self._fd, termios.TCSANOW)
+            self._termios = termios
+            self._saved_termios = saved
+            self._keyboard_mode = "posix"
+            self._keyboard_active = True
+            return True
+        except Exception:  # noqa: BLE001 — raw terminal input is an optional platform feature
+            return False
+
+    def __enter__(self):
+        try:
+            self._enable_busy_input()
+        except Exception:  # noqa: BLE001 — terminal input support must not break the CLI
+            self._keyboard_active = False
+            self._keyboard_mode = None
+        if not self._keyboard_active and self._has_progress and self._stream_is_tty(self._stdout):
+            suffix = " · ส่งไม่ได้ · q หยุด" if self._keyboard_active else " · ส่งไม่ได้"
+            line = "⏳ " + self._status + suffix
+            self._stdout.write(Paint.gray(line) + "\n")
+            self._stdout.flush()
+        return self
+
+    def start(self) -> None:
+        """Start the non-blocking key watcher and spinner after entering the context."""
+        if not self._keyboard_active or self._thread is not None:
+            return
+        if self._has_progress and self._stream_is_tty(self._stdout):
+            self._render_status(0)
+        self._thread = threading.Thread(target=self._watch_input, name="rcmb-busy-input", daemon=True)
+        try:
+            self._thread.start()
+        except Exception:
+            self._thread = None
+            self._restore_busy_input()
+            raise
+
+    def __exit__(self, exc_type, exc, traceback) -> bool:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+        self._restore_busy_input()
+        if self._rendered:
+            with self._output_lock:
+                try:
+                    self._stdout.write("\r\x1b[2K")
+                    self._stdout.flush()
+                except (OSError, ValueError):
+                    pass
+        return False
+
+    def _restore_busy_input(self) -> None:
+        if self._keyboard_mode == "posix" and self._fd is not None and self._termios is not None:
+            try:
+                self._termios.tcflush(self._fd, self._termios.TCIFLUSH)
+            except (OSError, ValueError):
+                pass
+            try:
+                self._termios.tcsetattr(self._fd, self._termios.TCSADRAIN, self._saved_termios)
+            except (OSError, ValueError):
+                pass
+        elif self._keyboard_mode == "windows" and self._windows_console is not None:
+            kernel32, handle, mode = self._windows_console
+            try:
+                kernel32.SetConsoleMode(handle, mode)
+            except (OSError, ValueError):
+                pass
+        self._keyboard_mode = None
+        self._keyboard_active = False
+
+    def _read_key(self, timeout: float):
+        if self._keyboard_mode == "windows":
+            try:
+                import msvcrt
+            except ImportError:
+                return None
+            deadline = time.monotonic() + timeout
+            while not self._stop.is_set():
+                if msvcrt.kbhit():
+                    key = msvcrt.getwch()
+                    if key in ("\x00", "\xe0") and msvcrt.kbhit():
+                        msvcrt.getwch()  # consume the second byte of an extended key
+                        return None
+                    return key
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._stop.wait(min(0.02, remaining)):
+                    return None
+            return None
+
+        if self._keyboard_mode == "posix" and self._fd is not None:
+            import select
+
+            try:
+                readable, _, _ = select.select([self._fd], [], [], timeout)
+                return os.read(self._fd, 1) if readable else None
+            except (OSError, ValueError):
+                return None
+        return None
+
+    @staticmethod
+    def _is_text_key(key) -> bool:
+        if isinstance(key, bytes):
+            return bool(key) and key[0] >= 0x20 and key[0] != 0x7F
+        return isinstance(key, str) and len(key) == 1 and key.isprintable()
+
+    def _handle_busy_key(self, key) -> None:
+        if key in (b"q", "q"):
+            self._cancel_requested.set()
+            self._stop.set()
+            _thread.interrupt_main()
+            return
+        if key in (b"\r", b"\n", "\r", "\n"):
+            if self._typed_characters:
+                self._rejected_send.set()
+                self._typed_characters = 0
+                self._render_status(0)
+            return
+        if key in (b"\x08", b"\x7f", "\x08", "\x7f"):
+            self._typed_characters = max(0, self._typed_characters - 1)
+            return
+        if self._is_text_key(key):
+            self._typed_characters += 1
+
+    def _render_status(self, frame_index: int) -> None:
+        if not self._stream_is_tty(self._stdout):
+            return
+        frame = self._SPINNER_FRAMES[frame_index % len(self._SPINNER_FRAMES)]
+        if self.rejected_send:
+            line = f"{frame} กำลังทำงาน · ข้อความไม่ได้ส่ง · q หยุด"
+        else:
+            line = f"{frame} {self._status} · ส่งไม่ได้ · q หยุด"
+        width = _terminal_text_width()
+        if len(line) > width:
+            line = line[:max(1, width - 1)].rstrip() + "…"
+        with self._output_lock:
+            try:
+                self._stdout.write("\r\x1b[2K" + Paint.gray(line))
+                self._stdout.flush()
+                self._rendered = True
+            except (OSError, ValueError):
+                pass
+
+    def _watch_input(self) -> None:
+        frame_index = 0
+        started = time.monotonic()
+        next_frame = started if self._has_progress else started + 0.16
+        while not self._stop.is_set():
+            key = self._read_key(self._POLL_SECONDS)
+            if key is not None:
+                self._handle_busy_key(key)
+                if self._stop.is_set():
+                    return
+            now = time.monotonic()
+            if now >= next_frame:
+                self._render_status(frame_index)
+                frame_index += 1
+                next_frame = now + 0.12
 
 
 def banner(db: dict) -> None:
@@ -578,6 +873,8 @@ class App:
         คืน (ข้อความตอบ, ควรออกจากโปรแกรมไหม)
         """
         text = str(raw or "").strip()
+        if len(text) > MAX_TURN_CHARS:
+            return _input_limit_message(), False
         if not text:
             return "", False
 
@@ -602,10 +899,10 @@ class App:
         if choice is not None:
             picked = self.brain.pick_choice(choice)
             if picked:
-                reply = picked["answer"] + (
+                reply = _limit_response_chars(picked["answer"] + (
                     f"\n\n   (จากที่พี่สอนผมเมื่อ {C.thai_date(picked.get('time'))} "
                     f"— {C.age_text(picked.get('time'))})"
-                )
+                ))
                 self.remember_turn(text, reply)
                 return reply, False
 
@@ -617,7 +914,7 @@ class App:
 
         # ---------- 5) เข้าสมอง (ULTRATHINK) ----------
         thought = self.brain.think(text)
-        reply = thought["reply"]
+        reply = _limit_response_chars(thought["reply"])
 
         # OSIRIS material is a temporary session context, never chat/learner memory.
         if thought.get("session_context"):
@@ -675,6 +972,8 @@ class App:
                 "ค้นหา      /wiki [question] · /news [query]\n"
                 "สถานะ      /status · /ตั้งค่า\n"
                 "เครื่องมือ  /offline · /shell · /cleanup\n"
+                "ขีดจำกัด    ข้อความ/คำตอบไม่เกิน 1,100 ตัวอักษรต่อครั้ง\n"
+                "ระหว่างงาน  รับเฉพาะ q ตัวเล็กเพื่อหยุดฉุกเฉิน\n"
                 "คำสั่งทั้งหมด: /help all (หรือพิมพ์ help all)",
                 False,
             )
@@ -697,7 +996,7 @@ class App:
                 ("/ตั้งค่า", "ดูสถานะ; เปิด/ปิดแหล่ง; ตั้ง/ล้าง keys ด้วย prompt ซ่อนการพิมพ์ เช่น /ตั้งค่า ตั้ง google-key"),
                 ("Google Search", "อ่าน title/snippet และข้อความจากหน้า HTTPS ผลค้นไม่เกิน 2 หน้า พร้อม citations; บันทึกผล evergreen อัตโนมัติเมื่อเปิดใช้"),
                 ("Motozmo (opt-in)", "ค้นคู่มือซ่อมมอเตอร์ไซค์ผ่าน local MCP เมื่อไม่พบความรู้เจ้าของ; อ้างลิงก์และไม่บันทึกเป็นคำสอน"),
-                ("AI สาธารณะ (opt-in)", "แชต/เนื้อเพลงผ่าน AI Horde; ปิดเป็นค่าเริ่มต้น, ส่งข้อความไปบริการ/worker ภายนอก และไม่บันทึกคำตอบ"),
+                ("AI สาธารณะ (opt-in)", "ค้นด้วยข้อความรอบปัจจุบันเท่านั้น; ให้ AI Horde วิเคราะห์ snippets และ follow-up อาจส่งประวัติที่กรองแล้วสูงสุด 4 ข้อความให้ AI เท่านั้น"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
                 ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
                 ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
@@ -716,8 +1015,10 @@ class App:
                 ("/news [คำค้น]", "คำสั่งภาษาอังกฤษแทน /ข่าว; ไม่บันทึกข่าวลงคลังความจำ"),
             ]),
             ("🌐 สถานการณ์โลก/ไทย (OSIRIS)", [
-                ("/osiris [global|thailand|layers]", "ดู brief และชั้นข้อมูลที่เลือก; brief cache แยกอายุไม่เกิน 48 ชม.; ไม่บันทึกลงความจำ"),
-                ("/world", "alias สำหรับดู snapshot OSIRIS ทั้งโลก ไทย และ map layers"),
+                ("/osiris", "รีเฟรช 39 layer keys, เก็บ raw ใน .cache แบบ local-only, คัดไทย/งานช่าง แล้ววิเคราะห์ 3 สีเมื่อเปิด public-ai"),
+                ("/osiris [global|thailand|layers]", "ดู brief/session snapshot ที่โหลดไว้; brief cache แยกอายุไม่เกิน 48 ชม."),
+                ("/osiris memory", "ดูบทวิเคราะห์ล่าสุดที่จำไว้ในเครื่อง (ไม่เกิน 24 ชม.; ไม่เข้า knowledge/chat)"),
+                ("/world", "alias สำหรับรีเฟรช OSIRIS แบบครบชุดเหมือน /osiris"),
             ]),
             ("🔎 การค้นความจำ", [
                 ("/ถาม [คำถาม]", "บังคับค้นคลังความรู้ (ไม่เดา)"),
@@ -1300,9 +1601,97 @@ class App:
 
     # ---------------- คำสั่ง: /osiris ----------------
     def cmd_osiris(self, arg: str = "") -> tuple[str, bool]:
-        """แสดง snapshot OSIRIS ที่โหลดไว้แล้วตอนเริ่ม App โดยไม่ยิง API ซ้ำ"""
+        """Bare /osiris refreshes all registered feeds; scoped forms show the startup snapshot."""
         topic = arg.strip().casefold()
-        if topic in ("", "all", "both", "ทั้งหมด"):
+        if topic in {"memory", "remember", "จำ", "ล่าสุด"}:
+            saved = osiris.load_osiris_analysis()
+            if saved is None:
+                return "🟡 ยังไม่มีบทวิเคราะห์ OSIRIS ที่บันทึกไว้และยังไม่หมดอายุ (24 ชม.) ครับ", False
+            if saved.get("status") != "found" or not saved.get("answer"):
+                return (
+                    f"🟡 รอบล่าสุดยังไม่มีบทวิเคราะห์จาก AI ที่ใช้ได้ · สถานะ {saved.get('status', 'unknown')} "
+                    f"· UTC {saved.get('fetched_at', 'ไม่ทราบ')} ครับ",
+                    False,
+                )
+            return (
+                f"🧠 OSIRIS memory · {saved.get('filtered_count', 0)} รายการ · UTC {saved.get('fetched_at', '')}\n"
+                f"{saved['answer']}",
+                False,
+            )
+
+        if topic in {"", "refresh", "รีเฟรช", "full", "ครบชุด"}:
+            if self.offline_mode:
+                return "🔴 ปิด /osiris refresh ในโหมด --offline เพื่อไม่เรียก OSIRIS หรือ AI ภายนอกครับ", False
+            try:
+                snapshot = osiris.fetch_all_public_layers()
+            except Exception:  # noqa: BLE001 — optional OSIRIS refresh must not take down the CLI
+                return "🔴 รีเฟรช OSIRIS ไม่สำเร็จครับ; ไม่มีข้อมูลดิบแสดงหรือส่งต่อ", False
+
+            raw_saved = osiris.save_raw_snapshot(snapshot)
+            if not raw_saved.get("ok"):
+                error = raw_saved.get("error")
+                message = {
+                    "too_large": "snapshot เกินขนาดไฟล์ที่อนุญาต",
+                    "invalid_snapshot": "snapshot ไม่สมบูรณ์",
+                    "write_failed": "เขียนไฟล์ local ไม่สำเร็จ",
+                }.get(error, "บันทึก snapshot local ไม่สำเร็จ")
+                return f"🔴 {message}; จึงยังไม่ส่งข้อมูลให้ AI ครับ", False
+
+            filtered = osiris.filter_thailand_technician_data(snapshot)
+            if not isinstance(self.osiris_context, dict):
+                self.osiris_context = osiris.empty_session_context("not_loaded")
+            # Keep only the existing display summaries in session context; raw
+            # payloads remain in the hidden local file and this short-lived stack.
+            self.osiris_context["layers"] = {key: value for key, value in snapshot.items() if key != "raw_routes"}
+            self.brain.session_context = self.osiris_context
+            route_count = len(snapshot.get("raw_routes", {})) if isinstance(snapshot.get("raw_routes"), dict) else 0
+            filtered_count = int(filtered.get("filtered_count", 0))
+            selected_count = len(snapshot.get("selected", [])) if isinstance(snapshot.get("selected"), list) else 0
+            incomplete = " · บาง feed โหลดไม่ครบ" if snapshot.get("status") == "partial" else ""
+            status_line = (
+                f"📡 OSIRIS · {selected_count} layer keys · {route_count} payloads · "
+                f"ไทย/งานช่าง {filtered_count} รายการ · raw เก็บ local เท่านั้น{incomplete}"
+            )
+            fetched_at = snapshot.get("fetched_at") or osiris._utc_stamp()
+
+            if route_count == 0:
+                osiris.save_osiris_analysis({
+                    "status": "no_data", "fetched_at": fetched_at,
+                    "filtered_count": filtered_count, "route_count": route_count,
+                })
+                return f"{status_line}\n🔴 ไม่มี feed ตอบกลับใหม่ จึงไม่ส่งข้อมูลว่างให้ AI ครับ", False
+
+            analysis = public_ai.analyze_osiris(filtered, allow_network=self.online_public_ai)
+            analysis_status = str(analysis.get("status") or "unavailable")
+            if analysis_status == "found":
+                color_report = osiris.format_osiris_color_report(analysis.get("answer"))
+                memory_saved = osiris.save_osiris_analysis({
+                    "status": "found", "fetched_at": analysis.get("fetched_at") or fetched_at,
+                    "filtered_count": filtered_count, "route_count": route_count,
+                    "model": analysis.get("model", ""), "answer": color_report,
+                })
+                footer = "AI สาธารณะเป็นเพียงคำแนะนำ — ตรวจต้นทางก่อนลงมือ"
+                if not memory_saved.get("ok"):
+                    footer += " · บันทึก digest ในเครื่องไม่สำเร็จ"
+                return f"{status_line}\n{color_report}\n⚠️ {footer}", False
+
+            osiris.save_osiris_analysis({
+                "status": analysis_status, "fetched_at": fetched_at,
+                "filtered_count": filtered_count, "route_count": route_count,
+            })
+            messages = {
+                "disabled": "ยังไม่ได้เปิด AI สาธารณะ จึงไม่ส่งข้อมูลที่กรองออกไปภายนอก (เปิด /ตั้งค่า เปิด public-ai หลังอ่าน privacy)",
+                "dataset_too_large": "ข้อมูลที่กรองเกินเพดาน AI; เก็บ raw ไว้ในเครื่อง แต่ไม่ได้ส่งชุดข้อมูลให้ AI",
+                "invalid_data": "ชุดข้อมูลที่กรองไม่ผ่านการตรวจ จึงไม่ได้ส่งให้ AI",
+                "no_models": "AI ยังไม่มีโมเดลพร้อม; raw snapshot ยังอยู่ในเครื่อง",
+                "rate_limited": "AI จำกัดคำขอชั่วคราว; raw snapshot ยังอยู่ในเครื่อง",
+                "busy": "AI มีคิวสูง; raw snapshot ยังอยู่ในเครื่อง",
+                "service_restricted": "AI ปฏิเสธคำขอ anonymous; raw snapshot ยังอยู่ในเครื่อง",
+            }
+            message = messages.get(analysis_status, "AI วิเคราะห์ไม่สำเร็จ; raw snapshot ยังอยู่ในเครื่องและไม่มี raw data แสดง")
+            return f"{status_line}\n🟡 {message}", False
+
+        if topic in ("all", "both", "ทั้งหมด"):
             scope = "both"
         elif topic in ("global", "world", "โลก", "ทั่วโลก"):
             scope = "global"
@@ -1311,7 +1700,7 @@ class App:
         elif topic in ("layers", "layer", "ชั้นข้อมูล", "layers only"):
             scope = "layers"
         else:
-            return "ใช้ /osiris [global|thailand|layers] ครับพี่ — ไม่ระบุจะแสดง briefs โลก/ไทยพร้อมชั้นข้อมูล", False
+            return "ใช้ /osiris เพื่อรีเฟรชทั้งหมด หรือ /osiris [global|thailand|layers|memory] ครับพี่", False
         return osiris.format_session_brief(self.osiris_context, scope=scope), False
 
     # ---------------- คำสั่ง: /status ----------------
@@ -2896,7 +3285,7 @@ class App:
             if key == "AI_AGAIN_MOTOZMO":
                 detail = " — ต้องเปิดเอง; ใช้ local MCP เฉพาะงานซ่อม/บำรุง"
             elif key == "AI_AGAIN_PUBLIC_AI":
-                detail = " — ส่งคำถามปัจจุบันไปบริการ/worker ภายนอก; ถ้าเปิดจะให้ AI ตอบก่อน Google"
+                detail = " — search ส่งเฉพาะข้อความรอบปัจจุบัน; follow-up อาจส่งแชตที่กรองแล้วสูงสุด 4 ข้อความให้ AI Horde เท่านั้น; /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่กรองแล้ว ไม่ส่ง raw"
             elif key == "AI_AGAIN_PUBLIC_IMAGE":
                 detail = " — prompt ภาพส่งไปบริการภายนอก"
             elif key == "AI_AGAIN_GOOGLE_DEEP_SEARCH":
@@ -3067,9 +3456,9 @@ class App:
         state = "เปิด" if enabled else "ปิด"
         message = f"บันทึกแล้ว: {_SETTINGS_TOGGLE_LABELS[key]} {state} ครับ"
         if enabled and key == "AI_AGAIN_PUBLIC_AI":
-            message += "\n⚠️ คำถามปัจจุบันจะถูกส่งไปบริการและ worker ภายนอก; อย่าส่งข้อมูลลับ"
-            message += "\nAI Horde เป็นสวิตช์แยกจาก Google Search; คำสั่งนี้ไม่ได้เปิดหรือตั้งค่า Google ครับ"
-            message += "\nถ้าเปิดทั้งคู่ RCMB จะให้ AI วิเคราะห์ก่อน แล้วค้น Google มาแสดงเป็นหลักฐานแยก (ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน)"
+            message += "\n⚠️ DuckDuckGo/Bing/Google/Wikipedia ได้รับเฉพาะข้อความที่พี่พิมพ์ในรอบนี้; RCMB ไม่เติมข้อความจากประวัติลงคำค้น. เฉพาะ AI Horde อาจได้รับ excerpts จากประวัติ follow-up ที่ผ่าน privacy filter สูงสุด 4 ข้อความ (ไม่ส่ง transcript เต็ม) และ title/snippets ที่จำกัดเพื่อวิเคราะห์"
+            message += "\nคำสั่ง /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่กรองแล้ว; raw payload ไม่ส่ง. อย่าเปิดหากไม่ยอมรับ privacy ของ AI Horde"
+            message += "\nAI Horde เป็นสวิตช์แยกจาก Google Search; Google ใช้เป็น fallback เมื่อ keyless search ไม่มีผลและเปิด Google ไว้; คำตอบยังต้องตรวจต้นทาง"
         elif enabled and key == "AI_AGAIN_GOOGLE_SEARCH":
             message += "\n" + _google_setup_feedback()
         elif enabled and key == "AI_AGAIN_PUBLIC_IMAGE":
@@ -3424,7 +3813,7 @@ class App:
             lines.append(f"   ⏳ {feedback}")
         public_status = public_ai.config_status()
         if public_status["enabled"]:
-            lines.append("   🟡 opt-in แล้ว — AI Horde วิเคราะห์ก่อน; ค้น Google แยกประกอบเมื่อเปิดทั้งคู่")
+            lines.append("   🟡 opt-in แล้ว — search engines ได้เฉพาะข้อความรอบนี้; AI Horde วิเคราะห์ snippets และ follow-up อาจได้ประวัติที่กรองแล้ว 4 ข้อความ")
         else:
             lines.append("   ⏸️ ปิดอยู่ — AI สาธารณะ (ค่าเริ่มต้น; ตั้ง AI_AGAIN_PUBLIC_AI=1 เพื่อ opt-in)")
         lines.append("   หมายเหตุ: public-ai คือ AI Horde ซึ่งแยกจาก Google Search และไม่ตั้ง Google API key/CSE ID")
@@ -3440,7 +3829,7 @@ class App:
         lines.append("   /เสียง เป็น local-only เมื่อมี whisper.cpp + model; /วาดรูป ต้อง opt-in แยก")
         lines.append("   ตั้ง API keys/แหล่งข้อมูลได้ด้วย /ตั้งค่า; ค่าจริงจะไม่แสดงและห้ามส่ง key ในแชต")
         lines.append("   Motozmo ทำงานเป็น Node local MCP; คำค้นไม่ส่งไปเว็บ Motozmo และ excerpt จะไม่ถูกบันทึกเป็นคำสอน")
-        lines.append("   AI สาธารณะจะส่งคำถามปัจจุบันไปยังบริการภายนอกและ worker ชุมชน; อย่าส่งข้อมูลลับ")
+        lines.append("   Search engines ได้เฉพาะข้อความรอบปัจจุบัน — ไม่เติมประวัติลงคำค้น; follow-up history ส่งได้สูงสุด 4 ข้อความที่กรองแล้วให้ AI Horde เท่านั้น. /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่คัดแล้ว; อย่าส่งข้อมูลลับ")
         lines.append("   นโยบาย privacy ที่ตรวจพบยังไม่ระบุ retention ชัดเจนสำหรับ text/chat prompts; ดู README ก่อน opt-in")
         lines.append("   ภาพ anonymous อาจถูกแชร์เพื่อปรับปรุงชุดข้อมูลตาม API ของ Horde; อย่าส่ง prompt ลับ")
         return "\n".join(lines), False
@@ -3842,12 +4231,32 @@ def run_cli(db: dict, *, offline_mode: bool = False) -> int:
             if not line:
                 continue
 
-            progress = _processing_hint(line)
-            if progress and getattr(sys.stdout, "isatty", lambda: False)():
-                _processing_say(progress)
+            if len(line) > MAX_TURN_CHARS:
+                ai_say(_input_limit_message())
+                say("")
+                continue
 
+            progress = _processing_hint(line)
+            monitor = _BusyTurnMonitor(progress)
             try:
-                reply, should_exit = app.handle(line)
+                with monitor:
+                    monitor.start()
+                    reply, should_exit = app.handle(line)
+            except KeyboardInterrupt:
+                if not monitor.cancelled:
+                    raise
+                try:
+                    motozmo.close()
+                except Exception:  # noqa: BLE001 — cancellation should always restore the prompt
+                    pass
+                try:
+                    app.save_all()
+                except Exception as exc:  # noqa: BLE001 — keep the prompt available after cancellation
+                    ai_say(f"⏹ หยุดงานตาม q แล้ว แต่บันทึกไม่สำเร็จ ({type(exc).__name__})")
+                else:
+                    ai_say("⏹ หยุดงานตาม q แล้วครับ — งานที่กำลังทำถูกยกเลิก; ส่งคำถามใหม่ได้")
+                say("")
+                continue
             except Exception as exc:  # noqa: BLE001 — CLI ต้องไม่ตายทั้ง session
                 reply, should_exit = (
                     f"⚠️ ผมเจอข้อผิดพลาดครับพี่: {type(exc).__name__}: {exc}\n"
@@ -3875,6 +4284,9 @@ def run_cli(db: dict, *, offline_mode: bool = False) -> int:
 # โหมดไม่โต้ตอบ (ใช้เทส/สคริปต์)
 # ===============================================================
 def run_once(db: dict, text: str, *, offline_mode: bool = False) -> int:
+    if len(str(text or "").strip()) > MAX_TURN_CHARS:
+        ai_say(_input_limit_message())
+        return 2
     app = _make_app(db, offline_mode=offline_mode)
     try:
         reply, _ = app.handle(text)
@@ -3933,6 +4345,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--memory", metavar="โฟลเดอร์", help="ใช้โฟลเดอร์ข้อมูลอื่น")
     args = parser.parse_args(argv)
+
+    once_text = str(args.once or "").strip()
+    teach_text = ("/สอน " + str(args.teach or "")).strip() if args.teach else ""
+    if len(once_text) > MAX_TURN_CHARS or len(teach_text) > MAX_TURN_CHARS:
+        ai_say(_input_limit_message())
+        return 2
 
     # AI Tools is a separate, explicit catalog-only request. Keep it outside the
     # normal RCMB startup path so it neither reads nor writes local memory/state.

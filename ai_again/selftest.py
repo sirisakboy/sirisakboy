@@ -21,7 +21,7 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  14. OSIRIS MCP: initialize/tools/call, สอง briefs, sanitize, partial failure และ cache 48 ชั่วโมง/retry (mock)
  15. Wikipedia API: mock search/decode, cache/TTL/offline, ambiguous/volatile, privacy+URL guards และ App wiring (ไม่ออกเน็ต)
  16. Google JSON API: official endpoint, page-reading safety/limits, citations, persistence/manual precedence และ App wiring (mock, ไม่ออกเน็ต)
- 17. Public AI Horde chat: no-key endpoint, model selection, privacy guards, AI-first/Google-supplement routing and no persistence (mock)
+ 17. Public AI Horde chat: no-key endpoints, bounded follow-up context, privacy guards, search-first snippet analysis and no auto-learning (mock)
  18. สื่อ: AI Horde image (opt-in/queue/inline response), lyric draft, local whisper.cpp, command/status/privacy wiring (mock)
  19. Motozmo MCP: local stdio, opt-in, source URL/citation, privacy, owner precedence และ no auto-learn (mock; ไม่ใช้ Node/เครือข่าย)
  20. /ตั้งค่า: allowlist/local file, hidden API-key prompt, validation, toggles, shell precedence, secret-free status และ startup wiring
@@ -2055,50 +2055,74 @@ def _run_public_ai_suite(temp_dir: str, report: Report) -> None:
             "results": [{
                 "title": "How rainbows form",
                 "snippet": "Water droplets refract, reflect, and disperse sunlight.",
-                "url": "https://science.example.test/rainbow",
-                "final_url": "https://science.example.test/rainbow",
+                "url": "https://science.example.com/rainbow",
+                "final_url": "https://science.example.com/rainbow",
                 "page_read_status": "found",
                 "content_excerpt": "A rainbow appears when sunlight is refracted, reflected, and dispersed by water droplets.",
             }],
         }
         provider_order: list[str] = []
+        import public_search
+        keyless_results = {
+            "status": "found",
+            "query": app_query,
+            "provider": "duckduckgo",
+            "provider_label": "DuckDuckGo",
+            "fetched_at": "2026-12-12T00:00:01+00:00",
+            "results": [{
+                "title": "How rainbows form",
+                "snippet": "Water droplets refract, reflect, and disperse sunlight.",
+                "url": "https://science.example.com/rainbow",
+                "provider": "duckduckgo",
+            }],
+        }
+        grounded_analysis = {
+            "status": "found",
+            "query": app_query,
+            "answer": "A rainbow forms when water droplets refract, reflect, and disperse sunlight [1].",
+            "model": "koboldcpp/fast-model",
+            "fetched_at": "2026-12-12T00:00:02+00:00",
+            "source_count": 1,
+            "context_message_count": 0,
+        }
 
-        def fake_ai_first(query: str, **kwargs) -> dict:
-            provider_order.append("ai")
-            return app_result
+        def fake_keyless_search(query: str, **kwargs) -> dict:
+            provider_order.append("search")
+            return copy.deepcopy(keyless_results)
 
-        def fake_google_supplement(query: str, **kwargs) -> dict:
-            provider_order.append("google")
-            return copy.deepcopy(google_support)
+        def fake_source_analysis(query: str, sources: list[dict], **kwargs) -> dict:
+            provider_order.append("analysis")
+            return grounded_analysis
 
-        with mock.patch.object(wikipedia_research, "research", side_effect=AssertionError("Wikipedia should not precede AI")) as wiki_mock:
-            with mock.patch.object(google_search, "search", side_effect=fake_google_supplement) as google_mock:
-                with mock.patch.object(public_ai, "ask", side_effect=fake_ai_first) as ai_mock:
-                    answer, _ = app.handle(app_query)
+        with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "1"}):
+            with mock.patch.object(wikipedia_research, "research", side_effect=AssertionError("Wikipedia must not precede opted-in search")) as wiki_mock:
+                with mock.patch.object(google_search, "search", side_effect=AssertionError("Google is only a no-key fallback")) as google_mock:
+                    with mock.patch.object(public_search, "search", side_effect=fake_keyless_search) as search_mock:
+                        with mock.patch.object(public_ai, "analyze_search_results", side_effect=fake_source_analysis) as analysis_mock:
+                            with mock.patch.object(public_ai, "ask") as generic_ai_mock:
+                                answer, _ = app.handle(app_query)
         source_records = app.brain.last_thought.get("sources", [])
         report.check(
-            "Brain routing: AI Horde วิเคราะห์ก่อน แล้วค้น Google แยกเป็นหลักฐานโดยไม่ auto-save คำตอบ AI",
-            provider_order == ["ai", "google"]
-            and ai_mock.call_args is not None
-            and ai_mock.call_args.args == (app_query,)
-            and ai_mock.call_args.kwargs == {"allow_network": True}
-            and google_mock.call_args is not None
-            and google_mock.call_args.args == (app_query,)
-            and google_mock.call_args.kwargs == {"allow_network": True}
+            "Brain routing: DuckDuckGo/Bing search first; Public AI analyzes cited snippets, without auto-learning",
+            provider_order == ["search", "analysis"]
+            and search_mock.call_args is not None
+            and search_mock.call_args.args == (app_query,)
+            and search_mock.call_args.kwargs == {"allow_network": True}
+            and analysis_mock.call_args is not None
+            and analysis_mock.call_args.args[:2] == (app_query, keyless_results["results"])
+            and analysis_mock.call_args.kwargs == {"allow_network": True, "context_messages": []}
+            and google_mock.call_count == 0
             and wiki_mock.call_count == 0
-            and "Rainbows form when water droplets" in answer
-            and "ไม่มีแหล่งอ้างอิงอิสระ" in answer
-            and "Google Search — แหล่งข้อมูลประกอบแยกจากคำตอบ AI" in answer
-            and "https://science.example.test/rainbow" in answer
-            and "ไม่ได้ส่งผลค้นกลับไปให้โมเดลตรวจยืนยัน" in answer
-            and "ไม่บันทึกคำตอบนี้เป็นความรู้ถาวร" in answer
-            and len(db["knowledge"]["items"]) == 1
-            and db["knowledge"]["items"][0].get("source") == "google_search"
-            and "Rainbows form when water droplets" not in db["knowledge"]["items"][0].get("answer", "")
+            and generic_ai_mock.call_count == 0
+            and "A rainbow forms when water droplets" in answer
+            and "[1] How rainbows form" in answer
+            and "https://science.example.com/rainbow" in answer
+            and "AI Horde" in answer
+            and len(db["knowledge"]["items"]) == 0
             and db["memory"].get("pending") is None
             and app.brain.last_thought.get("needs_teaching") is False
-            and source_records[0].get("evidence_type") == "generated_unverified"
-            and source_records[1].get("source") == "Google Search",
+            and source_records[0].get("evidence_type") == "search_grounded_generated"
+            and source_records[1].get("source") == "DuckDuckGo",
         )
 
         failed_query = "What is a nebula?"
@@ -2112,6 +2136,10 @@ def _run_public_ai_suite(temp_dir: str, report: Report) -> None:
         )
         failed_order: list[str] = []
 
+        def failed_search(_query: str, **_kwargs) -> dict:
+            failed_order.append("search")
+            return {"status": "not_found", "query": failed_query}
+
         def failed_ai(_query: str, **_kwargs) -> dict:
             failed_order.append("ai")
             return {"status": "no_models", "query": failed_query}
@@ -2124,13 +2152,15 @@ def _run_public_ai_suite(temp_dir: str, report: Report) -> None:
             failed_order.append("google")
             return {"status": "not_configured"}
 
-        with mock.patch.object(public_ai, "ask", side_effect=failed_ai) as failed_ai_mock:
-            with mock.patch.object(wikipedia_research, "research", side_effect=failed_wiki):
-                with mock.patch.object(google_search, "search", side_effect=failed_google):
-                    failed_answer, _ = failed_ai_app.handle(failed_query)
+        with mock.patch.dict(os.environ, {"AI_AGAIN_PUBLIC_AI": "1"}):
+            with mock.patch.object(public_search, "search", side_effect=failed_search):
+                with mock.patch.object(public_ai, "ask", side_effect=failed_ai) as failed_ai_mock:
+                    with mock.patch.object(wikipedia_research, "research", side_effect=failed_wiki):
+                        with mock.patch.object(google_search, "search", side_effect=failed_google):
+                            failed_answer, _ = failed_ai_app.handle(failed_query)
         report.check(
-            "Brain fallback: เมื่อ AI ไม่มีโมเดล ไป Wikipedia/Google ต่อและไม่เรียก AI ซ้ำ",
-            failed_order == ["ai", "wiki", "google"]
+            "Brain fallback: ค้น no-key ก่อน; เมื่อไม่มี snippets/โมเดลจึงไป Wikipedia/Google",
+            failed_order == ["search", "ai", "wiki", "google"]
             and failed_ai_mock.call_count == 1
             and "ยังไม่มีโมเดลที่พร้อม" in failed_answer
             and "Google Programmable Search" in failed_answer,
@@ -2996,7 +3026,8 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
             "ขาด Google API key" in channels_reply
             and "/ตั้งค่า ตั้ง google-key" in channels_reply
             and "Gemini API key ใช้แทนไม่ได้" in channels_reply
-            and "AI Horde วิเคราะห์ก่อน" in channels_reply
+            and "search engines ได้เฉพาะข้อความรอบนี้" in channels_reply
+            and "ไม่เติมประวัติลงคำค้น" in channels_reply
             and "public-ai คือ AI Horde ซึ่งแยกจาก Google Search" in channels_reply,
         )
         cloud_token = "Qx9vT8Lm-secret-token-8391"
@@ -3039,9 +3070,9 @@ def _run_user_settings_suite(temp_dir: str, report: Report) -> None:
             not app.online_motozmo
             and app.online_public_ai
             and app.brain.online_public_ai
-            and "บริการและ worker ภายนอก" in ai_reply
-            and "AI Horde เป็นสวิตช์แยกจาก Google Search" in ai_reply
-            and "AI วิเคราะห์ก่อน" in ai_reply,
+            and "DuckDuckGo/Bing/Google/Wikipedia" in ai_reply
+            and "ไม่เติมข้อความจากประวัติลงคำค้น" in ai_reply
+            and "AI Horde เป็นสวิตช์แยกจาก Google Search" in ai_reply,
         )
         app.handle("/settings disable ai")
         invalid_toggle_reply, _ = app.handle(
