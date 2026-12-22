@@ -1905,37 +1905,40 @@ def _error_label(code: object) -> str:
 
 
 def startup_status(context: object) -> str:
-    """A compact status line for the first screen; no raw exception is shown."""
+    """Return a one-line session summary; detailed diagnostics stay in /osiris."""
     if not isinstance(context, dict):
-        return "🌐 OSIRIS: ไม่มีข้อมูลใน session นี้"
-    parts = []
+        return "🌐 OSIRIS · ไม่มี snapshot · /osiris status"
+
+    parts: list[str] = []
     for key, label in (("global", "โลก"), ("thailand", "ไทย")):
         scope = context.get(key)
         if not isinstance(scope, dict):
-            parts.append(f"{label}: ไม่มีข้อมูล")
+            parts.append(f"{label} —")
         elif scope.get("ok") is True:
             items = scope.get("items")
             count = len(items) if isinstance(items, list) else 0
-            stamp = _clean_text(scope.get("fetched_at"), 32)
-            cached = " · cache" if scope.get("from_cache") is True else ""
-            freshness = f" · UTC {stamp}{cached}" if stamp else ""
-            parts.append(f"{label}: {count} รายการ{freshness}")
+            cached = " cache" if scope.get("from_cache") is True else ""
+            parts.append(f"{label} {count}{cached}")
         else:
-            parts.append(f"{label}: {_error_label(scope.get('error'))}")
+            parts.append(f"{label} · {_error_label(scope.get('error'))}")
+
     layers = context.get("layers")
     if isinstance(layers, dict):
         if layers.get("error"):
-            parts.append(f"layers: {_error_label(layers.get('error'))}")
+            parts.append("แผนที่ · ไม่พร้อม")
         elif isinstance(layers.get("selected"), list):
-            parts.append(
-                f"layers: data {layers.get('data_count', 0)} · visual {layers.get('visual_count', 0)}"
-                f" · derived {layers.get('derived_count', 0)} · gated {layers.get('gated_count', 0)}"
-                f" · error {layers.get('error_count', 0)} / {len(layers['selected'])} selected"
-            )
-    return (
-        "🌐 OSIRIS session snapshot — " + " | ".join(parts)
-        + " (brief แยก cache 48 ชม.; refresh จนสำเร็จก่อนแทนข้อมูลเก่า; layers โหลดครั้งเดียว ไม่บันทึกถาวร)"
-    )
+            selected = len(layers["selected"])
+            try:
+                ready = max(0, int(layers.get("data_count", 0) or 0))
+                errors = max(0, int(layers.get("error_count", 0) or 0))
+            except (TypeError, ValueError):
+                ready, errors = 0, 0
+            layer_label = f"แผนที่ {ready}/{selected}"
+            if errors:
+                layer_label += f" · {errors} ปัญหา"
+            parts.append(layer_label)
+
+    return "🌐 OSIRIS · " + " · ".join(parts) + " · /osiris for details"
 
 
 def _format_layer_snapshot(snapshot: object, item_limit: int = 2) -> list[str]:
