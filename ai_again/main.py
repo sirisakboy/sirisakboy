@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import _thread
 import argparse
+import contextlib
 import getpass
+import json
 import os
 import shutil
 import sys
@@ -4280,6 +4282,112 @@ def run_cli(db: dict, *, offline_mode: bool = False) -> int:
             motozmo.close()
 
 
+def _write_jsonl_frame(frame: dict) -> None:
+    """Write one machine-readable response frame for the npm terminal client."""
+    sys.stdout.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
+def run_stdio_jsonl(db: dict, *, offline_mode: bool = False) -> int:
+    """Serve one RCMB session over a small JSONL protocol for the npm UI."""
+    app: App | None = None
+    try:
+        # Keep protocol stdout clean even if startup integrations emit status text.
+        with contextlib.redirect_stdout(sys.stderr):
+            app = _make_app(db, offline_mode=offline_mode)
+        _write_jsonl_frame({"type": "ready", "max_chars": MAX_TURN_CHARS})
+
+        for raw_line in sys.stdin:
+            try:
+                request = json.loads(raw_line)
+            except (json.JSONDecodeError, TypeError):
+                _write_jsonl_frame({"type": "error", "id": None, "message": "Invalid JSON request"})
+                continue
+            if not isinstance(request, dict):
+                _write_jsonl_frame({"type": "error", "id": None, "message": "Request must be an object"})
+                continue
+
+            request_id = request.get("id")
+            if isinstance(request_id, bool) or not isinstance(request_id, (int, str)):
+                request_id = None
+            request_type = request.get("type")
+
+            if request_type == "shutdown":
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        reply, _ = app.cmd_exit()
+                except Exception as exc:  # noqa: BLE001 — report a safe shutdown failure, then exit
+                    reply = f"หยุด session แล้ว แต่บันทึกไม่สำเร็จ ({type(exc).__name__})"
+                _write_jsonl_frame({
+                    "type": "response",
+                    "id": request_id,
+                    "text": _limit_response_chars(reply),
+                    "should_exit": True,
+                })
+                break
+
+            if request_type != "request":
+                _write_jsonl_frame({"type": "error", "id": request_id, "message": "Unknown request type"})
+                continue
+            text = request.get("text")
+            if not isinstance(text, str):
+                _write_jsonl_frame({"type": "error", "id": request_id, "message": "Text must be a string"})
+                continue
+            if len(text.strip()) > MAX_TURN_CHARS:
+                _write_jsonl_frame({
+                    "type": "response",
+                    "id": request_id,
+                    "text": _input_limit_message(),
+                    "should_exit": False,
+                })
+                continue
+
+            try:
+                _write_jsonl_frame({"type": "busy", "id": request_id})
+                with contextlib.redirect_stdout(sys.stderr):
+                    reply, should_exit = app.handle(text)
+            except KeyboardInterrupt:
+                save_error = ""
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        app.save_all()
+                except Exception as exc:  # noqa: BLE001 — keep the JSON session alive after q
+                    save_error = type(exc).__name__
+                finally:
+                    try:
+                        motozmo.close()
+                    except Exception:  # noqa: BLE001 — cancellation must not wedge the UI
+                        pass
+                _write_jsonl_frame({
+                    "type": "cancelled",
+                    "id": request_id,
+                    "save_error": save_error,
+                })
+                continue
+            except Exception as exc:  # noqa: BLE001 — keep one failed turn inside its response frame
+                reply, should_exit = (
+                    f"⚠️ ผมเจอข้อผิดพลาดครับพี่: {type(exc).__name__}: {exc}",
+                    False,
+                )
+
+            _write_jsonl_frame({
+                "type": "response",
+                "id": request_id,
+                "text": _limit_response_chars(reply),
+                "should_exit": bool(should_exit),
+            })
+            if should_exit:
+                break
+        return 0
+    finally:
+        if app is not None:
+            try:
+                with contextlib.redirect_stdout(sys.stderr):
+                    app.save_all()
+            finally:
+                motozmo.close()
+
+
 # ===============================================================
 # โหมดไม่โต้ตอบ (ใช้เทส/สคริปต์)
 # ===============================================================
@@ -4339,6 +4447,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--export", action="store_true", help="สำรองข้อมูลแล้วจบ")
     parser.add_argument("--selftest", action="store_true", help="ทดสอบตัวเองทั้งระบบ")
+    parser.add_argument("--stdio-jsonl", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument(
         "--offline", action="store_true",
         help="ปิด OSIRIS/web/public providers และข้าม startup sync/filter; ใช้คำสั่ง local อย่าง /offline think",
@@ -4365,7 +4474,7 @@ def main(argv: list[str] | None = None) -> int:
     # Offline runs and the self-test must not migrate/filter local logs or run
     # the optional Dropbox snapshot sync performed by the normal startup hook.
     if not args.offline and not args.selftest:
-        session_startup.on_session_start()
+        session_startup.on_session_start(emit=not args.stdio_jsonl)
 
     # ย้ายโฟลเดอร์ข้อมูลถ้าผู้ใช้ระบุ
     if args.memory:
@@ -4393,15 +4502,18 @@ def main(argv: list[str] | None = None) -> int:
                 min_age_seconds=maintenance.STARTUP_MIN_AGE_SECONDS,
             )
             if cleanup_report["removed_count"]:
-                say(
+                cleanup_message = (
                     f"🧹 ล้างไฟล์ชั่วคราวเก่าของ RCMB "
                     f"{cleanup_report['removed_count']} ไฟล์ "
                     f"({maintenance.format_size(cleanup_report['removed_bytes'])})"
                 )
+                print(cleanup_message, file=sys.stderr if args.stdio_jsonl else sys.stdout)
         except Exception:  # noqa: BLE001 — cleanup is maintenance, not a startup dependency
             pass
         db["memory"]["sessions"] = int(db["memory"].get("sessions", 0)) + 1
 
+        if args.stdio_jsonl:
+            return run_stdio_jsonl(db, offline_mode=args.offline)
         if args.once:
             return run_once(db, args.once, offline_mode=args.offline)
         if args.teach:
@@ -4418,8 +4530,9 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         return run_cli(db, offline_mode=args.offline)
     except KeyboardInterrupt:
-        say("")
-        say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
+        if not args.stdio_jsonl:
+            say("")
+            say(Paint.gray("ปิดโปรแกรมครับ — บันทึกข้อมูลแล้ว"))
         if db is not None:
             storage.save_all(db)
         return 0
