@@ -175,6 +175,24 @@ python main.py
 
 > 📦 ตัวแอปหลักใช้ Python มาตรฐานล้วน — **ไม่ต้อง pip install อะไรเลย**; Motozmo เป็นส่วนเสริมที่ต้องติดตั้ง Node.js 20+ และ opt-in แยก
 
+### 🌟 npm terminal UI — หน้าจอแชตสไตล์ modern CLI
+
+มี terminal UI ที่เขียนด้วย Node.js ได้แรงบันดาลใจจาก Gemini CLI พร้อม welcome panel, สี, spinner, การตัดบรรทัดภาษาไทย และ history ย้อนคำถาม โดยใช้ Python เป็น engine เดิมผ่าน JSONL ภายในเครื่อง (ไม่มี npm dependency เพิ่มสำหรับหน้าจอนี้):
+
+```bash
+cd ai_again
+npm run ui                         # เปิดหน้าจอแบบปกติ
+npm run ui -- --offline            # local-only
+npm run ui -- --python /path/to/python3
+npm run ui -- --memory ~/rcmb-data # แยกโฟลเดอร์ข้อมูล
+```
+
+ต้องมี Node.js 20+ และ Python ที่ใช้รัน RCMB ได้; ใช้ `AI_AGAIN_PYTHON` ตั้ง path ของ Python ค่าเริ่มต้นคือ `python3` (บน Windows คือ `python`). ระหว่างคำตอบ กด **q ตัวเล็ก** เพื่อยกเลิกงานปัจจุบันและบันทึก session; ข้อความอื่นระหว่างรอจะไม่ถูกส่ง. ที่ prompt ใช้ลูกศรขึ้น/ลงเรียกคำถามก่อนหน้า, `Ctrl+C` หรือ `/ออก` เพื่อบันทึกแล้วปิด. ตัว UI ทำงาน local-first และไม่ได้เปิดใช้ public provider เพิ่มจากการตั้งค่าเดิมของ RCMB
+
+พิมพ์ **`/`** เพื่อเปิด slash-command picker แล้วพิมพ์ต่อเพื่อกรอง; ใช้ลูกศรขึ้น/ลงเลือก, `Tab` เติมคำสั่ง, `Enter` เรียกใช้ และ `Esc` ปิดรายการ. ใช้ **`/setup`** ระหว่าง session หรือ `npm run ui -- --setup` ก่อนเริ่ม เพื่อเปิด wizard ตั้ง Python executable, offline mode และ memory directory; บันทึกเฉพาะค่าตั้งค่า (ไม่มี API keys) ลง user config ในเครื่อง แล้ว restart core อย่างปลอดภัยเมื่อเปลี่ยนค่าระหว่าง session. โฟลเดอร์ memory ใหม่จะไม่ย้ายหรือคัดลอกข้อมูลเดิม. ค่า `AI_AGAIN_PYTHON`, `AI_AGAIN_OFFLINE` และ `AI_AGAIN_MEMORY` จาก environment มีสิทธิ์เหนือค่าที่บันทึกไว้เมื่อเริ่มครั้งถัดไป. `--help` แสดงตัวเลือกทั้งหมด
+
+จากโฟลเดอร์เดียวกันสามารถใช้ `npm link` เพื่อเพิ่มคำสั่ง `rcmb` ใน npm global bin แล้วเรียก `rcmb`; ถอนด้วย `npm unlink -g ai-again-motozmo-mcp-runtime`. Manifest เดิมยังคงเป็น private package สำหรับ Motozmo runtime; UI นี้เชื่อมกับ Python source ใน checkout และยังไม่ได้แยกเผยแพร่เป็นแพ็กเกจ standalone บน npm registry. คำสั่ง Python/Termux เดิมยังใช้งานได้ตามเดิม
+
 ---
 
 ## 🧠 หลักคิดของ RCMB
@@ -1184,11 +1202,12 @@ drwxr-xr-x ...
 ## 🧪 ทดสอบระบบ
 
 ```bash
+npm test                              # Node terminal UI + JSONL bridge integration
 python main.py --selftest
-python -m unittest discover -s tests -q
+python -m unittest discover -s tests -q # รวม unit tests ของ JSONL bridge
 ```
 
-`--selftest` ตรวจ **556 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
+`--selftest` ตรวจ **557 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
@@ -1385,7 +1404,9 @@ Facebook ingestion ยังคงปิดอย่างชัดเจนเ�
 
 ```
 ai_again/
-├── main.py          จุดเริ่มต้น + CLI + command router
+├── main.py          จุดเริ่มต้น + CLI + command router + hidden JSONL bridge
+├── npm-cli/         Node terminal UI, Python subprocess bridge, tests
+├── package.json     npm scripts/bin + optional Motozmo runtime
 ├── finance_news.py  อ่าน RSS ไทย/โลก, กรองคริปโต/คำค้นในเครื่อง, จัดหมวดข่าว
 ├── osiris.py        MCP briefs + 39-key public map layer registry; brief cache แยก 48 ชม.
 ├── brain.py         สมองกลาง — ความรู้ในเครื่องก่อน; AI Horde ก่อนเว็บเมื่อ opt-in; Wikipedia/Google ตามเงื่อนไข
@@ -1413,7 +1434,7 @@ ai_again/
 ├── xdf.py           อ่าน .xdf (คำจำกัดความตาราง TunerPro)
 ├── cpuid.py         ตรวจ CPU ของ firmware (34 ตระกูล)
 ├── data/            ฐานข้อมูล CPU (จาก ECU-ArchID, MIT)
-├── selftest.py      ชุดทดสอบ 549 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review/model inventory ไม่ออกเน็ต)
+├── selftest.py      ชุดทดสอบ 557 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review/model inventory ไม่ออกเน็ต)
 ├── ai.sh            ตัวเปิดใช้บน Termux
 ├── memory/          ข้อมูลจริง (JSON หลัก 4 ไฟล์ + คลังภาษาอีสานแยก)
 │   ├── memory.json

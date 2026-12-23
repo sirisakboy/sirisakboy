@@ -2,9 +2,17 @@
   "name": "ai-again-motozmo-mcp-runtime",
   "private": true,
   "version": "1.0.0",
-  "description": "Optional local MCP runtime for AI Again's Motozmo motorcycle-repair source",
+  "description": "RCMB terminal UI and optional local Motozmo MCP runtime",
   "engines": {
     "node": ">=20"
+  },
+  "bin": {
+    "rcmb": "./npm-cli/rcmb.mjs"
+  },
+  "scripts": {
+    "start": "node ./npm-cli/rcmb.mjs",
+    "ui": "node ./npm-cli/rcmb.mjs",
+    "test": "node --test ./npm-cli/rcmb.test.mjs"
   },
   "dependencies": {
     "motozmo-mcp": "1.0.5"
