@@ -12,6 +12,7 @@ from typing import Any
 import config as C
 import public_ai
 import public_image
+import text_to_audio
 
 WHISPER_BIN_ENV = "AI_AGAIN_WHISPER_BIN"
 WHISPER_MODEL_ENV = "AI_AGAIN_WHISPER_MODEL"
@@ -237,6 +238,13 @@ def channel_status() -> list[dict[str, Any]]:
     """Show actual readiness and opt-in state for each user-facing channel."""
     image_enabled = public_image.is_enabled()
     voice = voice_readiness()
+    tts = text_to_audio.config_status()
+    if tts["status"] == "ready":
+        tts_detail = "พร้อม; ส่งเฉพาะข้อความที่สั่ง /พูด ไป Google Cloud; เก็บ MP3 ในเครื่อง"
+    elif tts["status"] == "not_configured":
+        tts_detail = "เปิดแล้วแต่ยังไม่มี GOOGLE_TTS_API_KEY; ตั้ง key แบบซ่อนก่อนสร้างเสียง"
+    else:
+        tts_detail = "ปิดเป็นค่าเริ่มต้น; เปิด /ตั้งค่า เปิด google-tts หลังอ่าน privacy/billing notice"
     return [
         {"channel": "แชทเทอร์มินัล (Termux)", "status": "ready", "ready": True},
         {"channel": "ไฟล์ .txt / .md", "status": "ready", "ready": True},
@@ -251,6 +259,12 @@ def channel_status() -> list[dict[str, Any]]:
             "status": voice["status"],
             "ready": voice["status"] in {"ready", "partial"},
             "detail": voice.get("message", ""),
+        },
+        {
+            "channel": "สร้างเสียงพูด (Google Cloud TTS)",
+            "status": tts["status"],
+            "ready": tts["ready"],
+            "detail": tts_detail,
         },
         {
             "channel": "วาดรูป (AI Horde)",
