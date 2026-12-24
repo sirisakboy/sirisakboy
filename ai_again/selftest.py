@@ -22,7 +22,7 @@ selftest.py — ทดสอบตัวเองทั้งระบบ (Self-
  15. Wikipedia API: mock search/decode, cache/TTL/offline, ambiguous/volatile, privacy+URL guards และ App wiring (ไม่ออกเน็ต)
  16. Google JSON API: official endpoint, page-reading safety/limits, citations, persistence/manual precedence และ App wiring (mock, ไม่ออกเน็ต)
  17. Public AI Horde chat: no-key endpoints, bounded follow-up context, privacy guards, search-first snippet analysis and no auto-learning (mock)
- 18. สื่อ: AI Horde image (opt-in/queue/inline response), lyric draft, local whisper.cpp, command/status/privacy wiring (mock)
+  18. สื่อ: AI Horde image (opt-in/queue/inline response), Google Cloud TTS (mock/opt-in), lyric draft, local whisper.cpp and command/status/privacy wiring
  19. Motozmo MCP: local stdio, opt-in, source URL/citation, privacy, owner precedence และ no auto-learn (mock; ไม่ใช้ Node/เครือข่าย)
  20. /ตั้งค่า: allowlist/local file, hidden API-key prompt, validation, toggles, shell precedence, secret-free status และ startup wiring
  21. Offline system/code review: local checks, manuals, syntax/security heuristics, suggested fixes/roadmap and no-execution wiring
@@ -4839,6 +4839,8 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
     with mock.patch.dict(os.environ, {
         "AI_AGAIN_PUBLIC_IMAGE": "0",
         "AI_AGAIN_PUBLIC_AI": "0",
+        "AI_AGAIN_GOOGLE_TTS": "0",
+        "GOOGLE_TTS_API_KEY": "",
         future.WHISPER_BIN_ENV: "",
         future.WHISPER_MODEL_ENV: "",
     }):
@@ -4846,7 +4848,16 @@ def _run_suites(db: dict, report: Report, temp_dir: str) -> None:
         music = future.make_music("รักที่ร้านซ่อม")
         channels = future.channel_status()
         facebook = future.facebook_readiness()
+        tts_channel = next(row for row in channels if row["channel"] == "สร้างเสียงพูด (Google Cloud TTS)")
+        with mock.patch.object(future.text_to_audio, "_request_json") as tts_transport:
+            tts_disabled = future.text_to_audio.generate("สวัสดีครับ")
     report.check("วาดรูปปิดโดยค่าเริ่มต้น ไม่ส่ง request", draw.get("status") == "disabled")
+    report.check(
+        "Text-to-Audio: ค่าเริ่มต้น opt-in required และไม่เรียก API เมื่อปิด",
+        tts_channel.get("status") == "opt_in_required"
+        and tts_disabled.get("status") == "disabled"
+        and tts_transport.call_count == 0,
+    )
     report.check("แต่งเพลง offline สร้างเนื้อเพลงครบโดยไม่สร้างไฟล์เสียง",
                  music.get("ok") and music.get("status") == "local_draft"
                  and "[Verse 1]" in music.get("lyrics", "")

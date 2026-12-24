@@ -45,6 +45,7 @@ import brain as brain_mod
 import commands
 import config as C
 import finance_news
+import gemini_t2t
 import google_search
 import ingester
 import isan
@@ -57,6 +58,8 @@ import osiris
 import public_ai
 import sequential_thinking
 import storage
+import t2t_workflow
+import text_to_audio
 import user_settings
 import wikipedia_research
 from tools import agent_translator, aws_translator, log_filter, session_startup, translation_db, translation_store
@@ -693,6 +696,9 @@ _SETTINGS_TOGGLES = {
     "public-image": "AI_AGAIN_PUBLIC_IMAGE",
     "ภาพ": "AI_AGAIN_PUBLIC_IMAGE",
     "วาดรูป": "AI_AGAIN_PUBLIC_IMAGE",
+    "google-tts": "AI_AGAIN_GOOGLE_TTS",
+    "tts": "AI_AGAIN_GOOGLE_TTS",
+    "พูด": "AI_AGAIN_GOOGLE_TTS",
 }
 _SETTINGS_TOGGLE_LABELS = {
     "AI_AGAIN_WIKIPEDIA": "ค้น Wikipedia",
@@ -701,10 +707,15 @@ _SETTINGS_TOGGLE_LABELS = {
     "AI_AGAIN_MOTOZMO": "Motozmo motorcycle repair (opt-in)",
     "AI_AGAIN_PUBLIC_AI": "AI Horde public chat (opt-in)",
     "AI_AGAIN_PUBLIC_IMAGE": "AI Horde image generation (opt-in)",
+    "AI_AGAIN_GOOGLE_TTS": "Google Cloud Text-to-Speech (opt-in)",
 }
 _SETTINGS_VALUES = {
+    "gemini-key": "GEMINI_API_KEY",
+    "gemini-api-key": "GEMINI_API_KEY",
     "google-key": "GOOGLE_API_KEY",
     "google-api-key": "GOOGLE_API_KEY",
+    "google-tts-key": "GOOGLE_TTS_API_KEY",
+    "google-tts-api-key": "GOOGLE_TTS_API_KEY",
     "google-translate-key": "GOOGLE_TRANSLATE_API_KEY",
     "google-translate-api-key": "GOOGLE_TRANSLATE_API_KEY",
     "libretranslate-url": "AI_AGAIN_LIBRETRANSLATE_URL",
@@ -731,6 +742,8 @@ _SETTINGS_VALUES.update(
     }
 )
 _SETTINGS_LABELS = {
+    "GEMINI_API_KEY": "Gemini API key",
+    "GOOGLE_TTS_API_KEY": "Google Cloud Text-to-Speech API key",
     "GOOGLE_API_KEY": "Google API key",
     "GOOGLE_TRANSLATE_API_KEY": "Google Cloud Translation API key",
     "AI_AGAIN_LIBRETRANSLATE_API_KEY": "LibreTranslate API key (optional)",
@@ -802,6 +815,7 @@ _OFFLINE_BLOCKED_COMMANDS = {
     "ai-tools", "aitools",
     "draw", "วาดรูป",
     "music", "แต่งเพลง",
+    "tts", "speak", "พูด", "text-to-audio",
     "shell", "run", "รัน",
 }
 
@@ -816,6 +830,7 @@ class App:
         online_public_ai: bool | None = None,
         online_motozmo: bool | None = None,
         offline_mode: bool = False,
+        online_google_tts: bool | None = None,
     ):
         self.db = db
         self.settings_load_error = ""
@@ -833,10 +848,13 @@ class App:
             online_public_ai = public_ai.is_enabled()
         if online_motozmo is None:
             online_motozmo = motozmo.is_enabled()
+        if online_google_tts is None:
+            online_google_tts = text_to_audio.is_enabled()
         self.online_research = bool(online_research)
         self.online_google_search = bool(online_google_search)
         self.online_public_ai = bool(online_public_ai)
         self.online_motozmo = bool(online_motozmo)
+        self.online_google_tts = bool(online_google_tts)
         self.offline_mode = bool(offline_mode)
         if osiris_context is _LOAD_OSIRIS_CONTEXT:
             try:
@@ -971,9 +989,10 @@ class App:
                 "ถาม        พิมพ์คำถามได้เลย · /ถาม [คำถาม]\n"
                 "สอน        /สอน [หัวข้อ] = [ความรู้]\n"
                 "แปล        /translate [ข้อความ]\n"
+                "T2T        /t2t [คำสั่ง] · Gemini ปรับพรอมต์ → AI Horde ตอบ; /t2t simulate · /t2t replay\n"
                 "ค้นหา      /wiki [question] · /news [query]\n"
                 "สถานะ      /status · /ตั้งค่า\n"
-                "เครื่องมือ  /offline · /shell · /cleanup\n"
+                "เครื่องมือ  /offline · /shell · /พูด [ข้อความ]\n"
                 "ขีดจำกัด    ข้อความ/คำตอบไม่เกิน 1,100 ตัวอักษรต่อครั้ง\n"
                 "ระหว่างงาน  รับเฉพาะ q ตัวเล็กเพื่อหยุดฉุกเฉิน\n"
                 "คำสั่งทั้งหมด: /help all (หรือพิมพ์ help all)",
@@ -999,6 +1018,10 @@ class App:
                 ("Google Search", "อ่าน title/snippet และข้อความจากหน้า HTTPS ผลค้นไม่เกิน 2 หน้า พร้อม citations; บันทึกผล evergreen อัตโนมัติเมื่อเปิดใช้"),
                 ("Motozmo (opt-in)", "ค้นคู่มือซ่อมมอเตอร์ไซค์ผ่าน local MCP เมื่อไม่พบความรู้เจ้าของ; อ้างลิงก์และไม่บันทึกเป็นคำสอน"),
                 ("AI สาธารณะ (opt-in)", "ค้นด้วยข้อความรอบปัจจุบันเท่านั้น; ให้ AI Horde วิเคราะห์ snippets และ follow-up อาจส่งประวัติที่กรองแล้วสูงสุด 4 ข้อความให้ AI เท่านั้น"),
+                ("/t2t [คำสั่ง]", "โหมดแยก: Gemini เตรียมพรอมต์และทบทวนผลก่อนหน้า; AI Horde ตอบผู้ใช้เท่านั้น"),
+                ("/t2t simulate [คำสั่ง]", "ทดสอบการเตรียมพรอมต์ด้วย Gemini; ไม่เรียก Horde และไม่แสดงพรอมต์ภายใน"),
+                ("/t2t feedback [ผลจริง]", "เก็บผลที่ผู้ใช้รายงานไว้ให้ Gemini ทบทวนในรอบ T2T ถัดไป"),
+                ("/t2t replay", "ตรวจประวัติ/prompt ล่าสุดในเครื่อง; ไม่เรียกผู้ให้บริการและไม่แก้คำตอบเดิม"),
                 ("/คลัง", "สร้างฐานข้อมูล: สำรวจ/อ่านทั้งโฟลเดอร์/ตรวจคุณภาพ"),
                 ("/โค้ด [โฟลเดอร์]", "ดูภาพรวมโปรเจกต์เว็บ/แอพ (อ่านได้ทุกชนิดไฟล์)"),
                 ("/โค้ด หา [คำ] ใน [โฟลเดอร์]", "ค้นในโค้ดว่าฟังก์ชันอยู่ไฟล์ไหน"),
@@ -1060,7 +1083,9 @@ class App:
                 ("/คลาวด์", "ซิงค์ความรู้ขึ้น Supabase (ส่ง/รับ/ตรวจ/คิว)"),
                 ("/วาดรูป [คำอธิบาย]", "สร้างภาพ SFW จริงผ่าน AI Horde เมื่อ opt-in; ค่าเริ่มต้นปิด"),
                 ("/แต่งเพลง [เรื่อง]", "สร้างเนื้อเพลงเต็มแบบ offline; ใช้ AI Horde เพิ่มได้เมื่อ opt-in (ไม่สร้างเสียงร้อง)"),
+                ("/พูด [ข้อความ] หรือ /tts [ข้อความ]", "สร้างเสียงพูดเป็น MP3 ด้วย Google Cloud TTS; ต้อง opt-in และตั้ง key แยก"),
                 ("/เสียง <ไฟล์> หรือ /เสียง สอน <ไฟล์>", "ถอดเสียงในเครื่องด้วย whisper.cpp; ไฟล์บีบอัดต้องมี ffmpeg; สอนเข้าคลังเฉพาะเมื่อใช้ สอน"),
+
                 ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
                 ("/ออก", "บันทึกแล้วออกจากโปรแกรม"),
             ]),
@@ -2283,6 +2308,49 @@ class App:
             lines.append(f"\n   โมเดล: {result['model']} (แก้เนื้อก่อนเผยแพร่; ไม่บันทึกลงคลัง)")
         return "\n".join(lines), False
 
+    # ---------------- คำสั่ง: /พูด (Text-to-Audio) ----------------
+    def cmd_tts(self, arg: str = "") -> tuple[str, bool]:
+        """Speak one explicit text request and save the result as a local MP3."""
+        text = str(arg or "").strip()
+        if not text:
+            return (
+                "ใช้ /พูด [ข้อความ] หรือ /tts [ข้อความ] เพื่อสร้างไฟล์เสียงพูด MP3 "
+                "(ตรวจไทย/อังกฤษอัตโนมัติ). ต้อง opt-in Google TTS และตั้ง GOOGLE_TTS_API_KEY แยกก่อน",
+                False,
+            )
+        result = text_to_audio.generate(
+            text,
+            allow_network=not self.offline_mode,
+            enabled=self.online_google_tts,
+        )
+        status = str(result.get("status", "unavailable"))
+        if status == "generated":
+            path = aws_translator._safe_terminal_text(str(result.get("audio_path", "")))
+            return (
+                "🔊 สร้างเสียงพูด MP3 แล้วครับ "
+                f"ภาษา {result.get('language_code', '-')}; "
+                f"ขนาด {result.get('audio_bytes', 0):,} ไบต์\n"
+                f"   บันทึกในเครื่อง: {path}\n"
+                "   ส่งข้อความนี้ไป Google Cloud ตามที่ opt-in; RCMB ไม่บันทึกข้อความต้นฉบับแยก",
+                False,
+            )
+        messages = {
+            "offline": "โหมด --offline ปิดการเรียก Google Text-to-Speech; ไม่ได้ส่งข้อความออกไป",
+            "disabled": "Google Text-to-Speech ยังปิดอยู่; ใช้ /ตั้งค่า เปิด google-tts หลังอ่าน privacy/cost notice ก่อน",
+            "missing_key": "ยังไม่ได้ตั้ง GOOGLE_TTS_API_KEY; ใช้ /ตั้งค่า ตั้ง google-tts-key ใน terminal ที่ซ่อนการพิมพ์ได้",
+            "invalid_credentials": "Google ปฏิเสธ TTS API key หรือยังไม่ได้เปิด API; ตรวจ key/API โดยไม่ส่ง key ในแชต",
+            "rate_limited": "Google Text-to-Speech จำกัดคำขอชั่วคราว; ยังไม่ได้สร้างไฟล์เสียง",
+            "busy": "Google Text-to-Speech ยังไม่พร้อม; ยังไม่ได้สร้างไฟล์เสียง",
+            "text_too_large": "ข้อความยาวเกินขนาดที่ TTS รองรับ; ยังไม่ได้ส่งข้อความออกไป",
+            "invalid_request": "ข้อความว่างหรือรูปแบบไม่รองรับ; ยังไม่ได้สร้างไฟล์เสียง",
+            "audio_too_large": "ไฟล์เสียงที่ได้ใหญ่เกินขนาดที่กำหนด; ไม่ได้บันทึกไฟล์",
+            "invalid_audio": "บริการไม่ส่ง MP3 ที่ตรวจรูปแบบได้; ไม่ได้บันทึกไฟล์",
+            "storage_failed": "สร้างเสียงแล้วแต่บันทึก MP3 ในเครื่องไม่สำเร็จ; ตรวจพื้นที่และสิทธิ์เขียน",
+            "service_restricted": "ปฏิเสธการเชื่อมต่อที่ไม่ใช่ Google Text-to-Speech endpoint ที่กำหนด",
+            "unavailable": "Google Text-to-Speech ใช้งานไม่ได้ชั่วคราว; ยังไม่ได้สร้างไฟล์เสียง",
+        }
+        return messages.get(status, "สร้างเสียงไม่สำเร็จ; ข้อความต้นฉบับไม่ถูกแสดงและไม่มีไฟล์ใหม่ถูกส่งให้ผู้ใช้"), False
+
     # ---------------- คำสั่ง: /เสียง ----------------
     def cmd_voice(self, arg: str) -> tuple[str, bool]:
         import shlex
@@ -3264,13 +3332,15 @@ class App:
             "AI_AGAIN_GOOGLE_SEARCH": "online_google_search",
             "AI_AGAIN_PUBLIC_AI": "online_public_ai",
             "AI_AGAIN_MOTOZMO": "online_motozmo",
+            "AI_AGAIN_GOOGLE_TTS": "online_google_tts",
         }
         attribute = attributes.get(changed_key)
         if attribute is None:
             return
         enabled = user_settings.effective_toggle(changed_key)
         setattr(self, attribute, enabled)
-        setattr(self.brain, attribute, enabled)
+        if attribute != "online_google_tts":
+            setattr(self.brain, attribute, enabled)
 
     def _settings_menu(self) -> tuple[str, bool]:
         lines = [
@@ -3290,6 +3360,8 @@ class App:
                 detail = " — search ส่งเฉพาะข้อความรอบปัจจุบัน; follow-up อาจส่งแชตที่กรองแล้วสูงสุด 4 ข้อความให้ AI Horde เท่านั้น; /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่กรองแล้ว ไม่ส่ง raw"
             elif key == "AI_AGAIN_PUBLIC_IMAGE":
                 detail = " — prompt ภาพส่งไปบริการภายนอก"
+            elif key == "AI_AGAIN_GOOGLE_TTS":
+                detail = " — ส่งเฉพาะข้อความที่สั่ง /พูด ไป Google Cloud เพื่อสร้าง MP3; อาจมีค่าใช้จ่าย"
             elif key == "AI_AGAIN_GOOGLE_DEEP_SEARCH":
                 detail = " — แยกจากการค้น snippets"
             else:
@@ -3332,11 +3404,14 @@ class App:
             + " ; คู่มือ key " + aws_translator.SUPABASE_API_KEYS_GUIDE_URL
             + "; ใช้ publishable key ไม่ใช้ service_role; /คลาวด์ ตั้งค่า สร้าง device token ให้",
             "   • AI Horde public-ai ไม่ต้องสร้าง API key; ใช้ /ตั้งค่า เปิด public-ai หลังอ่าน privacy ใน README",
+            "   • Gemini T2T ต้องมี GEMINI_API_KEY; ตั้งแบบซ่อนด้วย /ตั้งค่า ตั้ง gemini-key; ไม่ใช้ Google Search/Translate key แทน",
+            "     Gemini รับคำสั่ง/context ที่คัดแล้วและประวัติ T2T รอบก่อน; Horde รับ prompt ที่เตรียมแล้วกับ context ปัจจุบันชุดเดียวกัน",
+            "     /t2t เป็นคำสั่งแยก, /t2t feedback/replay ไม่เรียก Horde; สร้าง key: " + gemini_t2t.API_KEY_URL,
         ])
 
         lines.extend(["", "คีย์/ค่าการเชื่อมต่อ:"])
         value_order = (
-            "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "GOOGLE_TRANSLATE_API_KEY",
+            "GEMINI_API_KEY", "GOOGLE_TTS_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "GOOGLE_TRANSLATE_API_KEY",
             "AI_AGAIN_LIBRETRANSLATE_URL", "AI_AGAIN_LIBRETRANSLATE_API_KEY",
             "AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY", "AI_AGAIN_DEVICE_ID",
             "AI_AGAIN_DEVICE_TOKEN", "AI_AGAIN_WHISPER_BIN", "AI_AGAIN_WHISPER_MODEL",
@@ -3357,14 +3432,14 @@ class App:
         lines.extend([
             "",
             "คำสั่ง (เลือกชื่อเดียว; ไม่ต้องพิมพ์เครื่องหมาย < > หรือ |):",
-            "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image>",
+            "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image|google-tts>",
             "   /ตั้งค่า ปิด <ชื่อแหล่ง>",
             "   ตัวอย่าง: /ตั้งค่า เปิด google  หรือ  /ตั้งค่า เปิด public-ai",
             "   เปิดทีละแหล่ง; ไม่มีคำสั่งเปิดหมด เพื่อไม่เปิดบริการภายนอกโดยไม่ตั้งใจ",
             "   /ตั้งค่า แปล <aws|google|libretranslate|offline> — เลือก provider แปลภาษา; ใช้ตัวที่เลือกเท่านั้น",
             "   หาก provider ที่เลือกใช้ไม่ได้ จะคืนข้อความเดิมแบบ offline; ไม่มีการส่งต่อไปบริการอื่น",
             "   /ตั้งค่า ตั้ง <ชื่อค่า> (ค่าจะถูกถามแบบซ่อน; aliases ที่รองรับ):",
-            "      google-key, google-cse-id, google-translate-key, libretranslate-url, libretranslate-key",
+            "      gemini-key, google-tts-key, google-key, google-cse-id, google-translate-key, libretranslate-url, libretranslate-key",
             "      supabase-url, supabase-key, device-id, device-token, whisper-bin, whisper-model,",
             "      motozmo-server, motozmo-node, osiris-url",
             "   /ตั้งค่า ล้าง <ชื่อค่า>  — ลบเฉพาะค่าที่บันทึกในเครื่อง",
@@ -3465,6 +3540,14 @@ class App:
             message += "\n" + _google_setup_feedback()
         elif enabled and key == "AI_AGAIN_PUBLIC_IMAGE":
             message += "\n⚠️ prompt ภาพถูกส่งไปบริการภาพภายนอก; อย่าใช้ prompt ที่มีข้อมูลลับ"
+        elif enabled and key == "AI_AGAIN_GOOGLE_TTS":
+            message += (
+                "\n⚠️ คำสั่ง /พูด จะส่งเฉพาะข้อความนั้นไป Google Cloud Text-to-Speech; "
+                "ตรวจ billing/quota ก่อนและอย่าส่งข้อมูลลับ. เปิด API: "
+                f"{text_to_audio.API_ENABLE_URL}"
+            )
+            if not user_settings.is_set(text_to_audio.API_KEY_ENV):
+                message += "\nยังไม่ได้ตั้ง API key แยก; ใช้ /ตั้งค่า ตั้ง google-tts-key ใน terminal ที่ซ่อนการพิมพ์ได้"
         elif enabled and key == "AI_AGAIN_MOTOZMO":
             message += "\nต้องติดตั้ง Node.js 20+/แพ็กเกจ MCP ในเครื่องก่อน; ระบบยังจำกัดไว้เฉพาะคำถามซ่อม/บำรุง"
         return message, False
@@ -3498,6 +3581,17 @@ class App:
         if key in {"AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE"}:
             motozmo.close()
         message = f"บันทึก {_SETTINGS_LABELS[key]} แล้วครับ (จะไม่แสดงค่าจริง)"
+        if key == "GEMINI_API_KEY":
+            message += (
+                "\nGemini T2T จะเรียกเมื่อใช้ /t2t เท่านั้น; อย่า commit key ลง Git. "
+                f"สร้าง/จัดการ key ได้ที่ {gemini_t2t.API_KEY_URL}"
+            )
+        if key == text_to_audio.API_KEY_ENV:
+            message += (
+                "\nคีย์นี้ใช้เฉพาะ Google Cloud Text-to-Speech ไม่ใช่ Gemini/Search key; "
+                f"เปิด API/จัดการ credentials ที่ {text_to_audio.API_ENABLE_URL} และ "
+                f"{text_to_audio.API_KEY_URL}. ตรวจ billing และจำกัด key ให้ใช้ TTS API เท่านั้น"
+            )
         if key in {google_search.API_KEY_ENV, google_search.ENGINE_ID_ENV}:
             message += "\n" + _google_setup_feedback()
         if key == "GOOGLE_TRANSLATE_API_KEY":
@@ -3611,6 +3705,127 @@ class App:
         if key and state in {"เปิด", "on", "enable", "เปิดใช้", "ปิด", "off", "disable", "ปิดใช้"}:
             return self._set_settings_toggle(key, state in {"เปิด", "on", "enable", "เปิดใช้"})
         return "พิมพ์ /ตั้งค่า เพื่อดูเมนู หรือใช้ เปิด/ปิด/ตั้ง/ล้าง ตามตัวอย่างครับ", False
+
+    def cmd_t2t(self, arg: str = "") -> tuple[str, bool]:
+        """Explicit Gemini T2T route; AI Horde remains the only answer provider."""
+        text = str(arg or "").strip()
+        if not text:
+            return (
+                "ใช้ /t2t [คำสั่ง] เพื่อให้ Gemini จัดพรอมต์แล้วส่ง AI Horde ตอบ "
+                "หรือ /t2t simulate [คำสั่ง] เพื่อทดสอบพรอมต์โดยยังไม่เรียก Horde\n"
+                "รายงานผลรอบก่อนด้วย /t2t feedback [ผลที่เกิดขึ้นจริง]",
+                False,
+            )
+
+        action, separator, rest = text.partition(" ")
+        action_key = action.casefold().strip()
+        if action_key in {"feedback", "outcome", "ผลลัพธ์", "feedback:"}:
+            feedback = rest.strip() if separator else ""
+            if not feedback:
+                return "รูปแบบ: /t2t feedback [ผลที่เกิดขึ้นจริง] — บันทึกในเครื่องเพื่อให้ Gemini ทบทวนรอบถัดไป; ยังไม่เรียก Horde", False
+            result = t2t_workflow.record_outcome_feedback(feedback)
+            if result["status"] == "saved":
+                return "บันทึกผลที่รายงานไว้ในเครื่องแล้วครับ; Gemini จะนำไปทบทวนกับคำสั่ง T2T รอบถัดไป (ยังไม่ได้เรียก AI Horde)", False
+            if result["status"] == "no_previous_turn":
+                return "ยังไม่มีรอบ T2T ก่อนหน้าให้ผูกผลลัพธ์ครับ; ยังไม่ได้บันทึกอะไร", False
+            if result["status"] == "invalid_feedback":
+                return "ข้อความผลลัพธ์ว่างหรือยาวเกินกำหนด; ยังไม่ได้บันทึกอะไร", False
+            return "บันทึก feedback ในเครื่องไม่สำเร็จ; ยังไม่ได้เรียก AI Horde", False
+
+        if action_key in {"replay", "ทวน", "ตรวจซ้ำ"}:
+            if separator and rest.strip():
+                return "รูปแบบ: /t2t replay — ตรวจประวัติ T2T ล่าสุดในเครื่องเท่านั้น; ไม่ส่งคำสั่งซ้ำไป Gemini หรือ AI Horde", False
+            result = t2t_workflow.replay_latest()
+            if result.get("status") == "replayed":
+                return (
+                    "🔁 ตรวจซ้ำประวัติ T2T ในเครื่องผ่าน — "
+                    f"prompt version {result.get('prompt_version')}; "
+                    f"prompt {result.get('prompt_chars', 0)} ตัวอักษร; "
+                    f"คำตอบ Horde เดิม {result.get('answer_chars', 0)} ตัวอักษร; "
+                    f"มี feedback: {'มี' if result.get('feedback_recorded') else 'ไม่มี'}. "
+                    "ไม่ได้เรียก Gemini/AI Horde และไม่แก้คำตอบเดิม",
+                    False,
+                )
+            if result.get("status") == "no_previous_turn":
+                return "ยังไม่มีประวัติ T2T ในเครื่องให้ตรวจซ้ำครับ; ไม่ได้เรียกผู้ให้บริการ", False
+            return "อ่าน/ตรวจประวัติ T2T ในเครื่องไม่สำเร็จ; ไม่ได้เรียกผู้ให้บริการ", False
+
+        simulate_only = False
+        if action_key in {"simulate", "จำลอง", "dry-run", "dryrun"}:
+            text = rest.strip() if separator else ""
+            simulate_only = True
+            if not text:
+                return (
+                    "รูปแบบ: /t2t simulate [คำสั่ง] — online จะให้ Gemini เตรียม prompt แต่ไม่เรียก Horde; "
+                    "--offline จะตรวจขนาด locally จากข้อความเดิมโดยไม่เรียก Gemini/Horde",
+                    False,
+                )
+            if self.offline_mode:
+                result = t2t_workflow.simulate_locally(text, self.db)
+                if result.get("status") == "local_simulated":
+                    return (
+                        "🧪 Offline local preflight ผ่านจากข้อความเดิม — "
+                        f"{result.get('prompt_chars', 0)} ตัวอักษร; "
+                        f"บริบทที่ตรงคำสั่ง {result.get('context_records', 0)} รายการ. "
+                        "ไม่เรียก Gemini/AI Horde และไม่สร้างคำตอบ",
+                        False,
+                    )
+                return "Offline preflight ไม่ผ่านหรือรูปแบบคำสั่งไม่ถูกต้อง; ไม่มีผู้ให้บริการถูกเรียก", False
+
+        result = t2t_workflow.run_t2t(
+            text,
+            self.db,
+            allow_network=not self.offline_mode,
+            allow_horde=self.online_public_ai,
+            simulate_only=simulate_only,
+        )
+        status = str(result.get("status", "unavailable"))
+        if status == "found":
+            horde_result = {
+                "status": "found",
+                "answer": result.get("answer", ""),
+                "model": result.get("horde_model", ""),
+            }
+            answer = public_ai.format_result(horde_result)
+            if result.get("store_status") == "failed":
+                answer += "\n\n⚠️ คำตอบ Horde นี้ส่งแล้ว แต่ประวัติ T2T ในเครื่องบันทึกไม่สำเร็จ; feedback/replay รอบนี้อาจใช้ไม่ได้"
+            return answer, False
+        if status == "simulated":
+            model = result.get("gemini_model") or gemini_t2t.DEFAULT_MODEL
+            return (
+                "🧪 T2T preflight ผ่าน — พรอมต์ถูกเตรียมและตรวจขนาดแล้ว; "
+                f"Gemini: {model}; พรอมต์ {result.get('prompt_chars', 0)} ตัวอักษร; "
+                f"บริบทที่ตรงคำสั่ง {result.get('context_records', 0)} รายการ. "
+                "ยังไม่เรียก AI Horde และไม่แสดงพรอมต์ภายใน",
+                False,
+            )
+        messages = {
+            "offline": "โหมด --offline ปิดการเรียก Gemini/AI Horde; ไม่ได้ส่งคำสั่งออกไป",
+            "horde_disabled": "ยังไม่ได้เปิด AI Horde สำหรับโหมด T2T; ใช้ /ตั้งค่า เปิด public-ai หลังอ่าน privacy ก่อน",
+            "missing_key": "ยังไม่ได้ตั้ง GEMINI_API_KEY; ใช้ /ตั้งค่า ตั้ง gemini-key ใน terminal ที่ซ่อนการพิมพ์ได้",
+            "gemini_missing_key": "ยังไม่ได้ตั้ง GEMINI_API_KEY; ใช้ /ตั้งค่า ตั้ง gemini-key ใน terminal ที่ซ่อนการพิมพ์ได้",
+            "gemini_invalid_credentials": "Gemini ปฏิเสธ API key; ตรวจ/เปลี่ยนคีย์ใน /ตั้งค่า โดยไม่ส่งคีย์ในแชต",
+            "gemini_rate_limited": "Gemini จำกัดคำขอชั่วคราว; ยังไม่ได้ส่งงานไป AI Horde",
+            "gemini_busy": "Gemini ยังไม่พร้อม; ยังไม่ได้ส่งงานไป AI Horde",
+            "gemini_model_unavailable": "Gemini Flash-Lite model ที่ตั้งไว้ใช้ไม่ได้หรือไม่อยู่ในรายการที่คีย์นี้เข้าถึงได้",
+            "gemini_input_too_large": "คำสั่ง/บริบท/ผลรอบก่อนยาวเกินกำหนดสำหรับการเตรียมพรอมต์; ยังไม่ได้เรียก AI Horde",
+            "gemini_incomplete_response": "Gemini ส่ง interaction ที่ยังไม่สมบูรณ์; ยังไม่ได้ส่งงานไป AI Horde",
+            "request_too_large": "คำสั่ง T2T ยาวเกินกำหนด; ยังไม่ได้เรียกผู้ให้บริการ",
+            "gemini_prompt_too_large": "พรอมต์ที่ Gemini สร้างยาวเกินกำหนด; ยังไม่ได้เรียก AI Horde",
+            "prompt_too_large": "พรอมต์ยาวเกินกำหนด; ยังไม่ได้เรียก AI Horde",
+            "context_too_large": "บริบทที่คัดแล้วเกินขนาดที่กำหนด; ไม่ได้ส่งคำสั่งไป AI Horde",
+            "invalid_request": "คำสั่ง T2T ว่างหรือรูปแบบไม่ถูกต้อง; ยังไม่ได้เรียกผู้ให้บริการ",
+            "no_models": "AI Horde ไม่มี model ที่พร้อมใช้งานในครั้งนี้",
+            "rate_limited": "AI Horde จำกัดคำขอชั่วคราว",
+            "busy": "AI Horde มีคิวสูงในตอนนี้",
+            "service_restricted": "AI Horde ปฏิเสธ anonymous request ในตอนนี้",
+            "gemini_unavailable": "เรียก Gemini ไม่สำเร็จ; ยังไม่ได้ส่งคำสั่งไป AI Horde",
+            "unavailable": "เรียกบริการออนไลน์ไม่สำเร็จ; ยังไม่ได้ส่งคำสั่งไป AI Horde",
+            "store_failed": "AI Horde ตอบแล้ว แต่บันทึกประวัติ T2T ในเครื่องไม่สำเร็จ",
+        }
+        if status.startswith("store_"):
+            return "Gemini เตรียมพรอมต์ไม่สำเร็จใน local history; ยังไม่ได้ส่งงานไป AI Horde", False
+        return messages.get(status, "โหมด T2T ทำงานไม่สำเร็จ; ไม่มีคำตอบจาก Gemini ถูกส่งให้ผู้ใช้ และจะไม่ fallback ไปแชตปกติ"), False
 
     def cmd_ai_tools(self, arg: str = "") -> tuple[str, bool]:
         """Explicitly list PublicAI model IDs; sends no user prompt or RCMB memory."""
@@ -3828,7 +4043,7 @@ class App:
             lines.append(f"   ⏳ ยังไม่พร้อม — Motozmo motorcycle repair ({moto_status['detail']})")
         lines.append("")
         lines.append("   ใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์, /แต่งเพลง (offline)")
-        lines.append("   /เสียง เป็น local-only เมื่อมี whisper.cpp + model; /วาดรูป ต้อง opt-in แยก")
+        lines.append("   /เสียง ถอดไฟล์ในเครื่อง; /พูด สร้าง MP3 ผ่าน Google TTS ที่ต้อง opt-in แยก; /วาดรูป ต้อง opt-in แยก")
         lines.append("   ตั้ง API keys/แหล่งข้อมูลได้ด้วย /ตั้งค่า; ค่าจริงจะไม่แสดงและห้ามส่ง key ในแชต")
         lines.append("   Motozmo ทำงานเป็น Node local MCP; คำค้นไม่ส่งไปเว็บ Motozmo และ excerpt จะไม่ถูกบันทึกเป็นคำสอน")
         lines.append("   Search engines ได้เฉพาะข้อความรอบปัจจุบัน — ไม่เติมประวัติลงคำค้น; follow-up history ส่งได้สูงสุด 4 ข้อความที่กรองแล้วให้ AI Horde เท่านั้น. /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่คัดแล้ว; อย่าส่งข้อมูลลับ")
@@ -4073,15 +4288,20 @@ COMMANDS = {
     "รัน": App.cmd_shell,
     "นโยบาย": App.cmd_policy,
     "policy": App.cmd_policy,
-    # สื่อ/เสียง: image opt-in, lyrics offline/public, voice local-only
+    # สื่อ/เสียง: image/TTS opt-in, lyrics offline/public, voice transcription local-only
     "วาดรูป": App.cmd_draw,
     "draw": App.cmd_draw,
     "แต่งเพลง": App.cmd_music,
     "music": App.cmd_music,
     "เสียง": App.cmd_voice,
     "voice": App.cmd_voice,
+    "พูด": App.cmd_tts,
+    "tts": App.cmd_tts,
+    "speak": App.cmd_tts,
+    "text-to-audio": App.cmd_tts,
     "ai-tools": App.cmd_ai_tools,
     "aitools": App.cmd_ai_tools,
+    "t2t": App.cmd_t2t,
     "translate": App.cmd_translate,
     "translate-fix": App.cmd_translate_fix,
     "translate-logs": App.cmd_translate_logs,
@@ -4200,6 +4420,7 @@ def _make_app(db: dict, *, offline_mode: bool = False) -> App:
         online_public_ai=False,
         online_motozmo=False,
         offline_mode=True,
+        online_google_tts=False,
     )
 
 

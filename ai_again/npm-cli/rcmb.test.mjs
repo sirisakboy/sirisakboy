@@ -111,6 +111,8 @@ test("spinner status stays within a narrow terminal width", () => {
 test("slash picker filters commands and wraps keyboard selection", () => {
   assert.deepEqual(filterSlashCommands("sta").map((item) => item.command), ["/status"]);
   assert.ok(filterSlashCommands("setup").some((item) => item.command === "/setup"));
+  assert.ok(filterSlashCommands("tts").some((item) => item.command === "/tts"));
+  assert.ok(filterSlashCommands("พูด").some((item) => item.command === "/พูด"));
   const items = filterSlashCommands("");
   assert.equal(moveSlashSelection(items, 0, -1), items.length - 1);
   assert.equal(moveSlashSelection(items, items.length - 1, 1), 0);

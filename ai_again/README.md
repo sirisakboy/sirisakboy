@@ -331,6 +331,23 @@ export AI_AGAIN_PUBLIC_AI=0
 
 การเปิด AI Horde ทำให้ค้นเว็บก่อนแล้วให้โมเดลภายนอกวิเคราะห์ snippets แบบมี citations; ไม่ได้รับประกันความถูกต้องหรือความเป็นอิสระของแหล่ง. ผลค้นยังแสดงแยกและต้องเปิดต้นทางตรวจ; AI ไม่ได้ตรวจสอบแหล่งโดยอิสระ. หากไม่มีผลค้น คำถามทั่วไปอาจใช้คำตอบ generative ที่ระบุว่าไม่มี citation; คำถาม volatile จะไม่ใช้ fallback แบบไม่มีแหล่ง. ไม่มีโหมด x100 ที่รับประกันความฉลาดเพิ่ม.
 
+### 🧭 Gemini T2T — โหมดแยก, AI Horde เป็นผู้ตอบ
+
+โหมดนี้ **ไม่เปลี่ยนแชตปกติ** และไม่ใช่ตัวตรวจจับเจตนาแฝง: ต้องพิมพ์ `/t2t [คำสั่ง]` เอง. ลำดับคือคำสั่งปัจจุบัน → Gemini เตรียม prompt → AI Horde ทำคำตอบที่ส่งกลับผู้ใช้. Gemini ไม่ถูกใช้ตอบผู้ใช้ และจะไม่ถูกเรียกตามหลังคำตอบ Horde; คำตอบที่ส่งแล้วจะไม่ถูกแก้. ถ้าบริการใดล้มเหลว จะหยุดโดยไม่ fallback เข้าแชตธรรมดาหรือส่งคำขอ Horde ซ้ำ
+
+Gemini ใช้ stable **Interactions API v1** (`/v1/interactions`) ตาม [API reference](https://aistudio.google.com/api-reference/interactions-api/create-interaction?api-version=v1), [text-generation guide](https://aistudio.google.com/docs/text-generation) และ [structured-output guide](https://aistudio.google.com/docs/structured-output), ค่าเริ่มต้น `gemini-3.1-flash-lite`, `thinking_level=low`, JSON schema response และ `store=false`; ไม่มี high-thinking mode เปิดไว้. API key ต้องเป็น `GEMINI_API_KEY` และตั้งแบบซ่อนด้วย `/ตั้งค่า ตั้ง gemini-key` (หรือ environment ที่จัดการเอง); ตรวจโควตาและราคาของบัญชี Google ปัจจุบันก่อนใช้งาน. การตั้ง key อย่างเดียวไม่เปิดโหมด; AI Horde ต้อง opt-in แยกด้วย `/ตั้งค่า เปิด public-ai`. คำสั่งออนไลน์ที่ใช้มีดังนี้:
+
+```text
+/t2t [คำสั่ง]                 Gemini เตรียม prompt; AI Horde ตอบหนึ่งครั้ง
+/t2t simulate [คำสั่ง]        เรียก Gemini เพื่อเตรียม/ตรวจ prompt แต่ยังไม่เรียก Horde และไม่บันทึก turn
+/t2t feedback [ผลจริง]        เก็บผลที่ผู้ใช้รายงานไว้ให้ Gemini ทบทวนใน T2T รอบถัดไป (ไม่เรียก Horde)
+/t2t replay                   ตรวจ ledger/prompt รอบล่าสุดในเครื่องเท่านั้น (ไม่เรียก provider)
+```
+
+Gemini และ Horde ได้ `shared_context` ชุดเดียวกัน: เฉพาะ knowledge/skills ที่ตรงคำสั่ง, เจ้าของหรือไฟล์เป็นแหล่ง, confidence อย่างน้อย 80, จำกัดจำนวน/ขนาด; ไม่ส่ง profile, chat memory, logs, raw files หรือ cache Dropbox. Horde อ่านไฟล์/ฐานข้อมูลเองไม่ได้. ในรอบใหม่ Gemini ยังได้รับ prompt/คำตอบ Horde รอบ T2T ก่อนหน้าและ feedback ที่ผู้ใช้พิมพ์ เพื่อทบทวนเฉพาะ prompt รอบถัดไป; ข้อมูลย้อนหลังนี้ไม่ใช่ context ปัจจุบันที่แนบให้ Horde. T2T ledger เก็บ request, prompt, model, context, คำตอบ Horde และ feedback ล่าสุดไม่เกิน 100 รอบใน `memory/t2t/history.jsonl` (หรือใต้โฟลเดอร์ที่เลือกด้วย `--memory`) ซึ่งถูก ignore จาก Git และตั้ง permission จำกัดบนระบบที่รองรับ; ไฟล์เป็น plaintext local-only ไม่ได้เข้ารหัส และควรปกป้อง backup/เครื่องเอง. Gemini request ใช้ `store=false` ตาม API แต่ยังถูกส่งออกไปประมวลผลโดย Google; AI Horde ก็เป็นบริการ/worker ภายนอกที่มีข้อจำกัด privacy ตามหัวข้อด้านบน — อย่าส่งข้อมูลลับ. คำตอบ Horde อาจผิด; ไม่มีการรับประกันว่าลด tokens หรือเพิ่มคุณภาพจนกว่าจะวัดจริง
+
+ใน `--offline` โหมดปกติ `/t2t [คำสั่ง]` จะไม่เรียกผู้ให้บริการ. `/t2t simulate [คำสั่ง]` ตรวจขนาด locally จากข้อความเดิมโดยไม่เรียก Gemini/Horde; `/t2t replay` และ `feedback` เป็นงาน local เท่านั้น. การทดสอบใช้ mock/replay fixtures โดยไม่เรียก API จริง
+
 ### 🧰 AI Tools CLI — รายชื่อโมเดล PublicAI
 
 โหมดนี้เริ่มจากงานเดียวตามตัวอย่าง API: ดึงรายชื่อโมเดลจาก `https://api.publicai.co/v1/models` แล้วแสดงเฉพาะ model IDs ที่ผ่านการตรวจรูปแบบ ไม่ส่ง prompt และยังไม่เรียกโมเดลเพื่อสร้างคำตอบ:
@@ -1099,7 +1116,7 @@ AI อ่านได้ 4 รูปแบบอัตโนมัติ:
 
 ### Sequential Thinking และ MCP สำหรับ offline agent
 
-หากต้องการให้ **AI Again ทั้ง session ออฟไลน์จริง** ให้เริ่มจาก `ai_again/` ด้วย `python main.py --offline`. โหมดนี้ข้าม session-startup hook (รวม Dropbox snapshot sync และงานจัดการ translation logs/cache), ไม่โหลด OSIRIS จากภายนอก, ปิด web/public providers และบล็อกคำสั่ง network เช่น `/news`, `/wiki`, `/translate`, `/cloud`, `/ai-tools`, `/draw`, `/music`, `/shell` และ `/session-start`; local commands เช่น `/offline check`, `/offline think` และ `/offline review` ยังใช้ได้. คำสั่งนี้ไม่เปลี่ยนค่าเริ่มต้นของ session ปกติ.
+หากต้องการให้ **AI Again ทั้ง session ออฟไลน์จริง** ให้เริ่มจาก `ai_again/` ด้วย `python main.py --offline`. โหมดนี้ข้าม session-startup hook (รวม Dropbox snapshot sync และงานจัดการ translation logs/cache), ไม่โหลด OSIRIS จากภายนอก, ปิด web/public providers และบล็อกคำสั่ง network เช่น `/news`, `/wiki`, `/translate`, `/cloud`, `/ai-tools`, `/draw`, `/music`, `/พูด`, `/tts`, `/shell` และ `/session-start`; local commands เช่น `/offline check`, `/offline think` และ `/offline review` ยังใช้ได้. คำสั่งนี้ไม่เปลี่ยนค่าเริ่มต้นของ session ปกติ.
 
 `/offline think` เปิดลำดับคิดในหน่วยความจำของ `App` ปัจจุบันเท่านั้น; เริ่มใหม่ด้วย `start`/`reset`, ปรับประมาณการด้วย `estimate`, เพิ่ม `step`, `hypothesis`, `verify`, แก้ thought เดิมด้วย `revise <หมายเลข> <ข้อความ>`, หรือแตกแขนงด้วย `branch <จากหมายเลข> <branch-id> <ข้อความ>`. `more`/`pause` บันทึกสัญญาณ `needsMoreThoughts` และ `nextThoughtNeeded`. การส่ง `final` ถูกปิดกั้นจนมี hypothesis ที่ยัง active และ verification ที่ตามหลัง hypothesis ล่าสุด; final answer รับได้ครั้งเดียวต่อ sequence. `status` แสดง notes ใน session ปัจจุบัน และ `start`/`reset` ล้างลำดับเดิม. เนื้อหา thought เป็นข้อมูลที่ผู้ใช้หรือ offline agent ป้อน — เครื่องมือนี้เป็น state manager ไม่ได้เรียก LLM หรือสร้างเหตุผลแทน agent.
 
@@ -1207,7 +1224,7 @@ python main.py --selftest
 python -m unittest discover -s tests -q # รวม unit tests ของ JSONL bridge
 ```
 
-`--selftest` ตรวจ **557 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
+`--selftest` ตรวจ **558 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/TTS/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
 ```
 [1] ระบบไฟล์ JSON          [7] เรียนรู้จากไฟล์ (Ingest)
@@ -1226,7 +1243,7 @@ python -m unittest discover -s tests -q # รวม unit tests ของ JSONL b
 [15] Wikipedia API: cache/TTL/privacy/offline/manual precedence (mock)
 [16] Google JSON API: bounded page reads, SSRF/redirect/size guards, citations and persistence/manual precedence (mock)
 [17] AI Horde public chat: no-key transport, opt-in/default-off, data disclosure, privacy/volatile guards, queue failure handling and no persistence (mock)
-[18] Image/lyrics/voice: opt-in async generation and bounded polling, inline-image storage, offline lyrics, local whisper.cpp/ffmpeg mocks, command/help/status wiring
+[18] Image/lyrics/TTS/voice: opt-in async image and text-to-speech, bounded MP3 storage, offline lyrics, local whisper.cpp/ffmpeg mocks, command/help/status wiring
 [19] Motozmo MCP: local stdio, explicit opt-in, source citations, privacy and owner-precedence (mock; no Node/network)
 [20] /ตั้งค่า: allowlisted local settings, hidden API-key prompts, validation, toggles, shell precedence and secret-free status
 [21] Offline system support/code review: local checks, manuals, diagnosis/repair/install previews, static syntax/security hints, suggested fixes/roadmap and no-execution wiring
@@ -1363,6 +1380,7 @@ python main.py --help                   # ดูตัวเลือกทั�
 | แชทเทอร์มินัล + ไฟล์ `.txt` / `.md` | ✅ ใช้งานได้ |
 | วาดรูป | ✅ AI Horde image API แบบ anonymous; ต้อง opt-in แยก และอาจรอคิวนาน |
 | แต่งเพลง | ✅ สร้างเนื้อเพลงเต็ม offline; เปิด public AI แล้วจะให้ Horde ช่วยร่างได้ แต่ไม่สร้างทำนอง/เสียงร้อง |
+| Text-to-Audio / พูด | ✅ อ่านข้อความเป็น MP3 ผ่าน Google Cloud TTS; opt-in แยกและใช้ API key เฉพาะ |
 | เสียง | ✅ ถอดในเครื่องด้วย whisper.cpp + model; WAV ไม่ต้อง ffmpeg, รูปแบบบีบอัดต้องมี ffmpeg; ไม่ส่งไฟล์เสียงออกเน็ต |
 | Facebook | ⛔ ปิดโดยตั้งใจ — ไม่รับข้อความลูกค้าเข้าคลังของเจ้าของ |
 
@@ -1382,6 +1400,14 @@ export AI_AGAIN_PUBLIC_IMAGE=0
 ### แต่งเพลงจริงในขอบเขตข้อความ
 
 `/แต่งเพลง [หัวข้อ]` สร้างเนื้อเพลงเต็มพร้อมท่อน Verse/Chorus/Bridge/Outro ได้แม้ offline ด้วย template ในโปรแกรม. ถ้า `AI_AGAIN_PUBLIC_AI=1` ระบบอาจส่งเฉพาะ prompt เพลงสั้น ๆ ไป AI Horde เพื่อให้ช่วยร่าง; ไม่ส่งประวัติ/owner memory และไม่บันทึกเนื้อเพลงเข้าคลัง. ผลลัพธ์คือ **เนื้อร้อง ไม่ใช่ไฟล์เพลงหรือเสียงร้อง**
+
+### Text-to-Audio: ให้เสียงคนอ่านข้อความเป็น MP3
+
+`/พูด [ข้อความ]` หรือ `/tts [ข้อความ]` ส่งข้อความที่ระบุครั้งนั้นไป Google Cloud Text-to-Speech และบันทึก MP3 ไว้ใน `<memory directory>/generated_audio/` (ค่าเริ่มต้น `memory/generated_audio/`). ภาษาเลือกอัตโนมัติแบบเริ่มต้น: มีอักษรไทยใช้ `th-TH`; นอกนั้นใช้ `en-US`. คำสั่งนี้สร้างเสียงพูด ไม่ใช่เพลง/เสียงร้องตามทำนอง และแยกจาก `/เสียง <ไฟล์>` ซึ่งใช้ถอดเสียง local ด้วย whisper.cpp
+
+ค่าเริ่มต้นปิด; ต้องเปิดเองด้วย `/ตั้งค่า เปิด google-tts` และตั้ง API key แยกแบบซ่อนด้วย `/ตั้งค่า ตั้ง google-tts-key`. ใช้ Google Cloud project ที่เปิด Text-to-Speech API และจำกัด API key ให้ใช้ TTS เท่านั้น; key นี้ไม่ใช่ Google Search, Translate หรือ Gemini key. ข้อความออกจากเครื่องไป Google เฉพาะเมื่อสั่ง `/พูด` หลัง opt-in; อย่าส่งข้อมูลลับและตรวจ billing/quota ก่อน เพราะบริการอาจคิดค่าใช้จ่าย. RCMB ไม่เก็บข้อความต้นฉบับแยก; MP3 เก็บ local ด้วย permission จำกัดบนระบบที่รองรับ และโฟลเดอร์ถูก ignore จาก Git. โหมด `--offline` ปิดคำสั่งนี้
+
+ลิงก์ตั้งค่า: [เปิด Text-to-Speech API](https://console.cloud.google.com/apis/library/texttospeech.googleapis.com), [สร้าง/จำกัด API key](https://console.cloud.google.com/apis/credentials), [คู่มือ Cloud Text-to-Speech](https://cloud.google.com/text-to-speech/docs). คำสั่ง: `/พูด สวัสดีครับ` หรือ `/tts Hello there`.
 
 ### ถอดเสียงในเครื่องด้วย whisper.cpp
 
@@ -1424,6 +1450,7 @@ ai_again/
 ├── schema.py        โครงสร้างข้อมูล 4 ชั้น + normalize
 ├── config.py        ค่าตั้งต้น ตัวตนเจ้าของ ตัวช่วยเวลาไทย
 ├── future.py        AI lyrics, local whisper.cpp transcription, channel readiness; Facebook ปิด
+├── text_to_audio.py Google Cloud TTS client; explicit opt-in, bounded MP3 decode/storage
 ├── public_image.py  optional AI Horde image client (anonymous, explicit opt-in)
 ├── model_inventory.py ตรวจ assets ในเครื่องแบบ read-only; ไม่โหลด model/checkpoint
 ├── research/        บันทึกผลค้น MotorBoy/RCMB และข้อจำกัดของหลักฐาน
@@ -1434,7 +1461,7 @@ ai_again/
 ├── xdf.py           อ่าน .xdf (คำจำกัดความตาราง TunerPro)
 ├── cpuid.py         ตรวจ CPU ของ firmware (34 ตระกูล)
 ├── data/            ฐานข้อมูล CPU (จาก ECU-ArchID, MIT)
-├── selftest.py      ชุดทดสอบ 557 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/voice/offline review/model inventory ไม่ออกเน็ต)
+├── selftest.py      ชุดทดสอบ 558 ข้อ (รวม RSS/OSIRIS/Wikipedia/Google/Horde/image/TTS/voice/offline review/model inventory ไม่ออกเน็ต)
 ├── ai.sh            ตัวเปิดใช้บน Termux
 ├── memory/          ข้อมูลจริง (JSON หลัก 4 ไฟล์ + คลังภาษาอีสานแยก)
 │   ├── memory.json

@@ -20,14 +20,18 @@ translation_cache.db
 translation_cache.db-*
 data/translation/
 
+# T2T request/prompt/AI Horde output history contains user data; local-only
+memory/t2t/
+
 # Cache สาธารณะ: แยกจาก knowledge.json และอาจมีคำค้นของผู้ใช้ จึงเก็บเฉพาะในเครื่อง
 public_knowledge.json
 
 # cache OSIRIS แยกจากคลังความรู้และความจำแชท
 .cache/
 
-# ภาพที่สร้างเป็นผลลัพธ์บนเครื่อง ไม่ใส่ Git
+# ภาพ/เสียงที่สร้างเป็นผลลัพธ์บนเครื่อง ไม่ใส่ Git
 memory/generated_images/
+memory/generated_audio/
 
 # lock ของ session
 .lock
