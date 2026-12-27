@@ -61,6 +61,7 @@ import storage
 import t2t_workflow
 import text_to_audio
 import user_settings
+import website_scan
 import wikipedia_research
 from tools import agent_translator, aws_translator, log_filter, session_startup, translation_db, translation_store
 
@@ -391,6 +392,8 @@ def _processing_hint(text: str) -> str | None:
         return "กำลังดึงข่าวจากแหล่ง RSS ที่ตั้งไว้"
     if command in {"วิกิ", "wiki"} and argument and argument.casefold() not in {"สถานะ", "status"}:
         return "กำลังค้นหรือเปิดสำเนา Wikipedia"
+    if command in {"webscan", "website-scan", "scan-site"} and argument:
+        return "กำลังตรวจ opt-in/allowlist แล้วสแกนขอบเขตเว็บไซต์แบบจำกัด"
     cloud_action = argument.casefold().split(maxsplit=1)[0] if argument else ""
     if command in {"คลาวด์", "cloud", "sync"} and cloud_action in {
         "ตรวจ", "test", "status", "ส่ง", "push", "sync", "รับ", "pull", "download", "รีไทร์", "retry",
@@ -699,6 +702,9 @@ _SETTINGS_TOGGLES = {
     "google-tts": "AI_AGAIN_GOOGLE_TTS",
     "tts": "AI_AGAIN_GOOGLE_TTS",
     "พูด": "AI_AGAIN_GOOGLE_TTS",
+    "webscan": "AI_AGAIN_WEBSITE_SCAN",
+    "website-scan": "AI_AGAIN_WEBSITE_SCAN",
+    "scan-site": "AI_AGAIN_WEBSITE_SCAN",
 }
 _SETTINGS_TOGGLE_LABELS = {
     "AI_AGAIN_WIKIPEDIA": "ค้น Wikipedia",
@@ -708,6 +714,7 @@ _SETTINGS_TOGGLE_LABELS = {
     "AI_AGAIN_PUBLIC_AI": "AI Horde public chat (opt-in)",
     "AI_AGAIN_PUBLIC_IMAGE": "AI Horde image generation (opt-in)",
     "AI_AGAIN_GOOGLE_TTS": "Google Cloud Text-to-Speech (opt-in)",
+    "AI_AGAIN_WEBSITE_SCAN": "Allowlisted website scan (opt-in)",
 }
 _SETTINGS_VALUES = {
     "gemini-key": "GEMINI_API_KEY",
@@ -716,6 +723,8 @@ _SETTINGS_VALUES = {
     "google-api-key": "GOOGLE_API_KEY",
     "google-tts-key": "GOOGLE_TTS_API_KEY",
     "google-tts-api-key": "GOOGLE_TTS_API_KEY",
+    "webscan-allowlist": "AI_AGAIN_WEBSCAN_ALLOWLIST",
+    "website-scan-allowlist": "AI_AGAIN_WEBSCAN_ALLOWLIST",
     "google-translate-key": "GOOGLE_TRANSLATE_API_KEY",
     "google-translate-api-key": "GOOGLE_TRANSLATE_API_KEY",
     "libretranslate-url": "AI_AGAIN_LIBRETRANSLATE_URL",
@@ -744,6 +753,7 @@ _SETTINGS_VALUES.update(
 _SETTINGS_LABELS = {
     "GEMINI_API_KEY": "Gemini API key",
     "GOOGLE_TTS_API_KEY": "Google Cloud Text-to-Speech API key",
+    "AI_AGAIN_WEBSCAN_ALLOWLIST": "Exact website-scan allowlist",
     "GOOGLE_API_KEY": "Google API key",
     "GOOGLE_TRANSLATE_API_KEY": "Google Cloud Translation API key",
     "AI_AGAIN_LIBRETRANSLATE_API_KEY": "LibreTranslate API key (optional)",
@@ -816,6 +826,7 @@ _OFFLINE_BLOCKED_COMMANDS = {
     "draw", "วาดรูป",
     "music", "แต่งเพลง",
     "tts", "speak", "พูด", "text-to-audio",
+    "webscan", "scan-site", "website-scan",
     "shell", "run", "รัน",
 }
 
@@ -831,6 +842,7 @@ class App:
         online_motozmo: bool | None = None,
         offline_mode: bool = False,
         online_google_tts: bool | None = None,
+        online_website_scan: bool | None = None,
     ):
         self.db = db
         self.settings_load_error = ""
@@ -850,11 +862,14 @@ class App:
             online_motozmo = motozmo.is_enabled()
         if online_google_tts is None:
             online_google_tts = text_to_audio.is_enabled()
+        if online_website_scan is None:
+            online_website_scan = website_scan.is_enabled()
         self.online_research = bool(online_research)
         self.online_google_search = bool(online_google_search)
         self.online_public_ai = bool(online_public_ai)
         self.online_motozmo = bool(online_motozmo)
         self.online_google_tts = bool(online_google_tts)
+        self.online_website_scan = bool(online_website_scan)
         self.offline_mode = bool(offline_mode)
         if osiris_context is _LOAD_OSIRIS_CONTEXT:
             try:
@@ -989,10 +1004,10 @@ class App:
                 "ถาม        พิมพ์คำถามได้เลย · /ถาม [คำถาม]\n"
                 "สอน        /สอน [หัวข้อ] = [ความรู้]\n"
                 "แปล        /translate [ข้อความ]\n"
-                "T2T        /t2t [คำสั่ง] · Gemini ปรับพรอมต์ → AI Horde ตอบ; /t2t simulate · /t2t replay\n"
+                "T2T        /t2t [คำสั่ง] · Gemini → AI Horde; /t2t simulate · replay\n"
                 "ค้นหา      /wiki [question] · /news [query]\n"
                 "สถานะ      /status · /ตั้งค่า\n"
-                "เครื่องมือ  /offline · /shell · /พูด [ข้อความ]\n"
+                "เครื่องมือ  /offline · /shell · /พูด · /cleanup · /webscan [hostname]\n"
                 "ขีดจำกัด    ข้อความ/คำตอบไม่เกิน 1,100 ตัวอักษรต่อครั้ง\n"
                 "ระหว่างงาน  รับเฉพาะ q ตัวเล็กเพื่อหยุดฉุกเฉิน\n"
                 "คำสั่งทั้งหมด: /help all (หรือพิมพ์ help all)",
@@ -1084,6 +1099,7 @@ class App:
                 ("/วาดรูป [คำอธิบาย]", "สร้างภาพ SFW จริงผ่าน AI Horde เมื่อ opt-in; ค่าเริ่มต้นปิด"),
                 ("/แต่งเพลง [เรื่อง]", "สร้างเนื้อเพลงเต็มแบบ offline; ใช้ AI Horde เพิ่มได้เมื่อ opt-in (ไม่สร้างเสียงร้อง)"),
                 ("/พูด [ข้อความ] หรือ /tts [ข้อความ]", "สร้างเสียงพูดเป็น MP3 ด้วย Google Cloud TTS; ต้อง opt-in และตั้ง key แยก"),
+                ("/webscan [HTTPS hostname]", "สแกนเฉพาะเว็บที่เป็นเจ้าของ/ได้รับอนุญาตและอยู่ใน exact allowlist; nmap TCP connect top 100, curl HEAD, wget spider; ห้ามส่ง flags/คำสั่งอิสระ"),
                 ("/เสียง <ไฟล์> หรือ /เสียง สอน <ไฟล์>", "ถอดเสียงในเครื่องด้วย whisper.cpp; ไฟล์บีบอัดต้องมี ffmpeg; สอนเข้าคลังเฉพาะเมื่อใช้ สอน"),
 
                 ("/help หรือ /ช่วยเหลือ", "โชว์รายการนี้"),
@@ -2351,6 +2367,103 @@ class App:
         }
         return messages.get(status, "สร้างเสียงไม่สำเร็จ; ข้อความต้นฉบับไม่ถูกแสดงและไม่มีไฟล์ใหม่ถูกส่งให้ผู้ใช้"), False
 
+    # ---------------- คำสั่ง: /webscan (authorized website diagnostics) ----------------
+    def _website_scan_config(self) -> tuple[str | None, dict]:
+        """Resolve the effective local/environment allowlist without exposing it."""
+        try:
+            allowlist = user_settings.effective_non_secret_value(
+                "AI_AGAIN_WEBSCAN_ALLOWLIST", C.MEMORY_DIR,
+            )
+        except user_settings.SettingsError:
+            return None, {
+                "enabled": bool(getattr(self, "online_website_scan", False)),
+                "allowlist_configured": False,
+                "allowlist_count": 0,
+                "status": "invalid_settings",
+                "ready": False,
+            }
+        status = website_scan.config_status(
+            allowlist=allowlist,
+            enabled=getattr(self, "online_website_scan", None),
+        )
+        return allowlist, status
+
+    def cmd_website_scan(self, arg: str = "") -> tuple[str, bool]:
+        """Run only the fixed, allowlisted website scan; never accept tool arguments."""
+        target = str(arg or "").strip()
+        allowlist, config_status = self._website_scan_config()
+        if not target:
+            lines = [
+                "ใช้ /webscan <HTTPS hostname> ได้เฉพาะเว็บที่พี่เป็นเจ้าของหรือได้รับอนุญาต",
+                "ต้องเปิด /ตั้งค่า เปิด webscan และตั้ง exact allowlist ด้วย /ตั้งค่า ตั้ง webscan-allowlist",
+                "ขอบเขตคงที่: nmap TCP connect 100 common ports, curl HEAD และ wget spider; ไม่รับ flags/คำสั่งอิสระ",
+            ]
+            if config_status["status"] == "invalid_settings":
+                lines.append("⚠️ allowlist/settings.local อ่านไม่ได้หรือรูปแบบไม่ถูกต้อง; ตรวจค่าในเครื่องก่อน")
+            elif config_status["allowlist_count"]:
+                lines.append(f"allowlist ตั้งแล้ว {config_status['allowlist_count']} exact host(s); ไม่แสดงรายชื่อในเมนู")
+            else:
+                lines.append("allowlist ยังไม่ได้ตั้ง")
+            return "\n".join(lines), False
+
+        if config_status["status"] == "invalid_settings":
+            return "Website scan allowlist/settings.local อ่านไม่ได้หรือรูปแบบไม่ถูกต้อง; ยังไม่ได้เริ่มสแกน", False
+
+        result = website_scan.scan(
+            target,
+            allow_network=not self.offline_mode,
+            enabled=self.online_website_scan,
+            allowlist=allowlist,
+        )
+        status = str(result.get("status", "unavailable"))
+        messages = {
+            "offline": "โหมด --offline ปิดการสแกนเว็บไซต์; ไม่มีการเรียกเครื่องมือหรือ network",
+            "disabled": "Website scan ปิดอยู่; ใช้ /ตั้งค่า เปิด webscan หลังอ่านขอบเขตและ authorization notice",
+            "allowlist_required": "ยังไม่ได้ตั้ง exact website allowlist; ใช้ /ตั้งค่า ตั้ง webscan-allowlist",
+            "invalid_allowlist": "รูปแบบ website allowlist ไม่ถูกต้อง; ใช้ hostname แบบ exact match คั่นด้วย comma",
+            "invalid_target": "เป้าหมายไม่ถูกต้อง; ใช้ HTTPS hostname/root URL เท่านั้น ไม่รับ path, query, port อื่น หรือ flags",
+            "target_not_public": "DNS ของเป้าหมายมี IP ที่ไม่ใช่ public; ปฏิเสธการสแกน",
+            "dns_failed": "ตรวจ DNS ไม่สำเร็จ; ยังไม่ได้เริ่มสแกน",
+            "unavailable": "เครื่องมือสแกนหรือ local pinning proxy ใช้งานไม่ได้; ไม่มีการ fallback ไป Safe Shell",
+        }
+        if status in messages:
+            return messages[status], False
+        if status == "not_allowlisted":
+            host = website_scan._safe_output(result.get("host", ""), 253)
+            return f"ปฏิเสธ: {host or 'hostname'} ไม่ตรงกับ exact allowlist; ต้องได้รับอนุญาตและเพิ่ม host นี้ก่อน", False
+        if status == "tools_missing":
+            missing = [name for name in result.get("missing_tools", []) if name in {"nmap", "curl", "wget"}]
+            return f"ยังสแกนไม่ได้; ไม่พบเครื่องมือใน trusted PATH: {', '.join(missing) or 'nmap/curl/wget'}", False
+        if status not in {"scanned", "partial"}:
+            return messages["unavailable"], False
+
+        icon = "✅" if status == "scanned" else "🟡"
+        host = website_scan._safe_output(result.get("host", ""), 253)
+        address = website_scan._safe_output(result.get("ip", ""), 64)
+        lines = [f"{icon} Website scan {status}: {host} ({address})"]
+        lines.append("ขอบเขต: TCP connect top 100 แบบจำกัด; HTTPS HEAD/spider pin ไปยัง IP ที่ตรวจแล้ว")
+        status_labels = {
+            "completed": "เสร็จ",
+            "timeout": "หมดเวลา",
+            "output_limit": "หยุดเมื่อ output ถึงขีดจำกัด",
+            "failed": "ทำงานไม่สำเร็จ",
+        }
+        for check in result.get("checks", []):
+            tool = str(check.get("tool", "tool"))
+            if tool not in {"nmap", "curl", "wget"}:
+                continue
+            check_status = str(check.get("status", "failed"))
+            line = f"{tool}: {status_labels.get(check_status, 'สถานะไม่ทราบ')}"
+            returncode = check.get("returncode")
+            if returncode not in (None, 0):
+                line += f" (exit {returncode})"
+            output = website_scan._safe_output(check.get("output", ""), 240)
+            output = " | ".join(output.splitlines()).strip()
+            if output:
+                line += f" — {output}"
+            lines.append(line)
+        return _limit_response_chars("\n".join(lines)), False
+
     # ---------------- คำสั่ง: /เสียง ----------------
     def cmd_voice(self, arg: str) -> tuple[str, bool]:
         import shlex
@@ -3333,13 +3446,14 @@ class App:
             "AI_AGAIN_PUBLIC_AI": "online_public_ai",
             "AI_AGAIN_MOTOZMO": "online_motozmo",
             "AI_AGAIN_GOOGLE_TTS": "online_google_tts",
+            "AI_AGAIN_WEBSITE_SCAN": "online_website_scan",
         }
         attribute = attributes.get(changed_key)
         if attribute is None:
             return
         enabled = user_settings.effective_toggle(changed_key)
         setattr(self, attribute, enabled)
-        if attribute != "online_google_tts":
+        if attribute not in {"online_google_tts", "online_website_scan"}:
             setattr(self.brain, attribute, enabled)
 
     def _settings_menu(self) -> tuple[str, bool]:
@@ -3362,6 +3476,8 @@ class App:
                 detail = " — prompt ภาพส่งไปบริการภายนอก"
             elif key == "AI_AGAIN_GOOGLE_TTS":
                 detail = " — ส่งเฉพาะข้อความที่สั่ง /พูด ไป Google Cloud เพื่อสร้าง MP3; อาจมีค่าใช้จ่าย"
+            elif key == "AI_AGAIN_WEBSITE_SCAN":
+                detail = " — ใช้เฉพาะ exact-host allowlist; nmap ตรวจ TCP top 100 แบบ connect เท่านั้น"
             elif key == "AI_AGAIN_GOOGLE_DEEP_SEARCH":
                 detail = " — แยกจากการค้น snippets"
             else:
@@ -3412,7 +3528,7 @@ class App:
         lines.extend(["", "คีย์/ค่าการเชื่อมต่อ:"])
         value_order = (
             "GEMINI_API_KEY", "GOOGLE_TTS_API_KEY", "GOOGLE_API_KEY", "GOOGLE_CSE_ID", "GOOGLE_TRANSLATE_API_KEY",
-            "AI_AGAIN_LIBRETRANSLATE_URL", "AI_AGAIN_LIBRETRANSLATE_API_KEY",
+            "AI_AGAIN_WEBSCAN_ALLOWLIST", "AI_AGAIN_LIBRETRANSLATE_URL", "AI_AGAIN_LIBRETRANSLATE_API_KEY",
             "AI_AGAIN_SUPABASE_URL", "AI_AGAIN_SUPABASE_KEY", "AI_AGAIN_DEVICE_ID",
             "AI_AGAIN_DEVICE_TOKEN", "AI_AGAIN_WHISPER_BIN", "AI_AGAIN_WHISPER_MODEL",
             "AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE", "AI_AGAIN_OSIRIS_URL",
@@ -3423,6 +3539,14 @@ class App:
                 state = "ตั้งแล้ว (ซ่อนค่า)" if configured else "ยังไม่ตั้ง"
             elif key == "AI_AGAIN_OSIRIS_URL" and not configured:
                 state = "ไม่ได้ override (ใช้ค่าเริ่มต้น)"
+            elif key == "AI_AGAIN_WEBSCAN_ALLOWLIST":
+                _, scan_config = self._website_scan_config()
+                if scan_config["status"] == "invalid_settings":
+                    state = "allowlist/settings.local อ่านไม่ได้หรือรูปแบบไม่ถูกต้อง"
+                elif scan_config["allowlist_count"]:
+                    state = f"ตั้งแล้ว ({scan_config['allowlist_count']} exact hosts)"
+                else:
+                    state = "ยังไม่ตั้ง"
             else:
                 state = "ตั้งแล้ว" if configured else "ยังไม่ตั้ง"
             lines.append(f"   • {_SETTINGS_LABELS[key]}: {state}")
@@ -3432,7 +3556,7 @@ class App:
         lines.extend([
             "",
             "คำสั่ง (เลือกชื่อเดียว; ไม่ต้องพิมพ์เครื่องหมาย < > หรือ |):",
-            "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image|google-tts>",
+            "   /ตั้งค่า เปิด <wiki|google|deep-search|motozmo|public-ai|image|google-tts|webscan>",
             "   /ตั้งค่า ปิด <ชื่อแหล่ง>",
             "   ตัวอย่าง: /ตั้งค่า เปิด google  หรือ  /ตั้งค่า เปิด public-ai",
             "   เปิดทีละแหล่ง; ไม่มีคำสั่งเปิดหมด เพื่อไม่เปิดบริการภายนอกโดยไม่ตั้งใจ",
@@ -3441,7 +3565,8 @@ class App:
             "   /ตั้งค่า ตั้ง <ชื่อค่า> (ค่าจะถูกถามแบบซ่อน; aliases ที่รองรับ):",
             "      gemini-key, google-tts-key, google-key, google-cse-id, google-translate-key, libretranslate-url, libretranslate-key",
             "      supabase-url, supabase-key, device-id, device-token, whisper-bin, whisper-model,",
-            "      motozmo-server, motozmo-node, osiris-url",
+            "      motozmo-server, motozmo-node, osiris-url, webscan-allowlist",
+            "   webscan-allowlist รับ hostname แบบ exact match คั่นด้วย comma; ต้องเป็นเว็บที่พี่เป็นเจ้าของ/ได้รับอนุญาต",
             "   /ตั้งค่า ล้าง <ชื่อค่า>  — ลบเฉพาะค่าที่บันทึกในเครื่อง",
             "การตั้ง key ใช้ prompt ที่ซ่อนการพิมพ์; ห้ามใส่ค่าต่อท้ายคำสั่งหรือส่ง key ในแชต",
             "ค่าใน environment ของ shell มีสิทธิ์เหนือค่าที่บันทึกไว้เมื่อเริ่มโปรแกรมใหม่",
@@ -3548,6 +3673,13 @@ class App:
             )
             if not user_settings.is_set(text_to_audio.API_KEY_ENV):
                 message += "\nยังไม่ได้ตั้ง API key แยก; ใช้ /ตั้งค่า ตั้ง google-tts-key ใน terminal ที่ซ่อนการพิมพ์ได้"
+        elif enabled and key == "AI_AGAIN_WEBSITE_SCAN":
+            message += (
+                "\n⚠️ สแกนได้เฉพาะเว็บไซต์ที่พี่เป็นเจ้าของ/ได้รับอนุญาตและอยู่ใน exact allowlist. "
+                "Nmap จำกัด TCP connect top 100; ไม่มี scripts/UDP/OS/vulnerability scan และไม่รับ flags อิสระ"
+            )
+            if not self._website_scan_config()[1]["allowlist_configured"]:
+                message += "\nยังไม่ได้ตั้ง allowlist; ใช้ /ตั้งค่า ตั้ง webscan-allowlist ก่อนสแกน"
         elif enabled and key == "AI_AGAIN_MOTOZMO":
             message += "\nต้องติดตั้ง Node.js 20+/แพ็กเกจ MCP ในเครื่องก่อน; ระบบยังจำกัดไว้เฉพาะคำถามซ่อม/บำรุง"
         return message, False
@@ -3576,6 +3708,12 @@ class App:
         try:
             user_settings.set_value(key, value, C.MEMORY_DIR)
         except user_settings.SettingsError as exc:
+            if key == "AI_AGAIN_WEBSCAN_ALLOWLIST" and exc.code == "invalid_value":
+                return (
+                    "allowlist ต้องเป็น DNS hostname แบบ exact 1–20 รายการคั่นด้วย comma; "
+                    "ไม่รับ URL, path, IP หรือ wildcard และไม่ได้แสดงค่าที่ป้อนครับ",
+                    False,
+                )
             return self._settings_error(exc), False
         self.settings_load_error = ""
         if key in {"AI_AGAIN_MOTOZMO_SERVER", "AI_AGAIN_MOTOZMO_NODE"}:
@@ -4041,9 +4179,19 @@ class App:
             lines.append("   ⏸️ ปิดอยู่ — Motozmo motorcycle repair (ค่าเริ่มต้น; ตั้ง AI_AGAIN_MOTOZMO=1 หลังติดตั้ง)")
         else:
             lines.append(f"   ⏳ ยังไม่พร้อม — Motozmo motorcycle repair ({moto_status['detail']})")
+        _, scan_config = self._website_scan_config()
+        if not getattr(self, "online_website_scan", False):
+            lines.append("   🔒 ปิดอยู่ — website scan (เปิดด้วย /ตั้งค่า เปิด webscan; ต้องสแกนเฉพาะเว็บที่ได้รับอนุญาต)")
+        elif scan_config["status"] == "invalid_settings":
+            lines.append("   ⚠️ website scan allowlist/settings.local อ่านไม่ได้หรือรูปแบบไม่ถูกต้อง; ตรวจ /ตั้งค่า")
+        elif not scan_config["allowlist_configured"]:
+            lines.append("   ⏳ ยังไม่ได้ตั้ง exact allowlist — /ตั้งค่า ตั้ง webscan-allowlist")
+        else:
+            lines.append(f"   🟡 website scan opt-in แล้ว; {scan_config['allowlist_count']} exact host(s); nmap/curl/wget ตรวจตอนเรียกใช้")
         lines.append("")
         lines.append("   ใช้ได้เลย: /สอน, /จำไว้ว่า, /เรียนรู้จากไฟล์, /แต่งเพลง (offline)")
         lines.append("   /เสียง ถอดไฟล์ในเครื่อง; /พูด สร้าง MP3 ผ่าน Google TTS ที่ต้อง opt-in แยก; /วาดรูป ต้อง opt-in แยก")
+        lines.append("   /webscan <hostname> ใช้เฉพาะ exact allowlist ที่พี่มีสิทธิ์; TCP connect top 100 + HTTPS HEAD/spider, ไม่มี flags อิสระ")
         lines.append("   ตั้ง API keys/แหล่งข้อมูลได้ด้วย /ตั้งค่า; ค่าจริงจะไม่แสดงและห้ามส่ง key ในแชต")
         lines.append("   Motozmo ทำงานเป็น Node local MCP; คำค้นไม่ส่งไปเว็บ Motozmo และ excerpt จะไม่ถูกบันทึกเป็นคำสอน")
         lines.append("   Search engines ได้เฉพาะข้อความรอบปัจจุบัน — ไม่เติมประวัติลงคำค้น; follow-up history ส่งได้สูงสุด 4 ข้อความที่กรองแล้วให้ AI Horde เท่านั้น. /osiris ส่งเฉพาะข้อมูลไทย/งานช่างที่คัดแล้ว; อย่าส่งข้อมูลลับ")
@@ -4299,6 +4447,9 @@ COMMANDS = {
     "tts": App.cmd_tts,
     "speak": App.cmd_tts,
     "text-to-audio": App.cmd_tts,
+    "webscan": App.cmd_website_scan,
+    "website-scan": App.cmd_website_scan,
+    "scan-site": App.cmd_website_scan,
     "ai-tools": App.cmd_ai_tools,
     "aitools": App.cmd_ai_tools,
     "t2t": App.cmd_t2t,
@@ -4421,6 +4572,7 @@ def _make_app(db: dict, *, offline_mode: bool = False) -> App:
         online_motozmo=False,
         offline_mode=True,
         online_google_tts=False,
+        online_website_scan=False,
     )
 
 
