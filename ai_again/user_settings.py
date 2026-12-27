@@ -28,6 +28,7 @@ TOGGLE_DEFAULTS = {
     "AI_AGAIN_PUBLIC_AI": False,
     "AI_AGAIN_PUBLIC_IMAGE": False,
     "AI_AGAIN_GOOGLE_TTS": False,
+    "AI_AGAIN_WEBSITE_SCAN": False,
 }
 SECRET_KEYS = {
     "GEMINI_API_KEY",
@@ -53,6 +54,7 @@ NON_SECRET_KEYS = {
     "AI_AGAIN_MOTOZMO_SERVER",
     "AI_AGAIN_MOTOZMO_NODE",
     "AI_AGAIN_OSIRIS_URL",
+    "AI_AGAIN_WEBSCAN_ALLOWLIST",
 }
 ALLOWED_KEYS = set(TOGGLE_DEFAULTS) | SECRET_KEYS | NON_SECRET_KEYS
 
@@ -166,6 +168,18 @@ def validate_value(key: str, value: str) -> str:
         if lowered not in ENUM_VALUES[key]:
             raise SettingsError("invalid_value")
         return lowered
+    if key == "AI_AGAIN_WEBSCAN_ALLOWLIST":
+        try:
+            from website_scan import WebsiteScanError, parse_allowlist
+        except ImportError:
+            raise SettingsError("invalid_value") from None
+        try:
+            hosts = parse_allowlist(value)
+        except WebsiteScanError:
+            raise SettingsError("invalid_value") from None
+        if not hosts:
+            raise SettingsError("invalid_value")
+        return ",".join(hosts)
     if key in SECRET_KEYS or key == "GOOGLE_CSE_ID" or key == "AI_AGAIN_DEVICE_ID":
         if any(char.isspace() for char in value):
             raise SettingsError("invalid_value")
@@ -289,6 +303,25 @@ def is_set(key: str) -> bool:
     if key not in ALLOWED_KEYS:
         raise SettingsError("unknown_key")
     return bool(os.environ.get(key, "").strip())
+
+
+def effective_non_secret_value(key: str, memory_dir: str | None = None) -> str:
+    """Return a non-secret setting with shell-environment precedence.
+
+    The local file remains the source of truth when the setting has not been
+    exported by the shell. Restricting this accessor to non-secret keys avoids
+    creating an API that can accidentally expose credentials to presentation
+    code.
+    """
+    if key not in NON_SECRET_KEYS:
+        raise SettingsError("unknown_key")
+    if key in os.environ:
+        return os.environ.get(key, "")
+    directory = os.path.abspath(os.path.expanduser(memory_dir or C.MEMORY_DIR))
+    path = settings_path(directory)
+    with _LOCK:
+        values = _read_file(path)
+        return values.get(key, "")
 
 
 def effective_toggle(key: str) -> bool:

@@ -1116,7 +1116,7 @@ AI อ่านได้ 4 รูปแบบอัตโนมัติ:
 
 ### Sequential Thinking และ MCP สำหรับ offline agent
 
-หากต้องการให้ **AI Again ทั้ง session ออฟไลน์จริง** ให้เริ่มจาก `ai_again/` ด้วย `python main.py --offline`. โหมดนี้ข้าม session-startup hook (รวม Dropbox snapshot sync และงานจัดการ translation logs/cache), ไม่โหลด OSIRIS จากภายนอก, ปิด web/public providers และบล็อกคำสั่ง network เช่น `/news`, `/wiki`, `/translate`, `/cloud`, `/ai-tools`, `/draw`, `/music`, `/พูด`, `/tts`, `/shell` และ `/session-start`; local commands เช่น `/offline check`, `/offline think` และ `/offline review` ยังใช้ได้. คำสั่งนี้ไม่เปลี่ยนค่าเริ่มต้นของ session ปกติ.
+หากต้องการให้ **AI Again ทั้ง session ออฟไลน์จริง** ให้เริ่มจาก `ai_again/` ด้วย `python main.py --offline`. โหมดนี้ข้าม session-startup hook (รวม Dropbox snapshot sync และงานจัดการ translation logs/cache), ไม่โหลด OSIRIS จากภายนอก, ปิด web/public providers และบล็อกคำสั่ง network เช่น `/news`, `/wiki`, `/translate`, `/cloud`, `/ai-tools`, `/draw`, `/music`, `/พูด`, `/tts`, `/webscan`, `/shell` และ `/session-start`; local commands เช่น `/offline check`, `/offline think` และ `/offline review` ยังใช้ได้. คำสั่งนี้ไม่เปลี่ยนค่าเริ่มต้นของ session ปกติ.
 
 `/offline think` เปิดลำดับคิดในหน่วยความจำของ `App` ปัจจุบันเท่านั้น; เริ่มใหม่ด้วย `start`/`reset`, ปรับประมาณการด้วย `estimate`, เพิ่ม `step`, `hypothesis`, `verify`, แก้ thought เดิมด้วย `revise <หมายเลข> <ข้อความ>`, หรือแตกแขนงด้วย `branch <จากหมายเลข> <branch-id> <ข้อความ>`. `more`/`pause` บันทึกสัญญาณ `needsMoreThoughts` และ `nextThoughtNeeded`. การส่ง `final` ถูกปิดกั้นจนมี hypothesis ที่ยัง active และ verification ที่ตามหลัง hypothesis ล่าสุด; final answer รับได้ครั้งเดียวต่อ sequence. `status` แสดง notes ใน session ปัจจุบัน และ `start`/`reset` ล้างลำดับเดิม. เนื้อหา thought เป็นข้อมูลที่ผู้ใช้หรือ offline agent ป้อน — เครื่องมือนี้เป็น state manager ไม่ได้เรียก LLM หรือสร้างเหตุผลแทน agent.
 
@@ -1221,8 +1221,10 @@ drwxr-xr-x ...
 ```bash
 npm test                              # Node terminal UI + JSONL bridge integration
 python main.py --selftest
-python -m unittest discover -s tests -q # รวม unit tests ของ JSONL bridge
+python -m unittest discover -s tests -q # รวม unit tests ของ JSONL bridge และ website scanner
 ```
+
+Website scanner tests ใช้ resolver/tool fixtures และ loopback socketpair เท่านั้น; ไม่มี live scan หรือ request ไปเว็บไซต์จริง.
 
 `--selftest` ตรวจ **558 ข้อ** ครอบคลุมทุกเส้นทาง (ใช้โฟลเดอร์ชั่วคราวและ mock สำหรับ RSS/OSIRIS/Wikipedia/Google Search/AI Horde/image/TTS/whisper/Motozmo/settings/Auto Shell/offline system/code review; model inventory ใช้ไฟล์ fixture ที่สร้างขึ้นชั่วคราว; ไม่เรียก provider, Node, ffmpeg, whisper, shell, package manager, build หรือ test runner จริง และไม่แตะข้อมูลจริง):
 
@@ -1426,6 +1428,30 @@ Facebook ingestion ยังคงปิดอย่างชัดเจนเ�
 
 ---
 
+## 🌐 Website scan แบบจำกัด (ต้องมีสิทธิ์ในเว็บไซต์)
+
+`/webscan <hostname>` ใช้ตรวจเฉพาะเว็บไซต์ที่เจ้าของแอปเป็นเจ้าของหรือได้รับอนุญาตจากเจ้าของเท่านั้น; ความรับผิดชอบในการขออนุญาตยังอยู่กับผู้ใช้. สแกนได้เฉพาะ HTTPS root ของ DNS hostname ที่ตรงกับ allowlist แบบ exact match (ไม่มี wildcard, IP literal, path/query หรือ port ที่กำหนดเอง). ค่าเริ่มต้นปิดและ `/offline` ปิดการเรียก scanner.
+
+เปิดทีละขั้น:
+
+```text
+/ตั้งค่า เปิด webscan
+/ตั้งค่า ตั้ง webscan-allowlist
+# ใส่ hostname ที่ได้รับอนุญาตใน prompt ที่ซ่อนการพิมพ์ เช่น example.com,shop.example.com
+/webscan example.com
+```
+
+หรือ export ค่าใน shell เอง (ตัวอย่างชื่อ/รูปแบบอยู่ใน `.env.example`; โปรแกรมไม่อ่าน `.env` ทั่วไปโดยตรง):
+
+```bash
+export AI_AGAIN_WEBSITE_SCAN=1
+export AI_AGAIN_WEBSCAN_ALLOWLIST=example.com,shop.example.com
+```
+
+ต้องติดตั้ง `nmap`, `curl` และ `wget` ไว้ใน trusted system `PATH`. ขอบเขตตายตัว: Nmap ใช้ TCP connect (`-sT -T2 --max-rate 25`) กับ 100 common ports; ไม่มี UDP, scripts, OS detection หรือ vulnerability scan. HTTP checks ใช้ `curl` แบบ HEAD และ `wget --spider`; ไม่รับ arguments/flags อิสระ, ไม่ follow redirects และไม่ดาวน์โหลดหน้าเว็บตามปกติ. ก่อนเริ่ม โปรแกรมตรวจว่า DNS ทุกคำตอบเป็น public IP; Nmap ใช้ IP ที่ตรวจแล้ว, curl pin ด้วย `--resolve`, และ Wget ผ่าน loopback CONNECT proxy ที่เชื่อมต่อไปยัง IP เดียวกันพร้อมรักษา TLS hostname/certificate validation เพื่อป้องกัน DNS rebind. Timeout และ output มีเพดาน; scanner ไม่บันทึกประวัติหรือไฟล์ผลสแกน. การเปิดบริการ/พอร์ตไม่ได้ยืนยันว่ามีช่องโหว่.
+
+---
+
 ## 📁 โครงสร้างโปรเจกต์
 
 ```
@@ -1451,6 +1477,7 @@ ai_again/
 ├── config.py        ค่าตั้งต้น ตัวตนเจ้าของ ตัวช่วยเวลาไทย
 ├── future.py        AI lyrics, local whisper.cpp transcription, channel readiness; Facebook ปิด
 ├── text_to_audio.py Google Cloud TTS client; explicit opt-in, bounded MP3 decode/storage
+├── website_scan.py  exact-host allowlist website scan; pinned IP, bounded TCP/HTTPS checks
 ├── public_image.py  optional AI Horde image client (anonymous, explicit opt-in)
 ├── model_inventory.py ตรวจ assets ในเครื่องแบบ read-only; ไม่โหลด model/checkpoint
 ├── research/        บันทึกผลค้น MotorBoy/RCMB และข้อจำกัดของหลักฐาน
